@@ -39,7 +39,7 @@ from operator import mul
 from typing import Any
 
 from .base import ModelConfig
-from .features import interpolate_steps
+from .features import MAX_INTERP_HOURS, interpolate_steps
 from .ring import Grid
 
 A_MIN = 0.05
@@ -48,7 +48,6 @@ OUTLIER_MAD = 6.0  # residual threshold in MADs
 OUTLIER_FLOOR_K_PER_H = 1.0  # never mask residuals below this (K/h)
 OUTLIER_MIN_RUN = 3  # consecutive outlying steps needed to mask them
 MASK_PASSES = 2
-MAX_INTERP_HOURS = 3.0  # longest plateau bridged by the change-point interpolation
 PRIOR_HOURS = 6.0
 NO_OUTDOOR_REF_C = 10.0  # prior for c' = b·mean(Tout) when no outdoor data exists
 

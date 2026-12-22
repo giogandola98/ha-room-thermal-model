@@ -312,8 +312,9 @@ class FineRing:
             weather = [None if v is None else v / 100.0 for v in raw_wx]
         window = [False] * n
         for i in data.get("window_rows", []):
-            if 0 <= i < n:
-                window[i] = True
+            if not 0 <= i < n:
+                raise ValueError("inconsistent grid columns")
+            window[i] = True
         start = data.get("start_ts")
         return cls(
             float(data["step_minutes"]),

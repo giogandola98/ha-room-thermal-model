@@ -13,6 +13,7 @@ from .episodes import learning_effort
 from .ring import FineRing
 
 GLITCH_JUMP_K = 1.5  # an isolated jump larger than this between consecutive rows is a glitch
+MAX_INTERP_HOURS = 3.0  # longest plateau bridged by the change-point interpolation
 GLITCH_MAX_ROWS = 2  # ...if the value is back within GLITCH_JUMP_K of the baseline by then
 
 

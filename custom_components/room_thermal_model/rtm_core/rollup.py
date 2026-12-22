@@ -13,8 +13,13 @@ import math
 
 import numpy as np
 
-from .features import GLITCH_JUMP_K, glitch_mask, interpolate_steps, throttle_mask
-from .fit import MAX_INTERP_HOURS
+from .features import (
+    GLITCH_JUMP_K,
+    MAX_INTERP_HOURS,
+    glitch_mask,
+    interpolate_steps,
+    throttle_mask,
+)
 from .ring import FineRing
 from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW, HourRow
 
@@ -56,6 +61,13 @@ def rollup(
     - ``flags`` (OR-ed over the hour): ``F_WINDOW`` from ``ring.window``, ``F_EXCLUDED``
       from ``ring.excluded``, ``F_THROTTLE`` from :func:`~rtm_core.features.throttle_mask`,
       ``F_GLITCH`` from :func:`~rtm_core.features.glitch_mask`.
+
+    Rows flagged ``F_GLITCH`` / ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_THROTTLE`` are *not*
+    removed or masked: their samples stay in the means and in ``valid_min``. The flags are
+    information for the consumer, which filters on them (the archive keeps everything).
+
+    Raises ``ValueError`` when ``ring.start_ts`` is not on the step grid (a multiple of the
+    step in UTC epoch seconds): row indices of an hour would not be well defined.
     """
     n = len(ring)
     if len(q) != n or (sun is not None and len(sun) != n):
@@ -64,6 +76,8 @@ def rollup(
     if start is None or n == 0:
         return []
     step_s = ring.step_s
+    if abs(start / step_s - round(start / step_s)) > 1e-6:
+        raise ValueError("rollup: ring.start_ts is not on the step grid")
     per_hour = HOUR_S / step_s
     if per_hour != int(per_hour):
         raise ValueError("rollup: ring step must divide one hour")

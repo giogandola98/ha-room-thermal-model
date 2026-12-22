@@ -97,7 +97,8 @@ def test_out_of_order_and_clock_jump_never_duplicate():
     ring = resample(samples, 5, 15, 180)
     rows = rollup(ring, q_of(ring), None, EPOCH + 86400)
     ts = [r.ts for r in rows]
-    assert ts == sorted(set(ts)) and len(ts) >= 4
+    assert ts == sorted(set(ts))
+    assert ts == [EPOCH + h * HOUR for h in (0, 1, 2, 3, 4)]
     # rolling a later, overlapping ring into the same archive keeps unique ordered hours
     arch = HourlyArchive()
     arch.extend(rows)
@@ -162,3 +163,39 @@ def test_ring_weather_window_serialisation_and_old_dicts():
     merged = ring.merged(make_ring(EPOCH, 20))
     for r in (ring, merged, ring.head(3), ring.copy(), ring.snapshot()):
         assert len(r.weather) == len(r.window) == len(r.indoor)
+
+
+def test_reroll_longer_ring_replaces_end_of_ring_fallback_hour():
+    # Ring A ends exactly at the hour end: the last hour has no boundary row, so its t_end
+    # is the last valid value inside the hour. A longer ring B (same grid) provides the
+    # boundary row: rolling it replaces that hour in the archive instead of duplicating it.
+    n_a = 2 * PER_H
+    short = make_ring(EPOCH, n_a, indoor=lambda k: 19.0 + 0.01 * k)
+    longer = make_ring(EPOCH, n_a + PER_H, indoor=lambda k: 19.0 + 0.01 * k)
+    a = rollup(short, q_of(short), None, EPOCH + 10 * HOUR)
+    b = rollup(longer, q_of(longer), None, EPOCH + 10 * HOUR)
+    assert [r.ts for r in a] == [EPOCH, EPOCH + HOUR]
+    assert [r.ts for r in b] == [EPOCH, EPOCH + HOUR, EPOCH + 2 * HOUR]
+    assert a[0] == b[0]
+    fallback, boundary = a[1].t_end, b[1].t_end
+    assert fallback == pytest.approx(19.0 + 0.01 * (2 * PER_H - 1))
+    assert boundary == pytest.approx(19.0 + 0.01 * (2 * PER_H))
+    arch = HourlyArchive()
+    arch.extend(a)
+    arch.extend(b)
+    cols = arch.columns()
+    assert list(cols["ts"]) == [EPOCH, EPOCH + HOUR, EPOCH + 2 * HOUR]
+    assert cols["t_end"][1] == pytest.approx(boundary)
+
+
+def test_rollup_rejects_start_off_the_step_grid():
+    ring = make_ring(EPOCH + 100, 3 * PER_H)
+    with pytest.raises(ValueError, match="step grid"):
+        rollup(ring, q_of(ring), None, EPOCH + 10 * HOUR)
+
+
+def test_ring_from_dict_rejects_out_of_range_window_rows():
+    d = make_ring(EPOCH, 6).to_dict()
+    for bad in (6, -1):
+        with pytest.raises(ValueError):
+            FineRing.from_dict({**d, "window_rows": [bad]})
