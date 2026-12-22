@@ -9,9 +9,13 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from .grid import Grid
+from .base import ModelConfig, Sample, ThermalModel
+from .grid import Grid, dt_of, resample
+
+if TYPE_CHECKING:
+    from .synthetic import SyntheticRun
 
 EFFORT_ON = 0.5  # effort above this counts as heating
 MIN_IDLE_ROWS = 12  # idle rows needed before a heat-up (1 h at 5 min)
@@ -19,6 +23,8 @@ MAX_PAUSE_ROWS = 3  # heating pauses up to this long are merged into one heat-up
 MIN_RISE_K = 0.8  # the heat-up must lift the room at least this much
 TARGET_MARGIN_K = 0.3  # target = min(setpoint max, top) - margin
 TOP_LOOKAHEAD_ROWS = 6  # indoor keeps rising a little after the effort stops
+WARMUP_DAYS = 14.0  # rolling protocol: data the model has before the first scored heat-up
+REFIT_DAYS = 4.0  # rolling protocol: refit interval (fits dominate the test runtime)
 LATE_MIN = 30.0  # "late" = predicted this many minutes too early/late (actual - pred > this)
 
 
@@ -58,7 +64,7 @@ def heatup_targets(ring: Grid) -> list[HeatUp]:
     """
     out: list[HeatUp] = []
     n = len(ring)
-    prev_end = -(10**9)
+    prev_end = -1  # rows before the ring count as idle only as far as they exist
     for first, last in _heat_runs(ring):
         idle_before = first - prev_end - 1
         prev_end = last
@@ -136,6 +142,8 @@ def open_loop_errors(
     persistence forecast (``indoor[k]``) are reported under ``"coast_persist"`` /
     ``"heat_persist"``. Error = forecast - actual (K); horizon key is whole hours.
     """
+    if any(h != int(h) or h <= 0 for h in horizons_h):
+        raise ValueError(f"horizons must be whole positive hours, got {list(horizons_h)}")
     per_h = round(60.0 / ring.step_minutes)
     n = len(ring)
     res: dict[tuple[str, int], dict[str, Any]] = {}
@@ -160,3 +168,70 @@ def open_loop_errors(
             res[(kind, int(h))] = _err_stats(errs[kind])
             res[(kind + "_persist", int(h))] = _err_stats(errs[kind + "_p"])
     return res
+
+
+def _predict_heatups(
+    factory: Callable[[], ThermalModel],
+    samples: Sequence[Sample],
+    ring: Grid,
+    ups: Sequence[HeatUp],
+    fit_ts: float,
+) -> list[float | None]:
+    """Preheat minutes predicted at each heat-up start by a model fitted before ``fit_ts``."""
+    model = factory()
+    model.load_history([s for s in samples if s.ts.timestamp() < fit_ts], replace=True)
+    model.fit(dt_of(fit_ts))
+    out: list[float | None] = []
+    for u in ups:
+        t0 = ring.indoor[u.k0]
+        if t0 is None:
+            out.append(None)
+            continue
+        est = model.preheat(dt_of(ring.ts(u.k0)), t0, u.target_c, ring.outdoor[u.k0])
+        out.append(est.minutes if est.reachable else None)
+    return out
+
+
+def evaluate_model(
+    factory: Callable[[], ThermalModel],
+    run: SyntheticRun,
+    protocol: Literal["rolling", "block"],
+) -> dict[str, Any]:
+    """Preheat accuracy of a model on one synthetic run (``summarize`` of the heat-ups).
+
+    Each heat-up (``heatup_targets``) is predicted at its first heating row with the
+    central ``preheat`` estimate for the same start temperature, outdoor temperature and
+    target, then compared with the time the room really took. Protocols, always trained
+    only on data before the scored heat-up:
+
+    - ``"rolling"``: after ``WARMUP_DAYS`` the model is refitted every ``REFIT_DAYS`` (4 days) on
+      all earlier data and predicts the heat-ups of the following interval;
+    - ``"block"``: one fit on the first half of the run, scored on the second half.
+
+    Heat-ups the model cannot predict (unfitted, unreachable) are counted in
+    ``n_heatups`` but not in ``n``.
+    """
+    if protocol not in ("rolling", "block"):
+        raise ValueError(f"unknown protocol {protocol!r}")
+    cfg = ModelConfig()
+    ring = resample(run.samples, cfg.step_minutes, cfg.max_gap_minutes, cfg.outdoor_max_gap_minutes)
+    ups = heatup_targets(ring)
+    if ring.start_ts is None or not ups:
+        return {"protocol": protocol, "n_heatups": len(ups), **summarize([], [])}
+    t_start, t_end = ring.start_ts, ring.end_ts or ring.start_ts
+    if protocol == "block":
+        fit_points = [(t_start + 0.5 * (t_end - t_start), float("inf"))]
+    else:
+        step = REFIT_DAYS * 86400.0
+        first = t_start + WARMUP_DAYS * 86400.0
+        n_steps = max(0, math.ceil((t_end - first) / step))
+        fit_points = [(first + i * step, first + (i + 1) * step) for i in range(n_steps)]
+    pred: list[float | None] = []
+    actual: list[float] = []
+    for lo, hi in fit_points:
+        chunk = [u for u in ups if lo <= ring.ts(u.k0) < hi]
+        if not chunk:
+            continue
+        pred += _predict_heatups(factory, run.samples, ring, chunk, lo)
+        actual += [u.actual_min for u in chunk]
+    return {"protocol": protocol, "n_heatups": len(ups), **summarize(pred, actual)}

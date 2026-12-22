@@ -1,0 +1,110 @@
+{
+  "radiator_room/1": {
+    "bias": 3.584537587393844,
+    "late30_share": 0.0,
+    "mae": 5.695178644505981,
+    "n": 28,
+    "n_heatups": 45,
+    "protocol": "rolling",
+    "rel_mae": 0.07355962268601561
+  },
+  "radiator_room/2": {
+    "bias": 3.2661756804466773,
+    "late30_share": 0.0,
+    "mae": 4.612213421615641,
+    "n": 23,
+    "n_heatups": 43,
+    "protocol": "rolling",
+    "rel_mae": 0.0511233294926071
+  },
+  "radiator_room/3": {
+    "bias": 0.44799966613613096,
+    "late30_share": 0.043478260869565216,
+    "mae": 5.71951489954833,
+    "n": 23,
+    "n_heatups": 49,
+    "protocol": "rolling",
+    "rel_mae": 0.07198295085614863
+  },
+  "slow_radiator_room/1": {
+    "bias": -11.189180132847039,
+    "late30_share": 0.06666666666666667,
+    "mae": 14.417001424859961,
+    "n": 15,
+    "n_heatups": 30,
+    "protocol": "rolling",
+    "rel_mae": 0.20092715020046417
+  },
+  "slow_radiator_room/2": {
+    "bias": 4.330577912324873,
+    "late30_share": 0.0,
+    "mae": 4.330577912324873,
+    "n": 16,
+    "n_heatups": 30,
+    "protocol": "rolling",
+    "rel_mae": 0.049916210627934235
+  },
+  "slow_radiator_room/3": {
+    "bias": 1.0767629092546236,
+    "late30_share": 0.0,
+    "mae": 2.9808857095075463,
+    "n": 16,
+    "n_heatups": 30,
+    "protocol": "rolling",
+    "rel_mae": 0.03169783417745624
+  },
+  "trv_room/1": {
+    "bias": -5.896366419725487,
+    "late30_share": 0.1,
+    "mae": 8.751341549321243,
+    "n": 10,
+    "n_heatups": 12,
+    "protocol": "rolling",
+    "rel_mae": 0.10126914039716
+  },
+  "trv_room/2": {
+    "bias": -24.43169284347076,
+    "late30_share": 0.4,
+    "mae": 27.373029745306088,
+    "n": 5,
+    "n_heatups": 15,
+    "protocol": "rolling",
+    "rel_mae": 0.22436909627300072
+  },
+  "trv_room/3": {
+    "bias": 11.429312908343837,
+    "late30_share": 0.125,
+    "mae": 21.847818744831415,
+    "n": 8,
+    "n_heatups": 14,
+    "protocol": "rolling",
+    "rel_mae": 0.18895410806340687
+  },
+  "underfloor_room/1": {
+    "bias": 6.727676878771044,
+    "late30_share": 0.038461538461538464,
+    "mae": 18.73374289540976,
+    "n": 26,
+    "n_heatups": 46,
+    "protocol": "rolling",
+    "rel_mae": 0.0995559152336543
+  },
+  "underfloor_room/2": {
+    "bias": 14.810551586221514,
+    "late30_share": 0.041666666666666664,
+    "mae": 29.72884894733704,
+    "n": 24,
+    "n_heatups": 45,
+    "protocol": "rolling",
+    "rel_mae": 0.1414723809787354
+  },
+  "underfloor_room/3": {
+    "bias": 12.696188322093095,
+    "late30_share": 0.0,
+    "mae": 20.555047142114134,
+    "n": 18,
+    "n_heatups": 38,
+    "protocol": "rolling",
+    "rel_mae": 0.11616667144679886
+  }
+}
