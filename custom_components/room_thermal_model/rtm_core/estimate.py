@@ -356,8 +356,10 @@ def open_loop_cv(
     (``data``, :func:`rtm_core.emitter.open_loop_data`) are simulated open loop
     (:func:`rtm_core.emitter.open_loop_sse`, ``q`` = the ring's emitter state) with the
     integral-balance fit (same filters, NNLS and ``c`` clip as :func:`fit_zone`) on every
-    window — archive hours and ring windows — outside the held-out blocks that contain
-    those starts, i.e. the archive plus the remaining ring blocks. The fits are Gram
+    window — archive hours and ring windows — that neither starts nor ends inside the
+    held-out blocks containing those starts, i.e. the archive plus the remaining ring
+    blocks (a 3-hour run that starts near the end of a held-out block reaches up to 3 h
+    into the next block, whose windows stay in training). The fits are Gram
     updates (all windows minus the held-out ones). Only windows usable by every term in
     ``candidates`` are fitted, and ``data`` should require their inputs, so scores of
     different term sets compare the same data. ``inf`` without any start, or when a fold
@@ -372,6 +374,9 @@ def open_loop_cv(
     origin = min(float(wts.min()), float(sts.min()))
     day = block_days * 86400.0
     wblock = ((wts - origin) // day).astype(np.int64)
+    # a window that ends inside a held-out block is held out too (no boundary leak)
+    wend = wts + np.asarray(windows.hours, dtype=float) * 3600.0
+    wblock_end = ((np.maximum(wend - 1.0, wts) - origin) // day).astype(np.int64)
     sblock = ((sts - origin) // day).astype(np.int64)
     sfold = (sblock % folds).astype(int)
     total = _Gram.of(D.X[ok], D.y[ok], D.w[ok])
@@ -382,7 +387,8 @@ def open_loop_cv(
         sel = sfold == f
         if not sel.any():
             continue
-        held = ok & np.isin(wblock, np.unique(sblock[sel]))
+        blocks = np.unique(sblock[sel])
+        held = ok & (np.isin(wblock, blocks) | np.isin(wblock_end, blocks))
         if n_ok - int(held.sum()) < MIN_WINDOWS:
             return math.inf
         theta = _estimate(total - _Gram.of(D.X[held], D.y[held], D.w[held]), D.names)
@@ -501,10 +507,14 @@ def select_model(
       neighbours at their usual offset to the room is then absorbed by ``c`` (it is
       ``k_n·offset``, a constant), so the fit stays a good predictor, but ``b_o`` alone
       understates the loss and the rise check can fail. With ``old`` (the last good set)
-      fitted with the neighbour term, ``k_n`` keeps ``old.k_n``: the term stays out of
-      ``terms`` (no neighbour input to drive it, its mean effect is in ``c``), and the
-      plausibility check uses ``b_o + k_n``. Without such an ``old``, an implausible fit
-      is reported as ``"neighbor_lost"`` instead of ``"implausible"``.
+      that carries a neighbour exchange — fitted with the term, or itself a set that
+      already kept it after the loss (``"neighbor"`` in ``old.dropped_inputs``) and
+      ``old.k_n > 0`` — ``k_n`` keeps ``old.k_n``, across any number of refits: the term
+      stays out of ``terms`` (no neighbour input to drive it, its mean effect is in
+      ``c``), and the plausibility check uses ``b_o + k_n``. Without such an ``old``, an
+      implausible fit is reported as ``"neighbor_lost"`` instead of ``"implausible"``.
+      Once the sensor reports again (half of the last 14 days), ``"neighbor"`` is a
+      candidate again and selection decides as usual.
     """
     dropped = list(missing_inputs(windows))
     data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q,))
@@ -530,7 +540,13 @@ def select_model(
         dropped_inputs=tuple(dropped),
     )
     if "neighbor" in dropped and _had_input(windows, "neighbor"):
-        if old is not None and "neighbor" in old.terms and old.k_n > 0:
+        carries_kn = (
+            old is not None
+            and old.k_n > 0
+            and ("neighbor" in old.terms or "neighbor" in old.dropped_inputs)
+        )
+        if carries_kn:
+            assert old is not None
             p = p._replace(k_n=float(old.k_n))
             if p.reason in (None, "implausible"):
                 ok = plausible(p)[0]

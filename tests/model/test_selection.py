@@ -268,10 +268,14 @@ def test_floor_lag_does_not_flip_on_rolling_refits_with_an_incumbent(case, seed)
     # Without an incumbent seed 2 goes (120,60) (240,30) (240,30) (120,60): the two lags
     # are within 1-6 % and a moves ~50 % at each flip. With it, a lag changes only on
     # >= 2 % evidence and never flips back (seed 2: one change, at a 3.6 % margin).
-    found = _rolling_lags(case("floor", seed), incumbent=True)
+    c = case("floor", seed)
+    found = _rolling_lags(c, incumbent=True)
     changes = [i for i in range(1, len(found)) if found[i] != found[i - 1]]
     assert len(changes) <= 1, found
     assert all(108 <= lag[0] <= 288 for lag in found), found
+    if seed == 2:  # the check can see a flip: without the incumbent this seed flips back
+        free = _rolling_lags(c, incumbent=False)
+        assert any(free[i] != free[i - 1] and free[i] in free[: i - 1] for i in range(2, 4))
 
 
 # ----- measured dead time -------------------------------------------------------------
@@ -435,6 +439,32 @@ def test_dead_neighbour_keeps_the_last_good_exchange(case):
     assert p.a == pytest.approx(2.0, rel=0.15)
     assert _tau(p) == pytest.approx(25.0, rel=0.20)
     assert p.c < old.c  # c absorbs -k_n * offset (neighbours ~ 1.5 K below the room)
+
+
+def test_dead_neighbour_keeps_k_n_over_consecutive_refits_and_comes_back(case):
+    c = case("neighbor")
+    per_day = int(round(86400 / c.ring.step_s))
+    alive = c.with_ring(c.ring.head(40 * per_day))
+    old = alive.select(0.0, 20)
+    assert "neighbor" in old.terms
+    ring = c.ring.copy()
+    cut = ring.start_ts + 40 * 86400  # dies on day 40 ...
+    back = ring.start_ts + 46 * 86400  # ... and reports again from day 46
+    dead = [None if ring.ts(k) >= cut else v for k, v in enumerate(ring.neighbor)]
+    ring.neighbor = dead
+    p = old
+    for day in (55, 57, 60):  # three refits while it is dead (days 41-60 missing)
+        p = c.with_ring(ring.head(day * per_day)).select(0.0, 20, old=p)
+        assert p.reliable and p.reason is None, (day, p.reason)
+        assert "neighbor" in p.dropped_inputs and p.k_n == old.k_n
+    revived = c.ring.copy()
+    revived.neighbor = [
+        v if (revived.ts(k) < cut or revived.ts(k) >= back) else None
+        for k, v in enumerate(c.ring.neighbor)
+    ]
+    p = c.with_ring(revived).select(0.0, 20, old=p)
+    assert "neighbor" not in p.dropped_inputs and "neighbor" in dict(p.selection)
+    assert p.reliable and "neighbor" in p.terms
 
 
 def test_dead_neighbour_without_a_last_good_set_says_neighbor_lost(case):
