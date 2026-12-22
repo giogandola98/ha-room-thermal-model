@@ -593,7 +593,8 @@ def select_model(
       Once the sensor reports again (half of the last 14 days), ``"neighbor"`` is a
       candidate again and selection decides as usual.
     - **Ring too short for k_n** (:func:`ring_supports_neighbor`; ``k_n`` is fitted on
-      ring windows only when there are archive windows): handled like a lost neighbour.
+      ring windows only when there are archive windows): handled like a lost neighbour,
+      but flagged ``neighbor_ring_short`` and never reported as ``"neighbor_lost"``.
     """
     dropped = list(missing_inputs(windows))
     data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q,))
@@ -607,10 +608,13 @@ def select_model(
             have = float(np.isfinite(arr[data.starts]).mean())
         if have < INPUT_MIN_SHARE:
             dropped.append(term)
+    ring_short = False
     if "neighbor" not in dropped and not ring_supports_neighbor(windows, quantum=quantum):
         # k_n is identified on the ring windows only: a ring too short for it is handled
-        # like a lost neighbour (last good k_n kept, else the term is not offered)
+        # like a lost neighbour (last good k_n kept, else the term is not offered), but
+        # the sensor works: ``neighbor_ring_short`` keeps it apart from a lost one
         dropped.append("neighbor")
+        ring_short = True
     dropped = [t for t in TERMS if t in dropped]
     cands = tuple(t for t in TERMS if t not in dropped)
     require = tuple(t for t in cands if t in ("neighbor", "solar"))
@@ -635,9 +639,9 @@ def select_model(
             if p.reason in (None, "implausible"):
                 ok = plausible(p)[0]
                 p = p._replace(reliable=ok, reason=None if ok else "implausible")
-        elif p.reason == "implausible":
+        elif p.reason == "implausible" and not ring_short:
             p = p._replace(reason="neighbor_lost")
-    return p
+    return p._replace(neighbor_ring_short=ring_short)
 
 
 # ----- stability ----------------------------------------------------------------------

@@ -31,6 +31,7 @@ from rtm_core.estimate import (
     select_model,
     select_terms,
 )
+from rtm_core.evaluate import status_reasons
 from rtm_core.features import (
     RECOMPUTE_SIGMA_Q,
     concat_windows,
@@ -967,6 +968,32 @@ def test_a_ring_too_short_for_k_n_keeps_the_last_good_value(case):
     assert "neighbor" in p.dropped_inputs and "neighbor" not in p.terms
     assert p.k_n == old.k_n
     assert "neighbor" not in c.select(0.0, 20, windows=win).terms  # no old: dropped
+
+
+def test_a_short_ring_is_not_reported_as_a_lost_neighbour(case):
+    # the sensor works; the ring is only too short for k_n (Task 3.3 ruling)
+    c, cols = _split(case("neighbor"), ring_days=1)
+    win = concat_windows(windows_from_archive(cols, tau_h_min=0.0, d_min=20), c.windows(0.0, 20))
+    old = _params(terms=("neighbor",), k_n=0.016, b_o=0.025)
+    kept = c.select(0.0, 20, windows=win, old=old)
+    assert kept.neighbor_ring_short and "neighbor" in kept.dropped_inputs
+    assert kept.k_n == old.k_n
+    fresh = c.select(0.0, 20, windows=win)
+    assert fresh.neighbor_ring_short and "neighbor" in fresh.dropped_inputs
+    assert fresh.reason != "neighbor_lost"  # without old an implausible fit says so
+    assert "neighbor_lost" not in status_reasons(kept) + status_reasons(fresh)
+    assert "neighbor_ring_short" in status_reasons(kept)
+
+
+def test_a_dead_neighbour_is_not_reported_as_a_short_ring(case):
+    alive, dead = _dead_neighbour(case("neighbor"))
+    old = alive.select(0.0, 20)
+    assert not old.neighbor_ring_short
+    kept = dead.select(0.0, 20, old=old)
+    assert "neighbor" in kept.dropped_inputs and not kept.neighbor_ring_short
+    assert status_reasons(kept) == ("neighbor_lost",)
+    fresh = dead.select(0.0, 20)
+    assert fresh.reason == "neighbor_lost" and not fresh.neighbor_ring_short
 
 
 def test_window_sse_scores_the_hourly_change():

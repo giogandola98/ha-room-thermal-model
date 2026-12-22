@@ -59,6 +59,8 @@ class ZoneParams(NamedTuple):
     their data is missing (e.g. ``"neighbor"`` after the neighbour sensor died), and
     ``selection`` = ``(term, gain)`` per candidate term, the relative blocked-CV error
     improvement it brought the last time it was tried (kept when ≥ 3 %).
+    ``neighbor_ring_short`` tells why ``"neighbor"`` is in ``dropped_inputs`` when the
+    sensor works: the fine ring is too short to fit ``k_n`` (not a lost sensor).
     """
 
     a: float
@@ -75,6 +77,7 @@ class ZoneParams(NamedTuple):
     n_windows: int = 0
     dropped_inputs: tuple[str, ...] = ()
     selection: tuple[tuple[str, float], ...] = ()
+    neighbor_ring_short: bool = False
 
 
 class HouseParams(NamedTuple):

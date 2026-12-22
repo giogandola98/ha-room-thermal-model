@@ -1,18 +1,25 @@
 """Shared evaluation metrics: heat-up targets, error summary, open-loop errors.
 
 Pure functions on the 5-minute grid (``Grid``), used by tests and benchmarks to compare
-model versions on the same footing.
+model versions on the same footing. The second half (spec §3.6) is the product side:
+:class:`Status`, :func:`rolling_origin` (held-out error of the v1 model), :func:`maturity`
+and :func:`derive_status`.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
+
+import numpy as np
 
 from .base import ModelConfig, Sample, ThermalModel
 from .ring import Grid, dt_of, resample
+from .simulate import _crossing
+from .types import Plan, ZoneParams
 
 if TYPE_CHECKING:
     from .synthetic import SyntheticRun
@@ -258,3 +265,287 @@ def evaluate_model(
         pred += _predict_with(factory, [s for _, s in train], fit_ts, ring, chunk)
         actual += [u.actual_min for u in chunk]
     return {"protocol": protocol, "n_heatups": len(ups), **summarize(pred, actual)}
+
+
+# ----- status and maturity (spec §3.6) -----------------------------------------------
+class Status(StrEnum):
+    """Single thing automations gate on (``model_status`` sensor options)."""
+
+    LEARNING = "learning"  # no usable parameters yet
+    PROVISIONAL = "provisional"  # parameters, but < 5 heat-ups or no better than persistence
+    READY = "ready"
+    STALE = "stale"  # no usable data for 7 days
+    UNRELIABLE = "unreliable"  # plausibility failed
+    NO_TEMPERATURE = "no_temperature"
+    NO_OUTDOOR = "no_outdoor"
+    WINDOW_OPEN = "window_open"
+
+
+READY_MIN_HEATUPS = 5
+READY_MIN_SCORED = 10  # held-out 3-h origins needed before "better than persistence" counts
+STALE_AFTER_S = 7 * 86400.0
+HEATUPS_FOR_FULL = 8  # maturity: enough heating seen
+OFF_HOURS_FOR_FULL = 60.0  # maturity: enough cooling seen...
+NIGHTS_FOR_FULL = 3  # ...across at least this many nights
+SKILL_RMSE_GOOD, SKILL_RMSE_ZERO = 0.6, 1.0  # 3-h RMSE / persistence RMSE
+SKILL_MAE_GOOD, SKILL_MAE_ZERO = 0.25, 0.5  # heat-up MAE / mean duration
+
+ROLLING_BLOCKS = 8  # weekly blocks scored
+ROLLING_BLOCK_DAYS = 7.0
+ROLLING_MIN_TRAIN_DAYS = 2.0  # data before the first scored block
+ROLLING_HORIZON_STEPS = 36  # 3 h on the 5-minute grid
+ROLLING_MAX_HEATUP_MIN = 360.0
+NIGHT_MIN_OFF_ROWS = 48  # an off run of 4 h counts as a night
+_DAY_S = 86400.0
+
+RollingSim = Callable[[ZoneParams, Grid, int, float, "Plan | None"], np.ndarray]
+
+
+def _empty_rolling() -> dict[str, Any]:
+    return {
+        "rmse_3h": None,
+        "persistence_rmse_3h": None,
+        "n_3h": 0,
+        "heatup_mae": None,
+        "heatup_mean_min": None,
+        "n_heatups": 0,
+        "blocks": 0,
+    }
+
+
+def rolling_origin(
+    archive_cols: Mapping[str, np.ndarray],
+    ring: Grid,
+    fit: Callable[[dict[str, np.ndarray], Grid], ZoneParams | None],
+    simulate: RollingSim,
+    blocks: int = ROLLING_BLOCKS,
+) -> dict[str, Any]:
+    """Rolling-origin evaluation of a fitted model (spec §3.6).
+
+    The scored span of the ring (after ``ROLLING_MIN_TRAIN_DAYS``) is cut into up to
+    ``blocks`` weekly blocks, counted back from the newest data. For each block
+    ``fit(cols, ring_before)`` is called with the archive columns (``archive_cols``,
+    ``"ts"`` = hour start) and the ring rows from before the block only; ``None`` or an
+    unreliable fit skips the block. The returned parameters are scored on the block:
+
+    - **3-h error**: every hourly origin whose next 3 h are either pure coast, or heated
+      in every row (plan ``u`` = the mean effort). ``simulate(params, ring, k, minutes,
+      plan)`` returns the room temperature at ``0, 5, …`` minutes from row ``k`` (the
+      callback reads the recorded outdoor/neighbour/sun from the ring: open loop with
+      measured inputs, as in :func:`open_loop_errors`). Error = predicted - actual; the
+      same origins scored with persistence (``indoor[k]``) give the reference.
+    - **heat-up error**: each :func:`heatup_targets` of the block, simulated from its
+      first row with full heating (``Plan(0, 1)``, up to 360 min); one that never reaches
+      the target is not scored.
+
+    Keys: ``rmse_3h``, ``persistence_rmse_3h``, ``n_3h``, ``heatup_mae`` (minutes),
+    ``heatup_mean_min`` (mean real duration of the scored heat-ups), ``n_heatups``,
+    ``blocks`` (blocks fitted); ``None`` where nothing was scored.
+    """
+    res = _empty_rolling()
+    n = len(ring)
+    if ring.start_ts is None or n == 0 or blocks < 1:
+        return res
+    step_s = ring.step_s
+    t_first = ring.start_ts + ROLLING_MIN_TRAIN_DAYS * _DAY_S
+    t_end = ring.start_ts + n * step_s
+    block_s = ROLLING_BLOCK_DAYS * _DAY_S
+    n_blocks = min(blocks, math.ceil((t_end - t_first) / block_s - 1e-9)) if t_end > t_first else 0
+    if n_blocks < 1:
+        return res
+    per_h = round(60.0 / ring.step_minutes)
+    steps = ROLLING_HORIZON_STEPS
+    ups = heatup_targets(ring)
+    ts_col = np.asarray(archive_cols.get("ts", ()), dtype=float)
+    se: list[float] = []
+    se_p: list[float] = []
+    pred: list[float] = []
+    actual: list[float] = []
+    for i in range(n_blocks):
+        hi = t_end - i * block_s
+        lo = max(t_first, t_end - (i + 1) * block_s)
+        k_cut = math.ceil((lo - ring.start_ts) / step_s - 1e-9)
+        k_hi = n if i == 0 else math.ceil((hi - ring.start_ts) / step_s - 1e-9)
+        mask = ts_col < lo
+        cols = {
+            name: np.asarray(col)[mask]
+            for name, col in archive_cols.items()
+            if len(col) == len(ts_col)
+        }
+        params = fit(cols, ring.head(k_cut))
+        if params is None or not params.reliable:
+            continue
+        res["blocks"] += 1
+        for k in range(-(-k_cut // per_h) * per_h, min(k_hi, n - steps), per_h):
+            now, then = ring.indoor[k], ring.indoor[k + steps]
+            if now is None or then is None:
+                continue
+            hot = [_heating(ring, j) for j in range(k, k + steps + 1)]
+            if all(hot[:steps]):
+                effort = [ring.effort[j] for j in range(k, k + steps)]
+                plan: Plan | None = Plan(0.0, float(np.mean([e for e in effort if e is not None])))
+            elif not any(hot):
+                plan = None
+            else:
+                continue
+            traj = simulate(params, ring, k, steps * ring.step_minutes, plan)
+            se.append((float(traj[steps]) - then) ** 2)
+            se_p.append((now - then) ** 2)
+        for u in ups:
+            if not lo <= ring.ts(u.k0) < hi:
+                continue
+            traj = simulate(params, ring, u.k0, ROLLING_MAX_HEATUP_MIN, Plan(0.0, 1.0))
+            minutes = _crossing(np.asarray(traj, dtype=float), u.target_c)
+            if minutes is not None:
+                pred.append(minutes)
+                actual.append(u.actual_min)
+    if se:
+        res["n_3h"] = len(se)
+        res["rmse_3h"] = math.sqrt(sum(se) / len(se))
+        res["persistence_rmse_3h"] = math.sqrt(sum(se_p) / len(se_p))
+    if pred:
+        res["n_heatups"] = len(pred)
+        res["heatup_mae"] = sum(abs(p - a) for p, a in zip(pred, actual, strict=True)) / len(pred)
+        res["heatup_mean_min"] = sum(actual) / len(actual)
+    return res
+
+
+def _ramp(x: float, good: float, zero: float) -> float:
+    """1 at or below ``good``, 0 at or above ``zero``, linear between."""
+    return min(1.0, max(0.0, (zero - x) / (zero - good)))
+
+
+def skill(rolling: Mapping[str, Any]) -> float | None:
+    """Held-out skill 0..1 from a :func:`rolling_origin` result: 1 when the 3-h RMSE is
+    ≤ 0.6 × persistence and the heat-up MAE ≤ 25 % of the mean duration, linear down to
+    0 at parity (RMSE = persistence) / 50 %. The smaller of the two. A part that was not
+    scored is left out; ``None`` when neither was."""
+    parts: list[float] = []
+    rmse, persist = rolling.get("rmse_3h"), rolling.get("persistence_rmse_3h")
+    if rmse is not None and persist is not None and persist > 0:
+        parts.append(_ramp(rmse / persist, SKILL_RMSE_GOOD, SKILL_RMSE_ZERO))
+    mae, dur = rolling.get("heatup_mae"), rolling.get("heatup_mean_min")
+    if mae is not None and dur is not None and dur > 0:
+        parts.append(_ramp(mae / dur, SKILL_MAE_GOOD, SKILL_MAE_ZERO))
+    return min(parts) if parts else None
+
+
+def maturity(
+    heatups: int, off_hours: float, nights: int, rolling: Mapping[str, Any]
+) -> tuple[float, str]:
+    """Maturity 0..1 and the name of the limiting factor (spec §3.6).
+
+    The minimum of three plain questions: ``"heating"`` = ``heatups / 8``; ``"cooling"``
+    = ``min(off_hours / 60, nights / 3)``; ``"skill"`` = :func:`skill` of the rolling
+    result, each capped at 1; a tie names the first of heating, cooling, skill. When
+    nothing was held out yet (:func:`skill` is ``None``) the value is 0 and the name is
+    the first of heating / cooling still below 1 (``"skill"`` when both are full).
+    """
+    s = skill(rolling)
+    heating = min(1.0, max(0.0, heatups / HEATUPS_FOR_FULL))
+    cooling = min(1.0, max(0.0, min(off_hours / OFF_HOURS_FOR_FULL, nights / NIGHTS_FOR_FULL)))
+    if s is None:
+        # nothing held out yet: unproven, so 0; but what is still missing first is the
+        # data (heating, cooling), and that is the limit worth showing
+        name = next(
+            (n for n, v in (("heating", heating), ("cooling", cooling)) if v < 1.0), "skill"
+        )
+        return 0.0, name
+    capped = (("heating", heating), ("cooling", cooling), ("skill", min(1.0, max(0.0, s))))
+    return min(capped, key=lambda f: f[1])[::-1]
+
+
+def cooling_exposure(ring: Grid) -> tuple[float, int]:
+    """(hours of clean cooling, nights) seen in the ring, for :func:`maturity`.
+
+    A cooling row has indoor data, effort known and ≤ 0.5, and is neither excluded nor a
+    window opening. A night is a 24-hour span (cut at 12:00 UTC) holding a run of at
+    least 4 h of cooling rows: the core has no time zone, so this is the nearest
+    timezone-free reading of "a night".
+    """
+    n = len(ring)
+    if ring.start_ts is None or n == 0:
+        return 0.0, 0
+    off = [
+        ring.indoor[k] is not None
+        and ring.effort[k] is not None
+        and not _heating(ring, k)
+        and not ring.excluded[k]
+        and not ring.window[k]
+        for k in range(n)
+    ]
+    nights: set[int] = set()
+    run = 0
+    for k in range(n + 1):
+        if k < n and off[k]:
+            run += 1
+            continue
+        if run >= NIGHT_MIN_OFF_ROWS:
+            mid = ring.ts(k - run) + run * ring.step_s / 2.0  # middle of the run
+            nights.add(math.floor((mid - 12 * 3600.0) / _DAY_S))
+        run = 0
+    return sum(off) * ring.step_minutes / 60.0, len(nights)
+
+
+def status_reasons(params: ZoneParams | None) -> tuple[str, ...]:
+    """Why parameters are limited, for the status attributes.
+
+    ``params.reason`` (``too_few_windows``, ``no_heating_contrast``, ``implausible``,
+    ``neighbor_lost``) plus the neighbour input: ``"neighbor_ring_short"`` when the
+    neighbour sensor works but the fine ring is too short to fit ``k_n``;
+    ``"neighbor_lost"`` when the sensor was lost (a retained ``k_n`` with the input
+    dropped). A room that never had a neighbour sensor reports neither.
+    """
+    if params is None:
+        return ()
+    out: list[str] = []
+    if params.reason:
+        out.append(params.reason)
+    if "neighbor" in params.dropped_inputs:
+        if params.neighbor_ring_short:
+            out.append("neighbor_ring_short")
+        elif params.k_n > 0:
+            out.append("neighbor_lost")
+    return tuple(dict.fromkeys(out))
+
+
+def derive_status(
+    params: ZoneParams | None,
+    *,
+    heatups: int,
+    rolling: Mapping[str, Any],
+    has_temperature: bool = True,
+    has_outdoor: bool = True,
+    window_open: bool = False,
+    data_age_s: float = 0.0,
+) -> Status:
+    """The zone's status (spec §3.6), first match wins:
+
+    ``no_temperature`` (no room sensor value) → ``stale`` (no usable data for 7 days) →
+    ``window_open`` → ``no_outdoor`` (neither outdoor sensor nor weather) →
+    ``unreliable`` (the plausibility check failed) → ``learning`` (no reliable
+    parameters yet) → ``provisional`` (fewer than 5 heat-ups, or the held-out 3-h error
+    not better than persistence, or too few held-out origins (10) to tell) → ``ready``.
+    """
+    if not has_temperature:
+        return Status.NO_TEMPERATURE
+    if data_age_s >= STALE_AFTER_S:
+        return Status.STALE
+    if window_open:
+        return Status.WINDOW_OPEN
+    if not has_outdoor:
+        return Status.NO_OUTDOOR
+    if params is not None and not params.reliable and params.reason == "implausible":
+        return Status.UNRELIABLE
+    if params is None or not params.reliable:
+        return Status.LEARNING
+    rmse, persist = rolling.get("rmse_3h"), rolling.get("persistence_rmse_3h")
+    better = (
+        rmse is not None
+        and persist is not None
+        and rolling.get("n_3h", 0) >= READY_MIN_SCORED
+        and rmse < persist
+    )
+    if heatups < READY_MIN_HEATUPS or not better:
+        return Status.PROVISIONAL
+    return Status.READY
