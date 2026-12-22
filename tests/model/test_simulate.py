@@ -172,25 +172,54 @@ def test_k_n_enters_only_with_the_neighbour_term():
     used = trajectory(_p(k_n=0.05, terms=("neighbor",)), None, 20.0, inp, Plan(0.0), 240, "frozen")
     assert (used[1:] < off[1:]).all()  # neighbours at 12 °C cool the room
     # the same with a companion node
-    house = HouseParams(a_h=1.0, b_h=0.02, k_z=0.02, c_h=0.0)
+    house = HouseParams(a_h=1.0, b_h=0.02, k_z=0.02, c_h=0.0, enabled=True)
     np.testing.assert_array_equal(
         trajectory(retained, house, 20.0, inp, Plan(0.0), 240, "together"), off
     )
 
 
-def test_unknown_neighbour_mean_drops_the_exchange():
+@pytest.mark.parametrize("nb0", [None, float("nan")])
+def test_unknown_neighbour_mean_is_frozen_at_the_room_temperature(nb0):
     p = _p(k_n=0.05, terms=("neighbor",))
     np.testing.assert_array_equal(
-        trajectory(p, None, 20.0, _inp(nb0=None), Plan(0.0), 120, "frozen"),
-        trajectory(_p(), None, 20.0, _inp(nb0=None), Plan(0.0), 120, "frozen"),
+        trajectory(p, None, 20.0, _inp(nb0=nb0), Plan(0.0), 120, "frozen"),
+        trajectory(p, None, 20.0, _inp(nb0=20.0), Plan(0.0), 120, "frozen"),
     )
+    house = HouseParams(a_h=1.0, b_h=0.02, k_z=0.02, c_h=0.0, enabled=True)
+    np.testing.assert_array_equal(
+        trajectory(p, house, 20.0, _inp(nb0=nb0), Plan(0.0), 120, "together"),
+        trajectory(p, house, 20.0, _inp(nb0=20.0), Plan(0.0), 120, "together"),
+    )
+
+
+def test_non_finite_values_are_unreachable():
+    p, inp, nan, inf = _p(), _inp(), float("nan"), float("inf")
+    for t0, target, cap in ((nan, 21.0, 360.0), (18.0, nan, 360.0), (18.0, 21.0, nan)):
+        assert time_to_target(p, None, t0, inp, None, "frozen", target, cap) is None
+        assert latest_start(p, None, t0, inp, "frozen", 300.0, target, cap) is None
+    for arrival in (nan, inf):
+        assert latest_start(p, None, 18.0, inp, "frozen", arrival, 21.0, 360.0) is None
+    assert latest_start(p, None, 18.0, inp, "frozen", 300.0, 21.0, inf) is None
+
+
+def test_plan_none_coasts_in_trajectory_and_heats_in_time_to_target():
+    p = _p()
+    coast = trajectory(p, None, 18.0, _inp(), None, 60, "frozen")
+    assert coast[-1] < 18.0
+    heat = time_to_target(p, None, 18.0, _inp(), None, "frozen", 19.0, 360.0)
+    assert heat == time_to_target(p, None, 18.0, _inp(), Plan(0.0), "frozen", 19.0, 360.0)
+
+
+def test_house_params_enabled_has_no_default():
+    with pytest.raises(TypeError):
+        HouseParams(a_h=1.0, b_h=0.02, k_z=0.02, c_h=0.0)  # type: ignore[call-arg]
 
 
 # ----- house scenarios -----------------------------------------------------------------
 def test_a_still_companion_node_is_the_frozen_neighbour():
     p = _p(k_n=0.03, terms=("neighbor",), tau_h_min=15.0, d_min=10)
     inp = _inp(nb0=17.0, q0=0.3)
-    still = HouseParams(a_h=0.0, b_h=0.0, k_z=0.0, c_h=0.0)
+    still = HouseParams(a_h=0.0, b_h=0.0, k_z=0.0, c_h=0.0, enabled=True)
     frozen = trajectory(p, None, 19.0, inp, Plan(20.0), 360, "frozen")
     for scenario in ("together", "alone"):
         np.testing.assert_allclose(
@@ -201,7 +230,7 @@ def test_a_still_companion_node_is_the_frozen_neighbour():
 def test_a_disabled_companion_node_or_frozen_scenario_freezes_the_neighbours():
     p = _p(k_n=0.03, terms=("neighbor",))
     inp = _inp(nb0=17.0)
-    house = HouseParams(a_h=1.0, b_h=0.02, k_z=0.02, c_h=0.0)
+    house = HouseParams(a_h=1.0, b_h=0.02, k_z=0.02, c_h=0.0, enabled=True)
     frozen = trajectory(p, None, 19.0, inp, Plan(0.0), 240, "frozen")
     np.testing.assert_array_equal(trajectory(p, house, 19.0, inp, Plan(0.0), 240, "frozen"), frozen)
     np.testing.assert_array_equal(
@@ -212,7 +241,7 @@ def test_a_disabled_companion_node_or_frozen_scenario_freezes_the_neighbours():
 
 def test_heating_together_is_faster_than_alone():
     p = _p(k_n=0.03, terms=("neighbor",), tau_h_min=15.0)
-    house = HouseParams(a_h=1.5, b_h=0.03, k_z=0.01, c_h=0.0)
+    house = HouseParams(a_h=1.5, b_h=0.03, k_z=0.01, c_h=0.0, enabled=True)
     inp = _inp(nb0=16.0)
     together = time_to_target(p, house, 16.0, inp, Plan(0.0), "together", 20.0, 720.0)
     alone = time_to_target(p, house, 16.0, inp, Plan(0.0), "alone", 20.0, 720.0)
@@ -223,7 +252,7 @@ def test_heating_together_is_faster_than_alone():
 def test_coupled_update_is_exact():
     """Both states with constant inputs relax to the steady state of the 2×2 system."""
     p = _p(k_n=0.03, terms=("neighbor",))
-    house = HouseParams(a_h=1.0, b_h=0.02, k_z=0.01, c_h=0.05)
+    house = HouseParams(a_h=1.0, b_h=0.02, k_z=0.01, c_h=0.05, enabled=True)
     out = 5.0
     M = np.array([[-(p.b_o + p.k_n), p.k_n], [house.k_z, -(house.b_h + house.k_z)]])
     g = np.array([p.a + p.c + p.b_o * out, house.a_h + house.c_h + house.b_h * out])

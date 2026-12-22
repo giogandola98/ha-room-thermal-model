@@ -23,7 +23,7 @@ from typing import Literal, NamedTuple
 
 import numpy as np
 
-from .features import COLD_REF_C, RingPrep, nan_array, prepare_ring
+from .features import COLD_REF_C, RingPrep, Windows, nan_array, prepare_ring
 from .lag import lowpass
 from .ring import FineRing
 from .types import ZoneParams
@@ -147,6 +147,14 @@ def room_terms(p: ZoneParams) -> tuple[float, float, float]:
     return k_n, s, a1
 
 
+def room_drive(p: ZoneParams, q: np.ndarray, out: np.ndarray, sun: np.ndarray) -> np.ndarray:
+    """Heat input of the room equation without the losses, K/h:
+    ``(a + a1·(T_ref − T_out))·q + c + s·I_sun`` (only the terms in ``p.terms``). Shared
+    by :func:`room_rollout` and the coupled update of :mod:`rtm_core.simulate`."""
+    _, s, a1 = room_terms(p)
+    return (p.a + a1 * (COLD_REF_C - out)) * q + p.c + s * sun
+
+
 def room_rollout(
     p: ZoneParams,
     T0: np.ndarray | float,
@@ -173,7 +181,7 @@ def room_rollout(
     one = q.ndim == 1
     q2 = q[None, :] if one else q
     out2 = np.asarray(out, dtype=float).reshape(q2.shape)
-    k_n, s, a1 = room_terms(p)
+    k_n, s, _ = room_terms(p)
     zero = np.zeros_like(q2)
     nb2 = np.asarray(nb, dtype=float).reshape(q2.shape) if k_n > 0 else zero
     sun2 = np.asarray(sun, dtype=float).reshape(q2.shape) if s > 0 else zero
@@ -184,7 +192,7 @@ def room_rollout(
     res = np.empty_like(q2)
     for j in range(q2.shape[1]):
         o = out2[:, j]
-        drive = (p.a + a1 * (COLD_REF_C - o)) * q2[:, j] + p.c + s * sun2[:, j]
+        drive = room_drive(p, q2[:, j], o, sun2[:, j])
         if loss > 0:
             teq = (p.b_o * o + k_n * nb2[:, j] + drive) / loss
             T = teq + (T - teq) * decay
@@ -230,6 +238,26 @@ def open_loop_sse(
     return sse, int(ok.sum()) * h_rows
 
 
+def window_sse(p: ZoneParams, windows: Windows) -> tuple[float, float]:
+    """Weighted squared error of the windows' temperature change predicted by the
+    integral balance of ``p`` (``a·Iq − b_o·Iout − k_n·Inb + c·hours + s·Isun +
+    a1·Iq_cold``, only the terms in ``p.terms``): ``(Σ w·e², Σ w)`` over the windows with
+    every needed value finite. Used by :func:`search_lag` to score archive hours, which
+    have no 5-minute rows for an open-loop run."""
+    k_n, s, a1 = room_terms(p)
+    pred = p.a * windows.Iq - p.b_o * windows.Iout + p.c * windows.hours
+    if k_n > 0:
+        pred = pred - k_n * windows.Inb
+    if s > 0:
+        pred = pred + s * windows.Isun
+    if a1 > 0:
+        pred = pred + a1 * windows.Iq_cold
+    e = np.asarray(windows.y, dtype=float) - pred
+    w = np.asarray(windows.w, dtype=float)
+    ok = np.isfinite(e) & np.isfinite(w) & (w > 0)
+    return float((w[ok] * e[ok] ** 2).sum()), float(w[ok].sum())
+
+
 def lag_candidates(emitter: EmitterKind) -> list[tuple[float, int]]:
     """The grid of ``emitter`` in increasing lag (``τ_h + d``, then ``d``)."""
     if emitter not in LAG_GRIDS:
@@ -250,6 +278,7 @@ def search_lag(
     sun: np.ndarray | None = None,
     prep: RingPrep | None = None,
     incumbent: tuple[float, int] | None = None,
+    archive: Callable[[float, int], Windows] | None = None,
 ) -> tuple[float, int] | None:
     """Emitter lag ``(τ_h min, d min)`` on the grid of ``emitter`` (:data:`LAG_GRIDS`).
 
@@ -268,6 +297,13 @@ def search_lag(
     ``out`` / ``nb`` / ``sun``: per-row inputs (default: the ring's outdoor and
     neighbour columns, no sun). ``prep``: :func:`rtm_core.features.prepare_ring` of the
     ring, computed here when not given.
+
+    ``archive(τ_h, d)``: the archive windows at that lag (recomputed ``q`` with its
+    error-bounded weights, :func:`rtm_core.features.windows_from_archive`). Their
+    weighted squared error of the hourly temperature change (:func:`window_sse`) joins
+    the ring's open-loop squared errors: the score is then
+    ``sqrt((SSE_ring + Σw·e²) / (n_ring + Σw))``. A 14-day ring alone cannot tell
+    close radiator lags apart (the coupled synthetic room lands on (0, 10) for (0, 20)).
     """
     cands = lag_candidates(emitter)
     inc = None if incumbent is None else (float(incumbent[0]), int(incumbent[1]))
@@ -287,7 +323,11 @@ def search_lag(
             scores.append(math.inf)
             continue
         sse, cnt = open_loop_sse(p, q, data)
-        scores.append(math.sqrt(sse / cnt) if cnt else math.inf)
+        n = float(cnt)
+        if archive is not None:
+            a_sse, a_w = window_sse(p, archive(tau, d))
+            sse, n = sse + a_sse, n + a_w
+        scores.append(math.sqrt(sse / n) if cnt and n > 0 else math.inf)
     return _pick_lag(cands, scores, inc)
 
 

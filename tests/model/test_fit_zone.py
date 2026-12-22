@@ -570,6 +570,8 @@ def test_fit_zone_on_730_days_of_archive_is_fast():
     cols = _archive_cols(730)
     win = windows_from_archive(cols, cols["out_sensor"], None)
     assert len(win.y) == 730 * 24
+    # k_n is fitted on ring windows only: the newest 14 days stand in for the ring
+    win = win._replace(archive=win.ts < win.ts.max() - 14 * 86400)
     fit_zone(win, ("neighbor", "cold_gain"), quantum=0.1)  # warm-up
     best = math.inf
     for _ in range(3):

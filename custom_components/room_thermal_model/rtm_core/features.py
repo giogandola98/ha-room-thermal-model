@@ -16,7 +16,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .episodes import learning_effort
-from .lag import hourly_state
+from .lag import hourly_state, lowpass
 from .ring import FineRing
 from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
 
@@ -31,7 +31,16 @@ HOUR_S = 3600
 SWITCH_DQ = 0.05  # a row-to-row change of q larger than this is a heat switch
 SWITCH_WEIGHT = 0.2  # weight of a ring window that contains a heat switch
 SWITCH_HOUR_U = (0.05, 0.95)  # archive hour with u_mean strictly inside: a switch inside
-RECOMPUTE_SWITCH_WEIGHT = 0.1  # recomputed q of an hour after a heat change (sub-hour lag)
+# recomputed-q error scale, weight 1 / (1 + (err / σ_q)²) of a recomputed archive hour
+# (err = recompute_error). Fixed, not tuned per room: chosen so that about half of the
+# recomputed heating evidence survives on radiator rooms (synthetic radiator, 14-day ring
+# + 730-day recomputed archive: 41-48 % at the lag found, seeds 1-3, just under the 50 %
+# aimed at). The neighbour exchange, which needs the sub-hour timing, is not fitted on
+# the archive at all (rtm_core.estimate.fit_zone), so this weight only has to keep a,
+# b_o, c, s, a1 honest.
+RECOMPUTE_SIGMA_Q = 0.15
+_SUB = 12  # 5-minute rows per hour (recompute error bound)
+_SUB_MIN = 60.0 / _SUB
 # (heating thresholds: see the note in rtm_core.estimate)
 
 
@@ -125,6 +134,9 @@ class Windows(NamedTuple):
     - ``throttled``: True where the reported heat is not the delivered heat (valve
       throttling). Such windows count for the heating-contrast check (the heat *signal*
       is what the check is about) but are never fitted. ``None`` = no window throttled.
+    - ``archive``: True for archive hours (:func:`windows_from_archive`), False for ring
+      windows; ``None`` = all from the ring. The neighbour exchange ``k_n`` is fitted on
+      the ring windows only (:func:`rtm_core.estimate.fit_zone`).
 
     ``Inb`` / ``Isun`` are NaN where the neighbour mean / solar index is unknown: such a
     window is only dropped when the fit uses that term.
@@ -140,6 +152,7 @@ class Windows(NamedTuple):
     w: np.ndarray
     ts: np.ndarray
     throttled: np.ndarray | None = None
+    archive: np.ndarray | None = None
 
 
 class RingPrep(NamedTuple):
@@ -290,25 +303,33 @@ def archive_weights(ts: np.ndarray, valid_min: np.ndarray) -> np.ndarray:
     return decay * np.clip(np.asarray(valid_min, dtype=float) / 60.0, 0.0, 1.0)
 
 
-def _recompute_unsure(full_u: np.ndarray, tau_h_min: float, d_min: float) -> np.ndarray:
-    """Hours (consecutive grid) whose ``q`` recomputed from hourly ``u`` is unsure: with a
-    sub-hour delay (``d`` < 60 min), ``u`` changed (> 0.05) between the hour and the hour
-    before it when the delay is not 0 (the delayed hour mixes both), and once more between
-    that hour and the one before it when there is a lag (the state carries the previous
-    hour). A recomputation that is exact for hour-constant ``u`` (no lag and a delay of 0
-    or whole hours) and longer delays are not marked: the latter is the slab regime,
-    where the timing inside the hour is smoothed by ``τ_h``.
+def recompute_error(full_u: np.ndarray, tau_h_min: float, d_min: float) -> np.ndarray:
+    """Bound on the error of the hour mean of ``q`` recomputed from hourly ``u`` means
+    (consecutive-hour grid, NaN = unknown).
+
+    Only the hour means of ``u`` are known, not when inside the hour the heat was on. The
+    bound is the spread of the hour mean of ``q`` between the two extreme placements:
+    every hour's ``u`` delivered as one block at the start of the hour (``[0, u]``) or
+    at its end (``[1 − u, 1]``), each run through the emitter lag ``(τ_h, d)`` on the
+    5-minute grid (:func:`rtm_core.lag.lowpass`). 0 where ``u`` is 0 or 1 over every
+    hour that reaches the hour through the lag; NaN where the state is unknown.
     """
-    n = len(full_u)
-    unsure = np.zeros(n, dtype=bool)
-    if d_min >= 60.0 or n < 2:
-        return unsure
-    back = (1 if d_min > 0 else 0) + (1 if tau_h_min > 0 else 0)
-    # changed[i]: u changed between hours i and i+1 (NaN: unknown, q is NaN there anyway)
-    changed = ~(np.abs(np.diff(full_u)) <= SWITCH_DQ)
-    for j in range(1, back + 1):  # hour k looks at the change between k−j and k−j+1
-        unsure[j:] |= changed[: n - j]
-    return unsure
+    u = np.asarray(full_u, dtype=float)
+    n = len(u)
+    if n == 0:
+        return np.empty(0)
+    lo = np.arange(_SUB) / _SUB
+    p = u[:, None]
+    early = np.clip((p - lo) * _SUB, 0.0, 1.0)  # on during [0, u]
+    late = np.clip((lo + 1.0 / _SUB - (1.0 - p)) * _SUB, 0.0, 1.0)  # on during [1 − u, 1]
+    d_rows = int(round(float(d_min) / _SUB_MIN))
+    q = [
+        lowpass(np.where(np.isfinite(p), x, np.nan).reshape(-1), tau_h_min, d_rows, _SUB_MIN)
+        .reshape(n, _SUB)
+        .mean(axis=1)
+        for x in (early, late)
+    ]
+    return np.abs(q[0] - q[1])
 
 
 def windows_from_archive(
@@ -319,6 +340,7 @@ def windows_from_archive(
     tau_h_min: float | None = None,
     d_min: float = 0.0,
     switch_weight: float = SWITCH_WEIGHT,
+    sigma_q: float = RECOMPUTE_SIGMA_Q,
 ) -> Windows:
     """One window per archive hour (``H`` = 1 h, ``y = t_end − t_start``).
 
@@ -339,8 +361,10 @@ def windows_from_archive(
     takes ``u`` constant inside the hour: on the synthetic radiator ``a`` +3–6 %. Where
     ``u`` changes between the hours a recomputed hour depends on, the switch time inside
     the hour is unknown and that error follows the heating schedule, which ``k_n`` and
-    ``c`` absorb (``k_n`` ≈ 2× on the coupled synthetic room with ``d`` = 20 min); such
-    hours get ``RECOMPUTE_SWITCH_WEIGHT`` (×0.1, :func:`_recompute_unsure`).
+    ``c`` absorb (``k_n`` ≈ 2× on the coupled synthetic room with ``d`` = 20 min). Each
+    recomputed hour is weighted by ``1 / (1 + (err / σ_q)²)``, ``err`` the bound of
+    :func:`recompute_error` at the lag asked for and ``σ_q`` = ``sigma_q``
+    (:data:`RECOMPUTE_SIGMA_Q`; ``inf`` = no error weighting).
 
     Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH``, rows with no valid minutes
     and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor / ``q`` are dropped;
@@ -368,8 +392,9 @@ def windows_from_archive(
             full = np.full(int(pos.max()) + 1, np.nan)
             full[pos] = u
             qm = np.where(same, qm, hourly_state(full, tau_h_min, d_min)[pos])
-            unsure = _recompute_unsure(full, tau_h_min, d_min)[pos] & ~same
-            weights = np.where(unsure, weights * RECOMPUTE_SWITCH_WEIGHT, weights)
+            err = recompute_error(full, tau_h_min, d_min)[pos]
+            w_err = 1.0 / (1.0 + (err / sigma_q) ** 2)  # NaN: unknown state
+            weights = np.where(same, weights, weights * np.nan_to_num(w_err))
     lo, hi = SWITCH_HOUR_U
     weights = np.where((u > lo) & (u < hi), weights * switch_weight, weights)
     t0, t1, tm = cols["t_start"], cols["t_end"], cols["t_mean"]
@@ -395,22 +420,29 @@ def windows_from_archive(
         w=weights[keep],
         ts=ts[keep].astype(float),
         throttled=(cols["flags"][keep] & F_THROTTLE) != 0,
+        archive=np.ones(len(q_k), dtype=bool),
     )
 
 
 def concat_windows(*parts: Windows) -> Windows:
     """Windows of several sources (archive hours, ring windows) in one set, in order.
 
-    A part without ``throttled`` counts as not throttled.
+    A part without ``throttled`` counts as not throttled, one without ``archive`` as ring
+    windows.
     """
-    fields = [f for f in Windows._fields if f != "throttled"]
+    fields = [f for f in Windows._fields if f not in ("throttled", "archive")]
     cols = {
         f: np.concatenate([np.asarray(getattr(p, f), dtype=float) for p in parts]) for f in fields
     }
-    thr = np.concatenate(
-        [
-            np.zeros(len(p.y), dtype=bool) if p.throttled is None else np.asarray(p.throttled, bool)
-            for p in parts
-        ]
-    )
-    return Windows(**cols, throttled=thr)
+
+    def flags(name: str) -> np.ndarray:
+        return np.concatenate(
+            [
+                np.zeros(len(p.y), dtype=bool)
+                if getattr(p, name) is None
+                else np.asarray(getattr(p, name), bool)
+                for p in parts
+            ]
+        )
+
+    return Windows(**cols, throttled=flags("throttled"), archive=flags("archive"))

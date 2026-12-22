@@ -93,7 +93,7 @@ class HouseParams(NamedTuple):
     b_h: float
     k_z: float
     c_h: float
-    enabled: bool = True
+    enabled: bool
     horizons_ok: tuple[int, ...] = ()
 
 

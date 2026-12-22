@@ -34,8 +34,7 @@ from typing import Literal, NamedTuple
 
 import numpy as np
 
-from .emitter import room_rollout, room_terms
-from .features import COLD_REF_C
+from .emitter import room_drive, room_rollout, room_terms
 from .lag import lowpass
 from .types import HouseParams, Plan, ZoneParams
 
@@ -60,9 +59,10 @@ class Inputs(NamedTuple):
     """Inputs along the horizon.
 
     ``out(m)`` / ``sun(m)``: outdoor temperature (°C) / solar index ``m`` minutes from
-    now (``sun`` ``None`` = no sun). ``nb0``: neighbour mean now (``None`` = unknown: the
-    exchange term is left out). ``q0``: emitter state now (0..1). ``floor_c``: setback
-    floor the thermostat holds (``None`` = none).
+    now (``sun`` ``None`` = no sun). ``nb0``: neighbour mean now (``None`` or NaN =
+    unknown: imputed as the room temperature now, held frozen, so the exchange starts at
+    0). ``q0``: emitter state now (0..1). ``floor_c``: setback floor the thermostat holds
+    (``None`` = none).
     """
 
     out: Callable[[float], float]
@@ -113,7 +113,7 @@ def _coupled(
     floor_c: float | None,
 ) -> np.ndarray:
     """``T`` after each step, with ``T_nb`` simulated by the companion node."""
-    k_n, s, a1 = room_terms(p)
+    k_n, _, _ = room_terms(p)
     M = np.array([[-(p.b_o + k_n), k_n], [house.k_z, -(house.b_h + house.k_z)]], dtype=float)
     dt = STEP_MIN / 60.0
     aug = np.zeros((4, 4))
@@ -121,7 +121,7 @@ def _coupled(
     aug[:2, 2:] = np.eye(2) * dt
     E = _expm(aug)
     phi, gam = E[:2, :2], E[:2, 2:]  # x+ = Φ·x + Γ·g, Γ = ∫₀^dt e^{M s} ds
-    g_T = (p.a + a1 * (COLD_REF_C - out)) * q + p.c + s * sun + p.b_o * out
+    g_T = room_drive(p, q, out, sun) + p.b_o * out
     g_nb = house.a_h * q_h + house.c_h + house.b_h * out
     x = np.array([t0_c, nb0], dtype=float)
     res = np.empty(len(q))
@@ -145,15 +145,17 @@ def trajectory(
     """Room temperature at ``0, 5, …`` minutes up to ``minutes`` (rounded up to a whole
     step): ``ceil(minutes/5) + 1`` values, the first one ``t0_c``.
 
-    ``plan`` ``None`` = coast (``u = 0``). ``k_n`` enters only with ``"neighbor"`` in
-    ``p.terms`` and a known ``inp.nb0``; the companion node only when ``house`` is enabled,
-    the exchange is used and ``scenario`` is not ``"frozen"``.
+    ``plan`` ``None`` = **coast**: no heat (``u = 0``) over the whole horizon (unlike
+    :func:`time_to_target`, where ``None`` means heating from now). ``k_n`` enters only
+    with ``"neighbor"`` in ``p.terms``; an unknown ``inp.nb0`` is imputed as ``t0_c``.
+    The companion node is used only when ``house`` is enabled, the exchange is used and
+    ``scenario`` is not ``"frozen"``.
     """
     n = _rows(minutes)
     k_n, s, _ = room_terms(p)
-    if k_n > 0 and inp.nb0 is None:  # no neighbour mean: the exchange is left out
-        p = p._replace(terms=tuple(t for t in p.terms if t != "neighbor"))
-        k_n = 0.0
+    nb0 = inp.nb0
+    if nb0 is None or not math.isfinite(nb0):  # unknown: frozen at the room temperature
+        nb0 = float(t0_c)
     m = np.arange(n) * STEP_MIN
     out = np.array([inp.out(float(v)) for v in m], dtype=float)
     sun = (
@@ -167,11 +169,11 @@ def trajectory(
         return np.array([float(t0_c)])
     coupled = house is not None and house.enabled and k_n > 0 and scenario in ("together", "alone")
     if coupled:
-        assert house is not None and inp.nb0 is not None
+        assert house is not None
         q_h = q if scenario == "together" else np.zeros(n)
-        T = _coupled(p, house, t0_c, inp.nb0, q, q_h, out, sun, inp.floor_c)
+        T = _coupled(p, house, t0_c, nb0, q, q_h, out, sun, inp.floor_c)
     else:
-        nb = np.full(n, np.nan if inp.nb0 is None else float(inp.nb0))
+        nb = np.full(n, float(nb0))
         T = room_rollout(p, float(t0_c), q, out, nb, sun, STEP_MIN, inp.floor_c)
     return np.r_[float(t0_c), T]
 
@@ -198,9 +200,15 @@ def time_to_target(
     target_c: float,
     max_minutes: float,
 ) -> float | None:
-    """Minutes from now until the simulated room reaches ``target_c`` under ``plan``
-    (``None`` = ``Plan(0.0)``: heat at ``u = 1`` from now); ``0.0`` when already there,
-    ``None`` when not within ``max_minutes`` (the horizon cap)."""
+    """Minutes from now until the simulated room reaches ``target_c`` under ``plan``;
+    ``0.0`` when already there, ``None`` when not within ``max_minutes`` (the horizon
+    cap) or when ``t0_c``, ``target_c`` or ``max_minutes`` is not finite.
+
+    ``plan`` ``None`` = ``Plan(0.0)``: **heat at u = 1 from now** (unlike
+    :func:`trajectory`, where ``None`` means coasting).
+    """
+    if not all(math.isfinite(float(v)) for v in (t0_c, target_c, max_minutes)):
+        return None
     traj = trajectory(p, house, t0_c, inp, plan or Plan(0.0), max_minutes, scenario)
     hit = _crossing(traj, target_c)
     return None if hit is None or hit > max_minutes else hit
@@ -226,10 +234,14 @@ def latest_start(
     ``arrival_min`` when coasting already arrives warm enough; ``0.0`` when it should
     already have started (heating now still reaches the target within ``max_minutes``);
     ``None`` when unreachable — not reachable within ``max_minutes`` from now, or the
-    heat needed before the arrival is longer than ``max_minutes``. Bisection over at
+    heat needed before the arrival is longer than ``max_minutes`` — or when ``t0_c``,
+    ``target_c``, ``arrival_min`` or ``max_minutes`` is not finite. An arrival in the
+    past counts as now. Bisection over at
     most 10 simulations, resolution ≤ 3 minutes for a 720-minute cap; the returned start
     is on the side that reaches the target.
     """
+    if not all(math.isfinite(float(v)) for v in (t0_c, target_c, arrival_min, max_minutes)):
+        return None
     arrival = max(0.0, float(arrival_min))
 
     def ok(start: float) -> bool:

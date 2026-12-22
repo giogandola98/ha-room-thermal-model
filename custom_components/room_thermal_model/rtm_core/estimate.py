@@ -162,6 +162,7 @@ class _Design(NamedTuple):
     fit: np.ndarray  # usable, not throttled, passing the acceptance test
     heating: np.ndarray  # Iq > 0.3·hours
     rate: np.ndarray  # Iq / hours
+    ring: np.ndarray | None  # ring window (not archive); None = no archive window at all
 
 
 def _design(
@@ -203,7 +204,10 @@ def _design(
         fit &= ~(heating & (rel > QUANT_MAX_REL))
     with np.errstate(divide="ignore", invalid="ignore"):
         rate = iq / hours
-    return _Design(X, y, w, names, usable, fit, heating, rate)
+    ring = None
+    if windows.archive is not None and np.asarray(windows.archive, dtype=bool).any():
+        ring = ~np.asarray(windows.archive, dtype=bool)
+    return _Design(X, y, w, names, usable, fit, heating, rate, ring)
 
 
 def _estimate(g: _Gram, names: list[str]) -> np.ndarray:
@@ -224,6 +228,51 @@ def _estimate(g: _Gram, names: list[str]) -> np.ndarray:
         theta[rest] = sub
         theta[ci] = c
     return theta
+
+
+def _estimate_kn_ring(g: _Gram, g_ring: _Gram | None, names: list[str]) -> np.ndarray:
+    """:func:`_estimate`, with ``k_n`` (when fitted) from the ring windows only.
+
+    The neighbour exchange needs the sub-hour timing of the heat, which archive hours
+    recomputed from hourly ``u`` do not have (``k_n`` ≈ 2× on the coupled synthetic room).
+    Stage 1: the full model on the ring Gram ``g_ring`` gives ``k_n``. Stage 2: the
+    other parameters on all windows (``g``) with ``k_n`` fixed, its column moved to the
+    right-hand side (``y + k_n·Inb``). ``g_ring`` ``None`` (no archive window): one fit.
+    """
+    if g_ring is None or "k_n" not in names:
+        return _estimate(g, names)
+    k = names.index("k_n")
+    kn = float(_estimate(g_ring, names)[k])
+    rest = [j for j in range(len(names)) if j != k]
+    sub = _Gram(
+        g.G[np.ix_(rest, rest)],
+        g.b[rest] - kn * g.G[rest, k],
+        g.yy - 2.0 * kn * g.b[k] + kn * kn * g.G[k, k],
+        g.wsum,
+    )
+    theta = np.zeros(len(names))
+    theta[rest] = _estimate(sub, [names[j] for j in rest])
+    theta[k] = kn
+    return theta
+
+
+def _grams(D: _Design, ok: np.ndarray) -> tuple[_Gram, _Gram | None]:
+    g = _Gram.of(D.X[ok], D.y[ok], D.w[ok])
+    if D.ring is None:
+        return g, None
+    r = ok & D.ring
+    return g, _Gram.of(D.X[r], D.y[r], D.w[r])
+
+
+def ring_supports_neighbor(windows: Windows, *, quantum: float) -> bool:
+    """Whether the ring windows can identify ``k_n`` (stage 1 of :func:`fit_zone`): at
+    least 48 fitted ring windows with a neighbour value, 24 of them heating. Always True
+    without archive windows (then the one fit's own checks apply)."""
+    D = _design(windows, ("neighbor",), quantum)
+    if D.ring is None:
+        return True
+    r = D.fit & D.ring
+    return int(r.sum()) >= MIN_WINDOWS and int(D.heating[r].sum()) >= CONTRAST_MIN_HEATING
 
 
 def fit_zone(
@@ -256,6 +305,12 @@ def fit_zone(
     acceptance test) → ``"no_heating_contrast"`` too; fewer than 48 fitted windows →
     ``"too_few_windows"``; :func:`plausible` fails → ``"implausible"``.
     ``tau_h_min`` / ``d_min`` (the emitter lag ``Iq`` was built with) are echoed.
+
+    With archive windows (``windows.archive``) and ``"neighbor"`` in ``terms``, ``k_n``
+    comes from the ring windows only and the rest from all windows with ``k_n`` fixed
+    (:func:`_estimate_kn_ring`); when the ring cannot identify it
+    (:func:`ring_supports_neighbor`) the fit is ``"too_few_windows"``
+    (:func:`select_model` then treats the neighbour as lost).
     """
     used = tuple(t for t in TERMS if t in terms)
     D = _design(windows, terms, quantum)
@@ -276,9 +331,15 @@ def fit_zone(
     if reason is None and n_fit < MIN_WINDOWS:
         reason = "too_few_windows"
 
+    if (
+        reason is None
+        and "neighbor" in used
+        and not ring_supports_neighbor(windows, quantum=quantum)
+    ):
+        reason = "too_few_windows"
     theta = np.zeros(len(D.names))
     if n_fit >= len(D.names):
-        theta = _estimate(_Gram.of(D.X[ok], D.y[ok], D.w[ok]), D.names)
+        theta = _estimate_kn_ring(*_grams(D, ok), D.names)
     p = _theta_params(theta, D.names, used, tau_h_min, d_min)._replace(n_windows=n_fit)
     if reason is None and not plausible(p)[0]:
         reason = "implausible"
@@ -369,7 +430,7 @@ def open_loop_cv(
     wblock_end = ((np.maximum(wend - 1.0, wts) - origin) // day).astype(np.int64)
     sblock = ((sts - origin) // day).astype(np.int64)
     sfold = (sblock % folds).astype(int)
-    total = _Gram.of(D.X[ok], D.y[ok], D.w[ok])
+    total, total_ring = _grams(D, ok)
     n_ok = int(ok.sum())
     sse = 0.0
     cnt = 0
@@ -382,7 +443,9 @@ def open_loop_cv(
         held = ok & (np.isin(wblock, blocks) | np.isin(wblock_end, blocks))
         if n_ok - int(held.sum()) < MIN_WINDOWS:
             continue
-        theta = _estimate(total - _Gram.of(D.X[held], D.y[held], D.w[held]), D.names)
+        g_held, g_held_ring = _grams(D, held)
+        g_ring = None if total_ring is None or g_held_ring is None else total_ring - g_held_ring
+        theta = _estimate_kn_ring(total - g_held, g_ring, D.names)
         p = _theta_params(theta, D.names, terms, 0.0, 0)
         s_, n_ = open_loop_sse(p, q, data, data.starts[sel])
         sse += s_
@@ -529,6 +592,8 @@ def select_model(
       implausible fit is reported as ``"neighbor_lost"`` instead of ``"implausible"``.
       Once the sensor reports again (half of the last 14 days), ``"neighbor"`` is a
       candidate again and selection decides as usual.
+    - **Ring too short for k_n** (:func:`ring_supports_neighbor`; ``k_n`` is fitted on
+      ring windows only when there are archive windows): handled like a lost neighbour.
     """
     dropped = list(missing_inputs(windows))
     data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q,))
@@ -542,6 +607,10 @@ def select_model(
             have = float(np.isfinite(arr[data.starts]).mean())
         if have < INPUT_MIN_SHARE:
             dropped.append(term)
+    if "neighbor" not in dropped and not ring_supports_neighbor(windows, quantum=quantum):
+        # k_n is identified on the ring windows only: a ring too short for it is handled
+        # like a lost neighbour (last good k_n kept, else the term is not offered)
+        dropped.append("neighbor")
     dropped = [t for t in TERMS if t in dropped]
     cands = tuple(t for t in TERMS if t not in dropped)
     require = tuple(t for t in cands if t in ("neighbor", "solar"))
