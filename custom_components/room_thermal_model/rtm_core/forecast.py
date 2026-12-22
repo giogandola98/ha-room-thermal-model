@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 
 from .base import ForecastPoint
-from .grid import ts_of
+from .ring import ts_of
 
 MAX_MINUTES = 48 * 60.0
 

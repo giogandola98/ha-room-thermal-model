@@ -23,10 +23,12 @@ so raw state rows never pile up:
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
+from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, PERCENTAGE
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
@@ -39,6 +41,7 @@ from .const import (
 )
 from .inputs import ZoneInputs, build_sample
 from .rtm_core.base import Sample
+from .rtm_core.types import F_BACKFILL, HourRow
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -217,6 +220,48 @@ def _neighbor_points(
     )
 
 
+async def _async_statistics(
+    hass: HomeAssistant,
+    inputs: ZoneInputs,
+    entity_ids: set[str],
+    start: datetime,
+    end: datetime,
+    types: set[str],
+    what: str,
+) -> dict[str, list[Any]]:
+    """Hourly long-term statistics of ``entity_ids`` (empty when unavailable).
+
+    Runs ``statistics_during_period`` in the recorder executor, in °C for temperature
+    sensors. Empty when the recorder is not loaded, nothing is asked for, or the read fails.
+    """
+    if not entity_ids or "recorder" not in hass.config.components:
+        return {}
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.statistics import statistics_during_period
+    from homeassistant.const import UnitOfTemperature
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        return await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start,
+            end,
+            entity_ids,
+            "hour",
+            {"temperature": UnitOfTemperature.CELSIUS},
+            types,
+        )
+    except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
+        _LOGGER.warning(
+            "Could not read %s statistics for %s: %s",
+            what,
+            inputs.room_sensor or inputs.climate,
+            err,
+        )
+        return {}
+
+
 async def async_load_neighbor_statistics(
     hass: HomeAssistant, inputs: ZoneInputs, start: datetime, end: datetime
 ) -> list[tuple[float, float]]:
@@ -226,25 +271,132 @@ async def async_load_neighbor_statistics(
     measurement sensors for years: they rebuild the neighbour column of data older than
     the state history. Empty when unavailable.
     """
-    if not inputs.neighbor_sensors or "recorder" not in hass.config.components:
-        return []
-    from homeassistant.components.recorder import get_instance
-    from homeassistant.components.recorder.statistics import statistics_during_period
-    from homeassistant.const import UnitOfTemperature
-    from sqlalchemy.exc import SQLAlchemyError
-
-    try:
-        stats = await get_instance(hass).async_add_executor_job(
-            statistics_during_period,
-            hass,
-            start,
-            end,
-            set(inputs.neighbor_sensors),
-            "hour",
-            {"temperature": UnitOfTemperature.CELSIUS},
-            {"mean"},
-        )
-    except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
-        _LOGGER.warning("Could not read neighbour statistics for %s: %s", inputs.climate, err)
-        return []
+    stats = await _async_statistics(
+        hass, inputs, set(inputs.neighbor_sensors), start, end, {"mean"}, "neighbour"
+    )
     return _neighbor_points(stats, inputs.neighbor_sensors)
+
+
+def _hour_values(rows: list[Any] | None, key: str) -> dict[int, float]:
+    """``{hour start (epoch s): value}`` of the rows that have a finite ``key``."""
+    out: dict[int, float] = {}
+    for row in rows or []:
+        value, ts = row.get(key), row.get("start")
+        if value is None or ts is None:
+            continue
+        value = float(value)
+        if math.isfinite(value):
+            out[int(float(ts))] = value
+    return out
+
+
+def _percentile(values: list[float], q: float) -> float:
+    """Linear-interpolated ``q``-quantile (0..1) of a non-empty list."""
+    ordered = sorted(values)
+    pos = q * (len(ordered) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+def _effort_by_hour(rows: list[Any] | None, percent: bool | None) -> dict[int, float]:
+    """Mean heating effort 0..1 per hour from an effort / heat-source sensor.
+
+    ``percent`` True: a ``%`` sensor, value / 100. Otherwise (power or energy): the hourly
+    ``mean`` (power) or, without a mean, the delta of ``sum`` against the previous hour
+    (energy, only between consecutive hours), divided by the 95th percentile of the loaded
+    window (nothing positive → no effort). ``None`` = unit unknown: treated as a percentage
+    when every value lies in 0..100, else normalised. Always clamped to 0..1.
+    """
+    values = _hour_values(rows, "mean")
+    if not values:
+        sums = _hour_values(rows, "sum")
+        values = {ts: max(0.0, v - sums[ts - 3600]) for ts, v in sums.items() if ts - 3600 in sums}
+        percent = False
+    if not values:
+        return {}
+    if percent is None:
+        percent = all(0.0 <= v <= 100.0 for v in values.values())
+    if percent:
+        return {ts: min(1.0, max(0.0, v / 100.0)) for ts, v in values.items()}
+    p95 = _percentile(list(values.values()), 0.95)
+    if p95 <= 0.0:
+        return {}
+    return {ts: min(1.0, max(0.0, v / p95)) for ts, v in values.items()}
+
+
+def _unit_is_percent(hass: HomeAssistant, entity_id: str | None) -> bool | None:
+    """True for a ``%`` sensor, False for another unit, None when the unit is unknown."""
+    state = hass.states.get(entity_id) if entity_id else None
+    unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if state else None
+    return None if not unit else unit == PERCENTAGE
+
+
+async def async_load_statistics_rows(
+    hass: HomeAssistant, inputs: ZoneInputs, start: datetime, end: datetime
+) -> list[HourRow]:
+    """Hourly archive rows rebuilt from the long-term statistics (``F_BACKFILL``).
+
+    The recorder keeps states for days but hourly statistics of measurement sensors for
+    years, so this back-fills the archive far beyond the state history. Needs the indoor
+    sensor (the climate entity has no statistics): without it, or without the recorder,
+    the result is empty. Per UTC hour with an indoor mean:
+
+    * ``t_mean`` = the indoor mean; ``t_start`` / ``t_end`` = the midpoint between this
+      hour's mean and the previous / next hour's (the temperature at the hour boundary,
+      assuming each mean sits at mid-hour). The hour must follow an hour that has a mean,
+      otherwise its start is unknown and it is not emitted (so the first hour of the window
+      is dropped: 48 hours of statistics give 47 rows). Without a following hour (last
+      hour of the window, or before a gap) ``t_end`` falls back to the hour's own mean, as
+      the roll-up does at the end of the ring; rolling a later, longer data set replaces it.
+    * ``out_sensor`` = the outdoor sensor's mean; ``out_weather`` is ``None`` (weather
+      entities have no statistics); ``nb_mean`` = mean over the neighbour sensors that
+      have a value that hour.
+    * ``u_mean`` / ``q_mean`` from the effort sensor (else the heat source): see
+      :func:`_effort_by_hour`; ``None`` when neither has statistics.
+    * ``sun`` / ``setpoint`` are ``None``; ``valid_min`` is 60; ``flags`` is ``F_BACKFILL``.
+    """
+    indoor_id = inputs.room_sensor
+    if not indoor_id:
+        return []
+    effort_id = inputs.effort_sensor or inputs.heat_source
+    ids = {e for e in (indoor_id, inputs.outdoor_sensor, effort_id, *inputs.neighbor_sensors) if e}
+    stats = await _async_statistics(
+        hass, inputs, ids, start, end, {"mean", "state", "sum"}, "hourly"
+    )
+    indoor = _hour_values(stats.get(indoor_id), "mean")
+    if not indoor:
+        return []
+    outdoor = _hour_values(stats.get(inputs.outdoor_sensor or ""), "mean")
+    neighbors = [_hour_values(stats.get(e), "mean") for e in inputs.neighbor_sensors]
+    effort = (
+        _effort_by_hour(stats.get(effort_id), _unit_is_percent(hass, effort_id))
+        if effort_id
+        else {}
+    )
+    rows: list[HourRow] = []
+    for ts in sorted(indoor):
+        mean = indoor[ts]
+        before, after = indoor.get(ts - 3600), indoor.get(ts + 3600)
+        if before is None:
+            continue
+        nb = [n[ts] for n in neighbors if ts in n]
+        u = effort.get(ts)
+        rows.append(
+            HourRow(
+                ts=ts,
+                t_start=(before + mean) / 2.0,
+                t_end=mean if after is None else (mean + after) / 2.0,
+                t_mean=mean,
+                out_sensor=outdoor.get(ts),
+                out_weather=None,
+                nb_mean=sum(nb) / len(nb) if nb else None,
+                u_mean=u,
+                q_mean=u,
+                sun=None,
+                setpoint=None,
+                valid_min=60,
+                flags=F_BACKFILL,
+            )
+        )
+    return rows

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from .base import ModelConfig, Sample, ThermalModel
-from .grid import Grid, dt_of, resample
+from .ring import Grid, dt_of, resample
 
 if TYPE_CHECKING:
     from .synthetic import SyntheticRun

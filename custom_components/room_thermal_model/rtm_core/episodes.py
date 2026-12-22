@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .grid import Grid
+from .ring import Grid
 
 ON_EFFORT = 0.5
 PLATEAU_TOLERANCE_K = 0.1

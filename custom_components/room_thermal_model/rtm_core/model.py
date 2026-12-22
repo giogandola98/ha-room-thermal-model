@@ -24,7 +24,6 @@ from .deadtime import DeadTimeEstimate, tangent_dead_time
 from .episodes import EpisodeRate, episode_heating_rate, learning_effort, regulation_mask
 from .fit import Dataset, FitResult, build_dataset, fit_rc, outdoor_pair
 from .forecast import mean_over, outdoor_curve, solve_duration
-from .grid import Grid, ceil_ts, dt_of, floor_ts, resample, ts_of
 from .physics import coast_temperature, equilibrium, max_reachable, preheat_minutes
 from .quality import (
     HOLDOUT_FRACTION,
@@ -44,6 +43,7 @@ from .quality import (
     merge_errors,
     step_temperature,
 )
+from .ring import Grid, ceil_ts, dt_of, floor_ts, resample, ts_of
 
 # v2 adds the per-sample setpoint column (grid + pending rows). v1 snapshots still load:
 # their setpoint is taken as None, so the learnt state is kept and the valve-throttling
