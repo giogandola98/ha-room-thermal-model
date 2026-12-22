@@ -1,8 +1,8 @@
-# Implementation plan — Room Thermal Model
+# Implementation plan — Heatcast
 
 Generic Home Assistant integration (any `climate` entity, any brand) that learns a
 physical thermal model per zone from history and exposes how many minutes of heating a
-zone needs to reach a target temperature. Companion of Home Return Predictor, but fully
+zone needs to reach a target temperature. Companion of Homeward, but fully
 independent and usable by anyone.
 
 ## 1. Scope
@@ -86,7 +86,7 @@ Lumped single-capacity (RC) model on a 5-minute grid:
    ├── Agent A: rtm_core model + synthetic rooms + pure tests + scripts/simulate.py
    ├── Agent B: HA glue + translations + integration tests (against the contract)
    └── [me]   : packaging (manifest, hacs.json, CI, pyproject), README en + it,
-                cross-link from Home Return Predictor README/blueprint docs
+                cross-link from Homeward README/blueprint docs
    ▼
  full suite → independent verification agent → fixes → public repo, tag v0.1.0
 ```

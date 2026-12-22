@@ -30,7 +30,7 @@
           "weather_entity": "Facultatif. Prévisions pour la fenêtre de préchauffage (horaires, sinon biquotidiennes, sinon quotidiennes) et température extérieure en l'absence de capteur extérieur.",
           "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent.",
           "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions.",
-          "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Home Return Predictor) : active les entités début du préchauffage et préchauffer maintenant.",
+          "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Homeward) : active les entités début du préchauffage et préchauffer maintenant.",
           "target_mode": "Utiliser une consigne fixe ou suivre la consigne du thermostat.",
           "target_temperature": "Consigne utilisée en mode fixe (également la valeur de repli si le thermostat n'a pas de consigne).",
           "preheat_preset": "En mode préréglage : préréglage dont la température (preset_temperatures.PRESET_temp (PRESET = this preset)) est la cible du préchauffage, ex. comfort. À défaut, la cible fixe est utilisée.",
@@ -60,7 +60,7 @@
           "weather_entity": "Facultatif. Prévisions pour la fenêtre de préchauffage (horaires, sinon biquotidiennes, sinon quotidiennes) et température extérieure en l'absence de capteur extérieur.",
           "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent.",
           "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions.",
-          "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Home Return Predictor) : active les entités début du préchauffage et préchauffer maintenant."
+          "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Homeward) : active les entités début du préchauffage et préchauffer maintenant."
         }
       }
     },
@@ -206,10 +206,10 @@
   },
   "exceptions": {
     "not_loaded": {
-      "message": "Room Thermal Model n'a aucune zone chargée."
+      "message": "Heatcast n'a aucune zone chargée."
     },
     "unknown_zone": {
-      "message": "{target} n'appartient à aucune zone Room Thermal Model."
+      "message": "{target} n'appartient à aucune zone Heatcast."
     },
     "update_failed": {
       "message": "La mise à jour de la zone {zone} a échoué : {error}"

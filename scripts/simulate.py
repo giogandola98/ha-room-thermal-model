@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Learning-curve simulation of the Room Thermal Model on synthetic rooms.
+"""Learning-curve simulation of the Heatcast on synthetic rooms.
 
 Standalone: imports only ``rtm_core`` (no Home Assistant). For each synthetic room the
 raw samples are fed online with ``add_sample``; every simulated hour ``fit_due`` is

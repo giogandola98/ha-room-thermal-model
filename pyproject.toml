@@ -1,5 +1,5 @@
 [project]
-name = "ha-room-thermal-model"
+name = "ha-heatcast"
 version = "0.5.0"
 description = "Generic Home Assistant integration that learns a physical thermal model per room and predicts preheat time."
 requires-python = ">=3.13"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Score the preheat prediction of every registered model on a diagnostics dump.
 
-Reads a Room Thermal Model diagnostics JSON (Settings → Devices → zone → Download
+Reads a Heatcast diagnostics JSON (Settings → Devices → zone → Download
 diagnostics) at runtime only; the file never belongs in the repository. The stored grid
 gives the real heat-ups (``rtm_core.evaluate.heatup_targets``); each model is restored from
 the stored state, refitted at its last fit time and asked for the preheat of every heat-up

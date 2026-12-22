@@ -30,7 +30,7 @@
           "weather_entity": "Facoltativo. Previsione per la finestra di preriscaldamento (oraria, altrimenti due volte al giorno, altrimenti giornaliera) e temperatura esterna quando manca il sensore esterno.",
           "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano.",
           "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale.",
-          "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Home Return Predictor): abilita le entità inizio preriscaldamento e preriscalda ora.",
+          "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Homeward): abilita le entità inizio preriscaldamento e preriscalda ora.",
           "target_mode": "Usa un obiettivo fisso o segui la temperatura impostata sul termostato.",
           "target_temperature": "Obiettivo in modalità fissa (anche il ripiego quando il termostato non ha una temperatura impostata).",
           "preheat_preset": "Con la modalità preset: preset la cui temperatura (preset_temperatures.PRESET_temp (PRESET = this preset)) è l'obiettivo del preriscaldamento, es. comfort. Se il termostato non la espone si usa l'obiettivo fisso.",
@@ -60,7 +60,7 @@
           "weather_entity": "Facoltativo. Previsione per la finestra di preriscaldamento (oraria, altrimenti due volte al giorno, altrimenti giornaliera) e temperatura esterna quando manca il sensore esterno.",
           "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano.",
           "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale.",
-          "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Home Return Predictor): abilita le entità inizio preriscaldamento e preriscalda ora."
+          "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Homeward): abilita le entità inizio preriscaldamento e preriscalda ora."
         }
       }
     },
@@ -206,10 +206,10 @@
   },
   "exceptions": {
     "not_loaded": {
-      "message": "Room Thermal Model non ha zone caricate."
+      "message": "Heatcast non ha zone caricate."
     },
     "unknown_zone": {
-      "message": "{target} non appartiene a nessuna zona di Room Thermal Model."
+      "message": "{target} non appartiene a nessuna zona di Heatcast."
     },
     "update_failed": {
       "message": "Aggiornamento della zona {zone} non riuscito: {error}"
