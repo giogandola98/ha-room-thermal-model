@@ -21,6 +21,12 @@ exactly minute by minute::
 - optional neighbouring rooms (``neighbor_c`` set): their mean temperature follows its own
   daily + multi-day cycle and is reported on every sample (``neighbor_c``); the room
   exchanges ``k_n·(T − T_nb)`` with them (``k_n`` = 0: sensor only, no physical coupling);
+- optional TPI/PWM thermostat (``tpi_period_minutes`` > 0): every period it switches on
+  for ``duty·period`` minutes, ``duty = clip((setpoint − T) / tpi_band_k, 0, 1)``, and
+  reports exactly that on/off state;
+- optional effort events (``effort_events``): an extra sample (effort only) at every minute
+  the reported effort changes between regular samples, like Home Assistant recording a
+  state change with its own timestamp;
 - optional constant heat signal (``forced_effort``): the thermostat is bypassed and the
   reported and delivered effort stay at that value (a run without heating contrast);
 - disturbances: unflagged window openings (1–3 K drop in 10–20 min by default), missing data
@@ -74,6 +80,9 @@ class RoomSpec:
     neighbor_amp: float = 1.5  # K, amplitude of the neighbour cycles
     emitter_tau_minutes: float = 0.0  # first-order emitter lag after the dead time
     forced_effort: float | None = None  # constant reported = delivered effort (no thermostat)
+    tpi_period_minutes: int = 0  # > 0: TPI/PWM cycling thermostat with this period
+    tpi_band_k: float = 1.5  # proportional band of the TPI duty
+    effort_events: bool = False  # extra effort-only samples at every reported switch
     seed: int = 1
 
     @property
@@ -289,6 +298,8 @@ def generate(
         1.0 - math.exp(-1.0 / spec.emitter_tau_minutes) if spec.emitter_tau_minutes > 0 else 1.0
     )
     decay_n = math.exp(-(spec.b + spec.k_n) / 60.0)
+    tpi_on = 0
+    last_reported: float | None = None
     for m in range(n):
         ts = start + timedelta(minutes=m)
         tout = outdoor(m)
@@ -299,6 +310,11 @@ def generate(
             heating = False
         if spec.forced_effort is not None:
             reported = u = spec.forced_effort
+        elif spec.tpi_period_minutes > 0:
+            if m % spec.tpi_period_minutes == 0:
+                duty = min(1.0, max(0.0, (sp - temp) / spec.tpi_band_k))
+                tpi_on = round(duty * spec.tpi_period_minutes)
+            reported = u = 1.0 if m % spec.tpi_period_minutes < tpi_on else 0.0
         elif spec.trv_band_k > 0:
             # the thermostat reports heating below the setpoint, the valve throttles
             reported = 1.0 if temp < sp else 0.0
@@ -320,6 +336,17 @@ def generate(
         tnb = neighbor(m) if neighbor is not None else None
         if tnb is not None:
             nb_list.append(tnb)
+        if (
+            spec.effort_events
+            and m % sample_minutes != 0
+            and not gap[m]
+            and last_reported is not None
+            and reported != last_reported
+        ):
+            samples.append(
+                Sample(ts, None, None, None if excluded[m] else reported, excluded[m], sp)
+            )
+        last_reported = reported
         if m % sample_minutes == 0 and not gap[m]:
             meas = round((temp + rng.gauss(0.0, spec.noise_sigma)) / q) * q
             if m in glitch:

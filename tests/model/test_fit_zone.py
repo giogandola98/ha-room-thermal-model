@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import time
-from functools import cache
 
 import numpy as np
 import pytest
@@ -46,40 +45,58 @@ def _q(ring: FineRing, spec: syn.RoomSpec) -> np.ndarray:
     return lowpass(_arr(ring.effort), spec.emitter_tau_minutes, d_rows, ring.step_minutes)
 
 
-@cache
-def _run(kind: str, seed: int, days: float = DAYS):
+def _spec(kind: str, seed: int) -> syn.RoomSpec:
+    # effort_events: switches carry their own timestamp, as Home Assistant records them
     if kind == "radiator":  # a 2.0 K/h, tau 25 h; neighbour sensor present, no coupling
-        spec = syn.radiator_room(a=2.0, b=0.04, neighbor_c=19.0, seed=seed)
-        samples = syn.report_on_change(
-            syn.generate(spec, days, sample_minutes=5, windows=False), 0.1
+        return syn.radiator_room(a=2.0, b=0.04, neighbor_c=19.0, effort_events=True, seed=seed)
+    if kind == "slow":  # a 0.6, tau 80 h
+        return syn.slow_radiator_room(quantum=0.2, effort_events=True, seed=seed)
+    if kind in ("neighbor", "tpi"):  # b_o + k_n = 0.04, k_n = 0.015, neighbours +-1.5 K
+        return syn.radiator_room(
+            a=2.0,
+            b=0.025,
+            k_n=0.015,
+            c=0.1,
+            neighbor_c=18.0,
+            neighbor_amp=1.5,
+            effort_events=True,
+            tpi_period_minutes=15 if kind == "tpi" else 0,
+            seed=seed,
         )
-    elif kind == "slow":  # 0.2 K sensor reporting every 30-60 min
-        spec = syn.slow_radiator_room(quantum=0.2, seed=seed)
-        run = syn.generate(spec, days, sample_minutes=5, windows=False)
+    if kind == "const1":  # always heating with a realistic radiator
+        return syn.radiator_room(a=2.0, b=0.04, forced_effort=1.0, seed=seed)
+    if kind == "const0":  # never heating
+        return syn.radiator_room(forced_effort=0.0, seed=seed)
+    raise KeyError(kind)
+
+
+def _build(kind: str, seed: int):
+    spec = _spec(kind, seed)
+    run = syn.generate(spec, DAYS, sample_minutes=5, windows=False)
+    if kind == "slow":  # 0.2 K sensor reporting every 30-60 min
         samples = syn.periodic_reports(run, (30.0, 60.0), seed=seed)
-    elif kind == "neighbor":  # b_o + k_n = 0.04, k_n = 0.015, neighbours swinging +-2.5 K
-        spec = syn.radiator_room(
-            a=2.0, b=0.025, k_n=0.015, c=0.2, neighbor_c=18.0, neighbor_amp=2.5, seed=seed
-        )
-        samples = syn.report_on_change(
-            syn.generate(spec, days, sample_minutes=5, windows=False), 0.1
-        )
-    elif kind == "const1":  # always heating, undersized: settles below every setpoint
-        spec = syn.radiator_room(a=0.3, b=0.04, c=0.0, forced_effort=1.0, seed=seed)
-        samples = syn.generate(spec, days, sample_minutes=5, windows=False).samples
-    elif kind == "const0":  # never heating
-        spec = syn.radiator_room(forced_effort=0.0, seed=seed)
-        samples = syn.generate(spec, days, sample_minutes=5, windows=False).samples
-    else:
-        raise KeyError(kind)
+    elif kind in ("const1", "const0"):
+        samples = run.samples
+    else:  # 0.1 K sensor, report on change
+        samples = syn.report_on_change(run, 0.1)
     ring = _ring(samples)
-    return spec, ring, _q(ring, spec)
-
-
-def _ring_windows(kind: str, seed: int, days: float = DAYS) -> tuple[syn.RoomSpec, Windows]:
-    spec, ring, q = _run(kind, seed, days)
+    q = _q(ring, spec)
     nb = _arr(ring.neighbor) if spec.neighbor_c is not None else None
-    return spec, windows_from_ring(ring, q, _arr(ring.outdoor), nb, None)
+    return spec, ring, q, windows_from_ring(ring, q, _arr(ring.outdoor), nb, None)
+
+
+@pytest.fixture(scope="module")
+def synth():
+    """Synthetic runs shared by the whole module: ``synth(kind, seed)`` → (spec, ring, q,
+    ring windows), each run generated once."""
+    runs: dict[tuple[str, int], tuple] = {}
+
+    def get(kind: str, seed: int):
+        if (kind, seed) not in runs:
+            runs[kind, seed] = _build(kind, seed)
+        return runs[kind, seed]
+
+    return get
 
 
 def _tau(p: ZoneParams) -> float:
@@ -169,7 +186,7 @@ def test_fit_zone_maps_every_column():
 
 def test_fit_zone_rejects_unknown_terms():
     with pytest.raises(ValueError):
-        fit_zone(_hand_windows(), ("wind",))
+        fit_zone(_hand_windows(), ("wind",), quantum=0.1)
 
 
 def test_fit_zone_clips_c_and_refits():
@@ -181,7 +198,7 @@ def test_fit_zone_clips_c_and_refits():
 
 
 def test_fit_zone_echoes_the_lag():
-    p = fit_zone(_hand_windows(), (), tau_h_min=30.0, d_min=10)
+    p = fit_zone(_hand_windows(), (), tau_h_min=30.0, d_min=10, quantum=0.1)
     assert p.tau_h_min == 30.0 and p.d_min == 10
 
 
@@ -199,7 +216,7 @@ def test_smartpi_acceptance_drops_small_heating_rises():
 
 def test_too_few_windows():
     win = _hand_windows(n=47)
-    p = fit_zone(win, ())
+    p = fit_zone(win, (), quantum=0.1)
     assert not p.reliable and p.reason == "too_few_windows"
     assert p.n_windows == 47
 
@@ -228,9 +245,35 @@ def test_plausible_bounds():
 def test_no_contrast_on_hand_windows():
     win = _hand_windows()
     flat = win._replace(Iq=np.full(len(win.y), 0.7))
-    assert fit_zone(flat, ()).reason == "no_heating_contrast"
+    assert fit_zone(flat, (), quantum=0.1).reason == "no_heating_contrast"
     rare = win._replace(Iq=np.r_[np.full(10, 0.5), np.zeros(len(win.y) - 10)])
-    assert fit_zone(rare, ()).reason == "no_heating_contrast"
+    assert fit_zone(rare, (), quantum=0.1).reason == "no_heating_contrast"
+
+
+def test_contrast_counts_heating_windows_not_any_trace_of_heat():
+    n = 400
+    base = _hand_windows(n=n, noise=0.001)
+    # a lagged emitter leaves a small q tail in many windows: it is not heating
+    tail = np.full(n, 0.1)
+    for heating, reason in ((23, "no_heating_contrast"), (24, None)):
+        iq = tail.copy()
+        iq[:heating] = 0.9
+        win = base._replace(Iq=iq, y=base.y + 2.0 * (iq - base.Iq))
+        assert fit_zone(win, (), quantum=0.0).reason == reason
+
+
+def test_throttled_windows_count_for_contrast_but_are_not_fitted():
+    win = _hand_windows(n=400, noise=0.001)
+    thr = np.zeros(400, dtype=bool)
+    thr[:100] = True
+    y = win.y.copy()
+    y[:100] += 5.0  # garbage: would wreck the fit if used
+    p = fit_zone(win._replace(y=y, throttled=thr), (), quantum=0.0)
+    assert p.n_windows == 300 and p.a == pytest.approx(2.0, rel=0.01)
+    # contrast is judged on all of them: heating only in throttled windows still counts
+    iq = np.where(thr, 0.9, 0.0)
+    q = win._replace(Iq=iq, throttled=thr)
+    assert fit_zone(q, (), quantum=0.0).reason != "no_heating_contrast"
 
 
 # ----- window builders ----------------------------------------------------------------
@@ -277,6 +320,19 @@ def test_windows_from_ring_drops_bad_rows():
     starts = ((win.ts - EPOCH) / 300).astype(int).tolist()
     assert starts == [6, 9, 12, 15]
     assert np.isnan(win.Inb).all() and np.isnan(win.Isun).all()
+    assert not win.throttled.any()
+
+
+def test_windows_with_a_heat_switch_are_down_weighted():
+    ring = _flat_ring(48)
+    q = np.r_[np.zeros(20), np.ones(28)]  # switch between rows 19 and 20
+    win = windows_from_ring(ring, q, _arr(ring.outdoor), None, None)
+    starts = ((win.ts - EPOCH) / 300).astype(int)
+    # a window holds the switch when rows 19 and 20 are both among its intervals k..k+11
+    has = (starts <= 19) & (starts + 11 >= 20)
+    np.testing.assert_array_equal(win.w, np.where(has, 0.2, 1.0))
+    win1 = windows_from_ring(ring, q, _arr(ring.outdoor), None, None, switch_weight=1.0)
+    np.testing.assert_array_equal(win1.w, 1.0)
 
 
 def test_windows_from_archive_hour_rows_and_filters():
@@ -304,8 +360,9 @@ def test_windows_from_archive_hour_rows_and_filters():
     cols = arch.columns()
     win = windows_from_archive(cols, cols["out_sensor"], None)
     hours = ((win.ts - EPOCH) // HOUR).astype(int).tolist()
-    # 2 throttle, 3 no outdoor, 5 no heat signal, 7-9 window/excluded/glitch: dropped
-    assert hours == [0, 1, 4, 6]
+    # 3 no outdoor, 5 no heat signal, 7-9 window/excluded/glitch: dropped; 2 throttled
+    assert hours == [0, 1, 2, 4, 6]
+    assert win.throttled.tolist() == [False, False, True, False, False]
     np.testing.assert_allclose(win.y, 0.3)
     np.testing.assert_allclose(win.Iq, 0.4)
     np.testing.assert_allclose(win.Iout, 15.15)
@@ -326,8 +383,8 @@ def test_fit_zone_drops_windows_missing_a_needed_input():
 
 # ----- synthetic rooms ----------------------------------------------------------------
 @pytest.mark.parametrize("seed", SEEDS)
-def test_radiator_recovered_on_the_ring(seed):
-    spec, win = _ring_windows("radiator", seed)
+def test_radiator_recovered_on_the_ring(synth, seed):
+    spec, ring, q, win = synth("radiator", seed)
     p = fit_zone(win, (), quantum=0.1)
     assert p.reliable and p.reason is None
     assert p.a == pytest.approx(2.0, rel=0.15)
@@ -335,8 +392,8 @@ def test_radiator_recovered_on_the_ring(seed):
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_radiator_recovered_on_the_archive(seed):
-    spec, ring, q = _run("radiator", seed)
+def test_radiator_recovered_on_the_archive(synth, seed):
+    spec, ring, q, _ = synth("radiator", seed)
     rows = rollup(ring, q, None, ring.end_ts)
     arch = HourlyArchive()
     arch.extend(rows)
@@ -349,8 +406,8 @@ def test_radiator_recovered_on_the_archive(seed):
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_slow_radiator_with_coarse_sparse_sensor(seed):
-    spec, win = _ring_windows("slow", seed)
+def test_slow_radiator_with_coarse_sparse_sensor(synth, seed):
+    spec, _, _, win = synth("slow", seed)
     p = fit_zone(win, (), quantum=0.2)
     assert p.reliable, p.reason
     assert p.a == pytest.approx(spec.a, rel=0.20)
@@ -358,8 +415,20 @@ def test_slow_radiator_with_coarse_sparse_sensor(seed):
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_neighbour_exchange_recovered(seed):
-    spec, win = _ring_windows("neighbor", seed)
+def test_neighbour_exchange_recovered(synth, seed):
+    spec, _, _, win = synth("neighbor", seed)
+    p = fit_zone(win, ("neighbor",), quantum=0.1)
+    assert p.reliable, p.reason
+    assert p.k_n == pytest.approx(0.015, rel=0.25)
+    assert p.a == pytest.approx(2.0, rel=0.15)
+    assert _tau(p) == pytest.approx(25.0, rel=0.15)
+
+
+def test_neighbour_exchange_recovered_with_a_cycling_thermostat(synth):
+    # TPI/PWM, 15-minute period: nearly every heating window contains switches; the
+    # down-weighting keeps them (dropping them would leave no heating window)
+    spec, _, _, win = synth("tpi", 1)
+    assert int((win.Iq > 0.3 * win.hours).sum()) >= 100
     p = fit_zone(win, ("neighbor",), quantum=0.1)
     assert p.reliable, p.reason
     assert p.k_n == pytest.approx(0.015, rel=0.25)
@@ -369,35 +438,42 @@ def test_neighbour_exchange_recovered(seed):
 
 def _wsse(win: Windows, p: ZoneParams) -> float:
     r = win.y - (p.a * win.Iq - p.b_o * win.Iout - p.k_n * win.Inb + p.c * win.hours)
-    m = np.isfinite(r)
+    m = np.isfinite(r) & ~win.throttled
     return float((win.w[m] * r[m] ** 2).sum())
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_no_neighbour_exchange_is_small_and_not_worth_a_term(seed):
-    # Brief: "k_n == 0 when the truth has none". Not met exactly: the 0.1 K quantisation
-    # of the indoor staircase leaves a small positive k_n (measured 0.003-0.004 1/h, ~9 %
-    # of the loss). The term is dropped by model selection (Task 2.3, >= 3 % rule): its
-    # in-sample gain is < 3 % here and >= 5 % when the coupling is real.
-    spec, win = _ring_windows("radiator", seed)
+def test_no_neighbour_exchange_is_small_and_not_worth_a_term(synth, seed):
+    # Brief: "k_n == 0 when the truth has none". Not met exactly: windows containing a
+    # heat switch carry an Iq error that follows the heating schedule (switch inside a
+    # 5-minute row, dead time rounded to rows), which the neighbour and c terms absorb.
+    # Down-weighting those windows (x0.2) leaves k_n = 0.0009-0.0014 1/h (was
+    # 0.003-0.004); model selection (Task 2.3, >= 3 % rule) drops the term: its in-sample
+    # gain is < 3 % here and >= 5 % when the coupling is real.
+    spec, _, _, win = synth("radiator", seed)
     p0 = fit_zone(win, (), quantum=0.1)
     p1 = fit_zone(win, ("neighbor",), quantum=0.1)
     assert p0.k_n == 0.0
-    assert p1.k_n < 0.15 * (p1.b_o + p1.k_n)
+    assert p1.k_n < 0.0025
     assert p1.a == pytest.approx(2.0, rel=0.15)
     assert 1.0 - _wsse(win, p1) / _wsse(win, p0) < 0.03
-    _, win_n = _ring_windows("neighbor", seed)
-    gain = 1.0 - _wsse(win_n, fit_zone(win_n, ("neighbor",))) / _wsse(win_n, fit_zone(win_n, ()))
+    _, _, _, win_n = synth("neighbor", seed)
+    gain = 1.0 - _wsse(win_n, fit_zone(win_n, ("neighbor",), quantum=0.1)) / _wsse(
+        win_n, fit_zone(win_n, (), quantum=0.1)
+    )
     assert gain >= 0.05
 
 
+@pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("kind", ["const1", "const0"])
-def test_constant_heat_signal_has_no_contrast(kind):
-    spec, win = _ring_windows(kind, 1, days=10)
+def test_constant_heat_signal_has_no_contrast(synth, kind, seed):
+    spec, _, _, win = synth(kind, seed)
     assert len(win.y) >= 48
     p = fit_zone(win, (), quantum=0.1)
     assert not p.reliable
     assert p.reason == "no_heating_contrast"
+    if kind == "const1":  # always-on is throttling to the v0.5 mask: nothing left to fit
+        assert win.throttled.mean() > 0.9
 
 
 # ----- performance --------------------------------------------------------------------
@@ -438,11 +514,11 @@ def test_fit_zone_on_730_days_of_archive_is_fast():
     cols = _archive_cols(730)
     win = windows_from_archive(cols, cols["out_sensor"], None)
     assert len(win.y) == 730 * 24
-    fit_zone(win, ("neighbor", "cold_gain"))  # warm-up
+    fit_zone(win, ("neighbor", "cold_gain"), quantum=0.1)  # warm-up
     best = math.inf
     for _ in range(3):
         t0 = time.perf_counter()
-        p = fit_zone(win, ("neighbor", "cold_gain"))
+        p = fit_zone(win, ("neighbor", "cold_gain"), quantum=0.1)
         best = min(best, time.perf_counter() - t0)
     assert best < 0.100
     assert p.a == pytest.approx(2.0, rel=0.05)

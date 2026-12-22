@@ -25,7 +25,9 @@ GLITCH_MAX_ROWS = 2  # ...if the value is back within GLITCH_JUMP_K of the basel
 COLD_REF_C = 20.0  # T_ref of the cold-gain term a1·q·(T_ref − T_out) (spec §3.1)
 ARCHIVE_HALF_LIFE_D = 60.0  # archive weight max(floor, 0.5^(age / half-life))
 ARCHIVE_WEIGHT_FLOOR = 0.15
-ARCHIVE_DROP_FLAGS = F_EXCLUDED | F_WINDOW | F_GLITCH | F_THROTTLE
+ARCHIVE_DROP_FLAGS = F_EXCLUDED | F_WINDOW | F_GLITCH  # F_THROTTLE: kept, marked throttled
+SWITCH_DQ = 0.05  # a row-to-row change of q larger than this is a heat switch
+SWITCH_WEIGHT = 0.2  # weight of a ring window that contains a heat switch
 
 
 def interpolate_steps(
@@ -114,7 +116,10 @@ class Windows(NamedTuple):
     - ``Iq`` = ∫q, ``Iout`` = ∫(T − T_out), ``Inb`` = ∫(T − T_nb), ``Isun`` = ∫I_sun,
       ``Iq_cold`` = ∫q·(T_ref − T_out) with ``T_ref`` = :data:`COLD_REF_C` (the optional
       weather-compensation term ``a1``), all in hours × unit;
-    - ``hours`` = H, ``w`` = weight, ``ts`` = window start (UTC epoch s).
+    - ``hours`` = H, ``w`` = weight, ``ts`` = window start (UTC epoch s);
+    - ``throttled``: True where the reported heat is not the delivered heat (valve
+      throttling). Such windows count for the heating-contrast check (the heat *signal*
+      is what the check is about) but are never fitted. ``None`` = no window throttled.
 
     ``Inb`` / ``Isun`` are NaN where the neighbour mean / solar index is unknown: such a
     window is only dropped when the fit uses that term.
@@ -129,6 +134,7 @@ class Windows(NamedTuple):
     hours: np.ndarray
     w: np.ndarray
     ts: np.ndarray
+    throttled: np.ndarray | None = None
 
 
 def _as_float(col: list[float | None] | np.ndarray | None, n: int) -> np.ndarray:
@@ -152,8 +158,9 @@ def windows_from_ring(
     sun: np.ndarray | None,
     h_rows: int = 12,
     stride: int = 3,
+    switch_weight: float = SWITCH_WEIGHT,
 ) -> Windows:
-    """Windows of ``h_rows`` rows every ``stride`` rows over the fine ring (weight 1).
+    """Windows of ``h_rows`` rows every ``stride`` rows over the fine ring.
 
     ``q`` is the emitter state per row (:func:`rtm_core.emitter.lowpass` of the delivered
     heat, NaN = unknown), ``out`` the outdoor temperature to use, ``nb`` the neighbour
@@ -163,8 +170,17 @@ def windows_from_ring(
     The window starting at row ``k`` uses the points ``k .. k+H`` (temperatures, trapezoid
     rule) and the intervals ``k .. k+H−1`` (``q``, sun, flags; row values are interval
     means). It is dropped when a point has no indoor/outdoor value or is excluded or a
-    glitch, or an interval is excluded, a window opening, a glitch, throttling
-    (:func:`throttle_mask`) or has an unknown ``q``.
+    glitch, or an interval is excluded, a window opening, a glitch or has an unknown
+    ``q``. A window with a throttling interval (:func:`throttle_mask`) is kept with
+    ``throttled`` = True (contrast check only, never fitted).
+
+    Weight 1, except ``switch_weight`` (0.2) for a window that contains a heat switch
+    (``|q[i+1] − q[i]| > SWITCH_DQ`` between two of its intervals). Around a switch the
+    row-level ``q`` is misaligned with the heat that really arrived (switch inside a
+    5-minute row, dead time rounded to rows): an error on ``Iq`` that follows the
+    heating schedule, which the ``c`` and neighbour terms absorb (``k_n`` +25–35 % on
+    the synthetic rooms). Dropping those windows removes more of the bias but leaves no
+    heating window at all for a cycling (TPI/PWM) thermostat; down-weighting keeps them.
     """
     n = len(ring)
     q = np.asarray(q, dtype=float)
@@ -182,17 +198,17 @@ def windows_from_ring(
     excluded = np.array(ring.excluded, dtype=bool)
     glitch = np.array(glitch_mask(ring.indoor), dtype=bool)
     point_bad = np.isnan(t) | np.isnan(out) | excluded | glitch
-    interval_bad = (
-        point_bad
-        | np.array(ring.window, dtype=bool)
-        | np.array(throttle_mask(ring), dtype=bool)
-        | np.isnan(q)
-    )
+    interval_bad = point_bad | np.array(ring.window, dtype=bool) | np.isnan(q)
     ks = np.arange(0, n - h_rows, stride)
     c_pt, c_iv = _csum(point_bad), _csum(interval_bad)
     ok = (c_pt[ks + h_rows + 1] - c_pt[ks] == 0) & (c_iv[ks + h_rows] - c_iv[ks] == 0)
     ks = ks[ok]
     ke = ks + h_rows
+    c_thr = _csum(np.array(throttle_mask(ring), dtype=bool))
+    throttled = c_thr[ke] - c_thr[ks] > 0
+    jump = np.abs(np.diff(np.nan_to_num(q))) > SWITCH_DQ  # jump[i]: between rows i, i+1
+    c_sw = _csum(jump)
+    switch = c_sw[ke - 1] - c_sw[ks] > 0
 
     def trapz(x: np.ndarray) -> np.ndarray:
         """∫ over the points k..k+H (trapezoid), NaN where a point is NaN."""
@@ -214,8 +230,9 @@ def windows_from_ring(
         Isun=left(sun_a),
         Iq_cold=left(q * (COLD_REF_C - out)),
         hours=hours,
-        w=np.ones(len(ks)),
+        w=np.where(switch, switch_weight, 1.0),
         ts=ring.start_ts + ks * ring.step_s,
+        throttled=throttled,
     )
 
 
@@ -243,11 +260,17 @@ def windows_from_archive(
     ``out_sensor``, falling back to ``out_weather`` where the sensor is missing);
     ``weights`` per row (default: :func:`archive_weights`, computed over all rows before
     filtering). Hour means stand in for the integrals (``Iout = t_mean − out``,
-    ``Iq = q_mean``, ``Iq_cold = q_mean·(T_ref − out)``, …).
+    ``Iq = q_mean``, ``Iq_cold = q_mean·(T_ref − out)``, …). ``q_mean`` must be the
+    emitter state (low-passed effort) of the hour.
 
-    Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH`` / ``F_THROTTLE``, rows with no
-    valid minutes and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor /
-    ``q_mean`` are dropped; a missing neighbour mean or sun index stays NaN.
+    Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH``, rows with no valid minutes
+    and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor / ``q_mean`` are
+    dropped; ``F_THROTTLE`` rows are kept with ``throttled`` = True (contrast check only);
+    a missing neighbour mean or sun index stays NaN. Hour rows carry no switch timing,
+    so no switch down-weighting here.
+
+    TODO(Task 2.3): recompute ``q`` from ``u_mean`` with the searched lag at fit time
+    (the lag search carries it) instead of trusting the stored ``q_mean``.
     """
     ts = np.asarray(cols["ts"])
     if out is None:
@@ -278,4 +301,5 @@ def windows_from_archive(
         hours=np.ones(len(q_k)),
         w=weights[keep],
         ts=ts[keep].astype(float),
+        throttled=(cols["flags"][keep] & F_THROTTLE) != 0,
     )

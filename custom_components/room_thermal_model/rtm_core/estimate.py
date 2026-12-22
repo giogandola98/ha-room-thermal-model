@@ -92,7 +92,7 @@ TERMS = ("neighbor", "solar", "cold_gain")
 MIN_WINDOWS = 48
 C_MAX = 0.5  # K/h, |c| clip (Global Constraints)
 CONTRAST_MIN_STD = 0.02  # std of the windows' mean heat signal Iq/hours
-CONTRAST_MIN_SHARE = 0.05  # share of windows with any heat
+CONTRAST_MIN_HEATING = 24  # heating windows (Iq > 0.3·hours) needed for contrast
 HEATING_SHARE = 0.3  # a window is "heating" when Iq > 0.3·hours (SmartPI acceptance)
 QUANT_MAX_REL = 0.25  # ...and is dropped when quantum·sqrt(n/6)/|ΔT| exceeds this
 RISE_RANGE_K = (3.0, 80.0)
@@ -122,7 +122,7 @@ def fit_zone(
     windows: Windows,
     terms: Sequence[str],
     *,
-    quantum: float = 0.1,
+    quantum: float,
     tau_h_min: float = 0.0,
     d_min: int = 0,
 ) -> ZoneParams:
@@ -134,16 +134,18 @@ def fit_zone(
     with ``c`` fixed.
 
     Windows with a non-finite value in a column the fit uses, or a zero weight, are
-    dropped. Heating windows (``Iq > 0.3·hours``) whose quantisation uncertainty
+    dropped; throttled windows (``windows.throttled``) are dropped after the contrast
+    check. Heating windows (``Iq > 0.3·hours``) whose quantisation uncertainty
     ``quantum·sqrt(n/6)/|ΔT|`` exceeds 25 % are dropped too (SmartPI acceptance test; every
     window is one difference of two readings, ``n`` = 1; ``quantum`` = sensor resolution
-    in K, 0 disables the test).
+    in K, required; 0 disables the test).
 
     Reliability (parameters are returned in every case, ``reliable`` gates publication):
-    fewer than 48 usable windows → ``"too_few_windows"``; heat signal without contrast
-    (std of ``Iq/hours`` < 0.02, or fewer than 5 % of the windows with any heat) →
-    ``"no_heating_contrast"``; fewer than 48 windows after the acceptance test →
-    ``"too_few_windows"``; :func:`plausible` fails → ``"implausible"``.
+    fewer than 48 usable windows (throttled ones included) → ``"too_few_windows"``; heat
+    signal without contrast over those windows (std of ``Iq/hours`` < 0.02, or fewer than
+    24 heating windows ``Iq > 0.3·hours``) → ``"no_heating_contrast"``; fewer than 48
+    windows after the throttle drop and the acceptance test → ``"too_few_windows"``;
+    :func:`plausible` fails → ``"implausible"``.
     ``tau_h_min`` / ``d_min`` (the emitter lag ``Iq`` was built with) are echoed.
     """
     bad = [t for t in terms if t not in TERMS]
@@ -173,10 +175,11 @@ def fit_zone(
         reason = "too_few_windows"
     else:
         rate = iq[ok] / hours[ok]
-        if float(rate.std()) < CONTRAST_MIN_STD or float((iq[ok] > 1e-9).mean()) < (
-            CONTRAST_MIN_SHARE
-        ):
+        n_heating = int((rate > HEATING_SHARE).sum())
+        if float(rate.std()) < CONTRAST_MIN_STD or n_heating < CONTRAST_MIN_HEATING:
             reason = "no_heating_contrast"
+    if windows.throttled is not None:
+        ok &= ~np.asarray(windows.throttled, dtype=bool)
     if quantum > 0:
         with np.errstate(divide="ignore"):
             rel = quantum * math.sqrt(1.0 / 6.0) / np.abs(y)

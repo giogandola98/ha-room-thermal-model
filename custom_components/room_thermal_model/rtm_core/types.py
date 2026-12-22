@@ -25,7 +25,7 @@ class HourRow(NamedTuple):
     out_weather: float | None
     nb_mean: float | None
     u_mean: float | None  # mean heating effort 0..1
-    q_mean: float | None  # mean extra/auxiliary heat input
+    q_mean: float | None  # mean emitter state (low-passed effort, 0..1): Iq of the hour
     sun: float | None  # mean solar gain index
     setpoint: float | None
     valid_min: int  # minutes of valid data inside the hour (0..60)
