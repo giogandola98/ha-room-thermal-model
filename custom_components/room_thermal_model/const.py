@@ -103,6 +103,8 @@ SAMPLE_INTERVAL_MINUTES: Final = 5  # live grid sample (independent of the updat
 HISTORY_CHUNK_DAYS: Final = 7  # recorder query window
 HISTORY_MIN_SPACING_S: Final = 60  # coalesce history events closer than this
 HISTORY_MAX_CARRY_MINUTES: Final = 15  # carry recorder states forward at most this long
+# outdoor source changed: older data keeps its outdoor value only below this sun elevation
+NIGHT_SUN_ELEVATION_DEG: Final = -3.0
 SAVE_DELAY_SECONDS: Final = 600  # Store delayed save
 SNAPSHOT_MIN_INTERVAL_S: Final = 3600  # at most one model.to_dict() per hour (unless fitted)
 SAMPLE_DEBOUNCE_S: Final = 60  # at most one state-change sample per entity per minute

@@ -7,7 +7,7 @@ Pure standard-library Python: never import Home Assistant here or anywhere in
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -192,6 +192,16 @@ class ThermalModel(ABC):
     @abstractmethod
     def reset(self) -> None:
         """Forget everything learnt."""
+
+    def drop_outdoor(self, before_ts: float, keep: Callable[[float], bool]) -> int:
+        """Forget old outdoor values (outdoor source changed); default: nothing stored."""
+        return 0
+
+    def fill_neighbor(
+        self, points: Sequence[tuple[float, float]], before_ts: float, max_gap_s: float = 7200.0
+    ) -> int:
+        """Fill old missing neighbour values from coarse points; default: nothing stored."""
+        return 0
 
     def reset_parameters(self) -> None:
         """Forget the learnt parameters but keep the data (default: forget everything)."""
