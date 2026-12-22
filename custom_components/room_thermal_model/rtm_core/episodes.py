@@ -1,4 +1,8 @@
-"""Heating runs: thermostat regulation mask and heat-up rate from real episodes.
+"""Heating runs, the episode log, thermostat regulation mask, heat-up rate.
+
+- :class:`Episode` / :class:`EpisodeLog` (spec §3.6): the permanent log of real heat-ups
+  with the minutes the model predicted for them; :mod:`rtm_core.calibrate` turns it into
+  the calibrated pre-heat quantiles.
 
 A radiator behind a thermostatic valve reports "heating" for hours while the valve only
 trickles to hold the setpoint. Those rows carry almost no information about the full
@@ -29,7 +33,10 @@ looks like "heating with no effect".
 
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 from .ring import Grid
 
@@ -272,3 +279,133 @@ def episode_heating_rate(
     n = len(srt)
     med = srt[n // 2] if n % 2 else 0.5 * (srt[n // 2 - 1] + srt[n // 2])
     return EpisodeRate(med, n, [round(r, 4) for r in rates])
+
+
+# ----- episode log (spec §3.6) ---------------------------------------------------------
+MAX_EPISODES = 500
+
+
+class Episode(NamedTuple):
+    """One real heat-up: ``ts`` = start (UTC epoch seconds), ``actual_min`` = measured
+    minutes to the target, ``predicted_min`` = the model's minutes for it made with the
+    data before it, the start / target / outdoor temperature (°C), the house
+    ``scenario`` the prediction used, the heating ``duty`` over the climb (0..1).
+
+    ``legacy`` = migrated from a v0.5 ``episode_errors`` entry, which only had ``ts``,
+    the two minutes and ``duty``: the other fields are ``None`` there.
+    """
+
+    ts: int
+    actual_min: float
+    predicted_min: float
+    t0_c: float | None
+    target_c: float | None
+    out_c: float | None
+    scenario: str | None
+    duty: float | None
+    legacy: bool = False
+
+    @property
+    def ratio(self) -> float | None:
+        """``actual / predicted``; ``None`` when either is not a positive finite number."""
+        a, p = self.actual_min, self.predicted_min
+        if not (math.isfinite(a) and math.isfinite(p)) or a <= 0.0 or p <= 0.0:
+            return None
+        return a / p
+
+    def to_list(self) -> list[Any]:
+        return [
+            self.ts,
+            _round(self.actual_min, 1),
+            _round(self.predicted_min, 1),
+            _round(self.t0_c, 2),
+            _round(self.target_c, 2),
+            _round(self.out_c, 2),
+            self.scenario,
+            _round(self.duty, 3),
+            1 if self.legacy else 0,
+        ]
+
+    @classmethod
+    def from_list(cls, row: Any) -> Episode:
+        """Inverse of :meth:`to_list`; ``ValueError`` / ``TypeError`` on a broken row."""
+        if not isinstance(row, (list, tuple)) or len(row) != 9:
+            raise ValueError("episode row must have 9 fields")
+        ts, act, pred, t0, target, out, scen, duty, legacy = row
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+            raise ValueError("episode ts")
+        if scen is not None and not isinstance(scen, str):
+            raise ValueError("episode scenario")
+        return cls(
+            int(ts),
+            float(act),
+            float(pred),
+            _opt_float(t0),
+            _opt_float(target),
+            _opt_float(out),
+            scen,
+            _opt_float(duty),
+            bool(legacy),
+        )
+
+
+def _round(v: float | None, nd: int) -> float | None:
+    return None if v is None else round(float(v), nd)
+
+
+def _opt_float(v: Any) -> float | None:
+    return None if v is None else float(v)
+
+
+class EpisodeLog:
+    """The episode log: at most :data:`MAX_EPISODES` heat-ups, unique by ``ts``, oldest
+    dropped first.
+
+    A heat-up added with the ``ts`` of a stored one replaces it (a re-evaluation),
+    except that a legacy entry never replaces a live one.
+    """
+
+    def __init__(self) -> None:
+        self._by_ts: dict[int, Episode] = {}
+
+    def add(self, ep: Episode) -> None:
+        ep = ep._replace(ts=int(ep.ts))
+        old = self._by_ts.get(ep.ts)
+        if old is not None and ep.legacy and not old.legacy:
+            return
+        self._by_ts[ep.ts] = ep
+        if len(self._by_ts) > MAX_EPISODES:
+            for ts in sorted(self._by_ts)[: len(self._by_ts) - MAX_EPISODES]:
+                del self._by_ts[ts]
+
+    def merge(self, episodes: Iterable[Episode]) -> None:
+        for ep in episodes:
+            self.add(ep)
+
+    @property
+    def entries(self) -> list[Episode]:
+        """Every heat-up, oldest first."""
+        return [self._by_ts[ts] for ts in sorted(self._by_ts)]
+
+    def __iter__(self) -> Iterator[Episode]:
+        return iter(self.entries)
+
+    def __len__(self) -> int:
+        return len(self._by_ts)
+
+    def to_list(self) -> list[list[Any]]:
+        return [ep.to_list() for ep in self.entries]
+
+    @classmethod
+    def from_list(cls, rows: Any) -> EpisodeLog:
+        """Inverse of :meth:`to_list`. A stored log must load: broken rows (and a value
+        that is not a list at all) are skipped, never raised."""
+        log = cls()
+        if not isinstance(rows, list):
+            return log
+        for row in rows:
+            try:
+                log.add(Episode.from_list(row))
+            except (ValueError, TypeError, OverflowError):
+                continue
+        return log
