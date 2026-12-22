@@ -5,8 +5,9 @@ after a pure transport delay ``d`` (spec §3.1)::
 
     dq/dt = (u(t − d) − q) / τ_h
 
-- :func:`lowpass`: ``q`` on the 5-minute grid; :func:`hourly_state`: the hour mean of ``q``
-  from hourly means of ``u`` (archive rows).
+- :func:`rtm_core.lag.lowpass` (re-exported here): ``q`` on the 5-minute grid.
+- :func:`open_loop_data` / :func:`open_loop_sse`: the 3-hour open-loop score shared by the
+  lag search and model selection (:func:`rtm_core.estimate.select_model`).
 - :func:`search_lag`: ``(τ_h, d)`` on a small grid per emitter type, scored by the 3-hour
   open-loop error over the ring's heating windows (spec §3.2).
 - :func:`measured_dead_time`: per-cycle time to the first +0.1 K (cross-check / prior).
@@ -16,115 +17,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import numpy as np
 
 from .features import COLD_REF_C, RingPrep, prepare_ring
+from .lag import lowpass
 from .ring import FineRing
 from .types import ZoneParams
-
-TAINT_TAUS = 3.0  # after an unknown input the state is unknown for this many time constants
-
-
-_BLOCK = 64
-
-
-def _first_order(v: np.ndarray, alpha: float) -> np.ndarray:
-    """``s_k = s_{k−1} + α·(v_k − s_{k−1})`` from ``s_{−1} = v_0``, vectorised in blocks of
-    64 rows (a small lower-triangular matrix product per block, a short loop over the
-    blocks for the carried state)."""
-    m = len(v)
-    beta = 1.0 - alpha
-    nb = -(-m // _BLOCK)
-    V = np.zeros(nb * _BLOCK)
-    V[:m] = v
-    V = V.reshape(nb, _BLOCK)
-    i = np.arange(_BLOCK)
-    lag = i[:, None] - i[None, :]
-    L = np.where(lag >= 0, alpha * beta ** np.maximum(lag, 0), 0.0)
-    C = V @ L.T  # C[b, i] = Σ_{j≤i} α β^{i−j} v_{bB+j}
-    P = beta ** (i + 1.0)
-    S = np.empty(nb)
-    state = float(v[0])
-    for b in range(nb):
-        S[b] = state
-        state = P[-1] * state + C[b, -1]
-    return (C + S[:, None] * P[None, :]).reshape(-1)[:m]
-
-
-def lowpass(u: np.ndarray, tau_min: float, d_rows: int, step_min: float = 5.0) -> np.ndarray:
-    """Emitter state ``q`` on the row grid of ``u`` (one value per row, NaN = unknown).
-
-    - ``tau_min`` ≤ 0: no lag, ``q = u``. Otherwise the exact discretisation of the
-      first-order lag with ``u`` held over each row: ``q_k = q_{k−1} + α·(u_k − q_{k−1})``,
-      ``α = 1 − exp(−step/τ)``; ``q_k`` is the state at the end of row ``k``.
-    - An unknown input (NaN) makes that row NaN and, with a lag, the next
-      ``ceil(3·τ/step)`` rows too (the state is not known again until the unknown heat has
-      faded); the state is held across the unknown row. The initial state is the first
-      known input, and the first ``ceil(3·τ/step)`` rows are NaN for the same reason.
-    - ``d_rows`` > 0 shifts the result by that many rows (transport delay); the first
-      ``d_rows`` rows are NaN (input before the start is unknown).
-    """
-    u = np.asarray(u, dtype=float)
-    if u.ndim != 1:
-        raise ValueError("lowpass: u must be one-dimensional")
-    if d_rows < 0:
-        raise ValueError("lowpass: d_rows must be >= 0")
-    n = len(u)
-    if tau_min <= 0:
-        q = u.copy()
-    else:
-        alpha = 1.0 - math.exp(-step_min / tau_min)
-        taint = math.ceil(TAINT_TAUS * tau_min / step_min - 1e-9)
-        q = np.full(n, np.nan)
-        known = np.isfinite(u)
-        if known.any():
-            # unknown rows do not update the state: filter the known rows only, then mark
-            # the first ``taint`` known rows after an unknown one (or the start) unknown
-            q[known] = _first_order(u[known], alpha)
-            idx = np.arange(n)
-            last_unknown = np.maximum.accumulate(np.where(known, -1, idx))
-            q[idx - last_unknown <= taint] = np.nan
-    if d_rows:
-        out = np.full(n, np.nan)
-        if d_rows < n:
-            out[d_rows:] = q[: n - d_rows]
-        return out
-    return q
-
-
-def hourly_state(u_mean: np.ndarray, tau_min: float, d_min: float) -> np.ndarray:
-    """Hour mean of the emitter state from hourly means of ``u`` (consecutive hours).
-
-    ``u`` is taken as constant inside each hour. The delay ``d`` shifts it by
-    ``m = floor(d/60)`` whole hours plus a fraction ``f``: hour ``k`` then sees
-    ``(1 − f)·u[k−m] + f·u[k−m−1]`` (exact for hour-constant ``u``). The lag uses the exact
-    discretisation on the hour grid (:func:`lowpass`, ``step`` 60 min, same NaN rules) and
-    returns the *mean* of the state over each hour, ``u + (s − u)·(τ/H)·(1 − e^{−H/τ})``
-    with ``s`` the state at the start of the hour.
-    """
-    u = np.asarray(u_mean, dtype=float)
-    if d_min < 0:
-        raise ValueError("hourly_state: d_min must be >= 0")
-    m, f = divmod(float(d_min) / 60.0, 1.0)
-    m = int(m)
-    n = len(u)
-    ud = np.full(n, np.nan)
-    if m < n:
-        ud[m:] = u[: n - m]
-    if f > 1e-9:
-        prev = np.full(n, np.nan)
-        if m + 1 < n:
-            prev[m + 1 :] = u[: n - m - 1]
-        ud = (1.0 - f) * ud + f * prev
-    if tau_min <= 0:
-        return ud
-    end = lowpass(ud, tau_min, 0, step_min=60.0)
-    start = np.r_[np.nan, end[:-1]]
-    g = (tau_min / 60.0) * (1.0 - math.exp(-60.0 / tau_min))
-    return ud + (start - ud) * g
-
 
 # ----- lag search ---------------------------------------------------------------------
 EmitterKind = Literal["radiator", "convector", "floor"]
@@ -140,51 +40,133 @@ OPEN_LOOP_STRIDE_MIN = 30.0  # one open-loop run every 30 minutes
 HEATING_U = 0.05  # a 3-hour window is a heating window when some row has u above this
 
 
-def _pick_lag(cands: Sequence[tuple[float, int]], scores: Sequence[float]) -> tuple[float, int]:
+def _pick_lag(
+    cands: Sequence[tuple[float, int]],
+    scores: Sequence[float],
+    incumbent: tuple[float, int] | None = None,
+) -> tuple[float, int] | None:
     """Walk ``cands`` in increasing lag: a candidate replaces the current best only when its
-    score is at least 2 % lower. Non-finite scores never win; all non-finite → first."""
+    score is at least 2 % lower. Non-finite scores never win.
+
+    Hysteresis: when ``incumbent`` (the lag in use) is a candidate with a finite score,
+    the winner must also be ≥ 2 % better than the incumbent, else the incumbent stays.
+    No finite score at all: no evidence, the incumbent is returned (``None`` without one).
+    """
     best = None
     for i, sc in enumerate(scores):
         if not math.isfinite(sc):
             continue
         if best is None or sc <= (1.0 - LAG_WIN_REL) * scores[best]:
             best = i
-    return cands[0] if best is None else cands[best]
+    if best is None:
+        return incumbent
+    if incumbent is not None and incumbent in cands:
+        inc = scores[list(cands).index(incumbent)]
+        if math.isfinite(inc) and scores[best] > (1.0 - LAG_WIN_REL) * inc:
+            return incumbent
+    return cands[best]
 
 
-def _open_loop(
-    p: ZoneParams,
-    q: np.ndarray,
-    t: np.ndarray,
-    out: np.ndarray,
-    nb: np.ndarray | None,
-    sun: np.ndarray | None,
-    starts: np.ndarray,
-    h_rows: int,
-    step_min: float,
+class OpenLoopData(NamedTuple):
+    """Ring inputs of the 3-hour open-loop score (:func:`open_loop_sse`).
+
+    ``t`` = measured indoor (interpolated staircase, NaN on missing / excluded / window /
+    glitch / throttled rows), ``out`` / ``nb`` / ``sun`` per-row inputs (``nb``, ``sun``
+    may be ``None``), ``starts`` = rows the runs start from (every 30 minutes, heat in the
+    3 hours, known ``t`` at the start), ``start_ts`` their epoch seconds, ``h_rows`` the
+    horizon in rows, ``step_min`` the row length.
+    """
+
+    t: np.ndarray
+    out: np.ndarray
+    nb: np.ndarray | None
+    sun: np.ndarray | None
+    starts: np.ndarray
+    start_ts: np.ndarray
+    h_rows: int
+    step_min: float
+
+
+def _col(values: list[float | None]) -> np.ndarray:
+    return np.array([np.nan if v is None else v for v in values], dtype=float)
+
+
+def open_loop_data(
+    ring: FineRing,
+    *,
+    out: np.ndarray | None = None,
+    nb: np.ndarray | None = None,
+    sun: np.ndarray | None = None,
+    prep: RingPrep | None = None,
+    qs: Sequence[np.ndarray] = (),
+    require: Sequence[str] = (),
+) -> OpenLoopData:
+    """:class:`OpenLoopData` of ``ring``: heating starts every 30 minutes (``u`` > 0.05 in
+    some row of the 3 hours, known measured ``T`` at the start).
+
+    A start is kept only when every ``q`` in ``qs`` is known over its 3 hours and, for each
+    input named in ``require`` (``"neighbor"`` → ``nb``, ``"solar"`` → ``sun``), that input
+    too: scores of different lags or term sets then compare the same starts.
+    ``out`` / ``nb`` default to the ring's outdoor / neighbour columns; ``prep`` to
+    :func:`rtm_core.features.prepare_ring`.
+    """
+    n = len(ring)
+    step = ring.step_minutes
+    h_rows = int(round(OPEN_LOOP_H * 60.0 / step))
+    out_a = _col(ring.outdoor) if out is None else np.asarray(out, dtype=float)
+    nb_a = _col(ring.neighbor) if nb is None else np.asarray(nb, dtype=float)
+    sun_a = None if sun is None else np.asarray(sun, dtype=float)
+    if prep is None:
+        prep = prepare_ring(ring)
+    t = np.where(prep.point_bad | prep.window | prep.throttled, np.nan, prep.t)
+    empty = np.zeros(0, dtype=np.int64)
+    if n <= h_rows or ring.start_ts is None:
+        return OpenLoopData(t, out_a, nb_a, sun_a, empty, empty.astype(float), h_rows, step)
+    u = _col(ring.effort)
+    stride = max(1, int(round(OPEN_LOOP_STRIDE_MIN / step)))
+    starts = np.arange(0, n - h_rows, stride)
+    idx = starts[:, None] + np.arange(h_rows)[None, :]
+    keep = (np.nan_to_num(u)[idx] > HEATING_U).any(axis=1) & np.isfinite(t[starts])
+    for q in qs:
+        keep &= np.isfinite(np.asarray(q)[idx]).all(axis=1)
+    for name, arr in (("neighbor", nb_a), ("solar", sun_a)):
+        if name in require:
+            keep &= np.isfinite(arr[idx]).all(axis=1) if arr is not None else np.zeros_like(keep)
+    starts = starts[keep]
+    return OpenLoopData(
+        t, out_a, nb_a, sun_a, starts, ring.start_ts + starts * ring.step_s, h_rows, step
+    )
+
+
+def open_loop_sse(
+    p: ZoneParams, q: np.ndarray, data: OpenLoopData, starts: np.ndarray | None = None
 ) -> tuple[float, int]:
-    """Open-loop simulation from the measured ``t`` at each start row over ``h_rows`` rows.
+    """Open-loop simulation from the measured ``T`` at each start over ``data.h_rows`` rows.
 
     Room state ``T`` advances row by row with the exact exponential update of
-    ``dT/dt = (a + a1·(T_ref − T_out))·q − b_o·(T − T_out) − k_n·(T − T_nb) + c + s·I_sun``,
-    inputs held over each row (``q`` = the emitter state of the row, measured outdoor,
-    neighbour and sun); the emitter state itself is the measured-effort :func:`lowpass`.
-    Returns ``(sum of squared errors, number of points)`` against ``t`` at rows
-    ``start+1 .. start+h_rows``. Starts with a non-finite needed input are skipped.
+    ``dT/dt = (a + a1·(T_ref − T_out))·q − b_o·(T − T_out) − k_n·(T − T_nb) + c + s·I_sun``
+    (only the terms in ``p.terms``), inputs held over each row (``q`` = the emitter state
+    of the row, the measured-effort :func:`lowpass`; measured outdoor, neighbour, sun).
+    Returns ``(sum of squared errors, number of points)`` against the measured ``T`` at
+    rows ``start+1 .. start+h_rows``. Runs with a non-finite needed value are skipped.
+    ``starts`` defaults to ``data.starts``.
     """
+    starts = data.starts if starts is None else starts
+    h_rows = data.h_rows
     if len(starts) == 0:
         return 0.0, 0
+    t, out = data.t, data.out
     idx = starts[:, None] + np.arange(h_rows + 1)[None, :]
     T = t[starts].copy()
-    dt = step_min / 60.0
+    dt = data.step_min / 60.0
     k_n = p.k_n if "neighbor" in p.terms else 0.0
     s = p.s if "solar" in p.terms else 0.0
     a1 = p.a1 if "cold_gain" in p.terms else 0.0
     loss = p.b_o + k_n
     decay = math.exp(-loss * dt)
     zero = np.zeros_like(out)
-    nb_a = nb if (nb is not None and k_n > 0) else zero
-    sun_a = sun if (sun is not None and s > 0) else zero
+    nb_a = data.nb if (data.nb is not None and k_n > 0) else zero
+    sun_a = data.sun if (data.sun is not None and s > 0) else zero
     ok = np.isfinite(t[idx]).all(axis=1)
     for arr in (q, out, nb_a, sun_a):
         ok &= np.isfinite(arr[idx[:, :-1]]).all(axis=1)
@@ -203,6 +185,16 @@ def _open_loop(
     return sse, int(ok.sum()) * h_rows
 
 
+def lag_candidates(emitter: EmitterKind) -> list[tuple[float, int]]:
+    """The grid of ``emitter`` in increasing lag (``τ_h + d``, then ``d``)."""
+    if emitter not in LAG_GRIDS:
+        raise ValueError(f"unknown emitter type: {emitter!r}")
+    taus, ds = LAG_GRIDS[emitter]
+    return sorted(
+        ((float(tau), int(d)) for tau in taus for d in ds), key=lambda c: (c[0] + c[1], c[1])
+    )
+
+
 def search_lag(
     ring: FineRing,
     fit: Callable[[float, int], ZoneParams],
@@ -212,66 +204,41 @@ def search_lag(
     nb: np.ndarray | None = None,
     sun: np.ndarray | None = None,
     prep: RingPrep | None = None,
-) -> tuple[float, int]:
+    incumbent: tuple[float, int] | None = None,
+) -> tuple[float, int] | None:
     """Emitter lag ``(τ_h min, d min)`` on the grid of ``emitter`` (:data:`LAG_GRIDS`).
 
     For every grid point ``fit(τ_h, d)`` returns the zone parameters fitted with that lag;
-    each is scored by the open-loop error (:func:`_open_loop`, RMSE over 3 hours) from
-    every 30-minute start on the ring whose 3 hours contain heat (``u`` > 0.05 in some
-    row) and no excluded / window / glitch / throttled row. All candidates are scored on
-    the same starts (those valid for every candidate's ``q``). Candidates are walked in
-    increasing lag (``τ_h + d``, then ``d``) and a larger lag must be ≥ 2 % better than
-    the best smaller one (:func:`_pick_lag`); an unreliable fit is never chosen. With no
-    usable start or no reliable fit the smallest lag is returned.
+    each is scored by the 3-hour open-loop RMSE (:func:`open_loop_sse`) from the ring's
+    heating starts (:func:`open_loop_data`), the same starts for every candidate (those
+    where every candidate's ``q`` is known). Candidates are walked in increasing lag and a
+    larger lag must be ≥ 2 % better than the best smaller one; an unreliable fit is never
+    chosen. ``incumbent`` (the lag in use) is kept unless the winner is ≥ 2 % better than
+    it too (hysteresis: near-ties on a slab, e.g. (120, 60) vs (240, 30) within 1–4 %,
+    must not flip the lag at every refit). No usable start or no reliable fit: no
+    evidence, the incumbent is returned, or ``None`` without one.
 
     ``out`` / ``nb`` / ``sun``: per-row inputs (default: the ring's outdoor and
     neighbour columns, no sun). ``prep``: :func:`rtm_core.features.prepare_ring` of the
     ring, computed here when not given.
     """
-    if emitter not in LAG_GRIDS:
-        raise ValueError(f"unknown emitter type: {emitter!r}")
-    taus, ds = LAG_GRIDS[emitter]
-    cands = sorted(
-        ((float(tau), int(d)) for tau in taus for d in ds), key=lambda c: (c[0] + c[1], c[1])
-    )
-    n = len(ring)
+    cands = lag_candidates(emitter)
+    inc = None if incumbent is None else (float(incumbent[0]), int(incumbent[1]))
+    u = _col(ring.effort)
     step = ring.step_minutes
-    h_rows = int(round(OPEN_LOOP_H * 60.0 / step))
-    if n <= h_rows:
-        return cands[0]
-    u = np.array([np.nan if v is None else v for v in ring.effort], dtype=float)
-    out_a = (
-        np.array([np.nan if v is None else v for v in ring.outdoor], dtype=float)
-        if out is None
-        else np.asarray(out, dtype=float)
-    )
-    nb_a = (
-        np.array([np.nan if v is None else v for v in ring.neighbor], dtype=float)
-        if nb is None
-        else np.asarray(nb, dtype=float)
-    )
-    sun_a = None if sun is None else np.asarray(sun, dtype=float)
-    if prep is None:
-        prep = prepare_ring(ring)
-    t = np.where(prep.point_bad | prep.window | prep.throttled, np.nan, prep.t)
     qs = [lowpass(u, tau, int(round(d / step)), step) for tau, d in cands]
-    stride = max(1, int(round(OPEN_LOOP_STRIDE_MIN / step)))
-    starts = np.arange(0, n - h_rows, stride)
-    idx = starts[:, None] + np.arange(h_rows)[None, :]
-    heat = (np.nan_to_num(u)[idx] > HEATING_U).any(axis=1)
-    known = np.isfinite(t[starts])
-    for q in qs:
-        known &= np.isfinite(q[idx]).all(axis=1)
-    starts = starts[heat & known]
+    data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=qs)
+    if len(data.starts) == 0:
+        return inc
     scores: list[float] = []
     for (tau, d), q in zip(cands, qs, strict=True):
         p = fit(tau, d)
         if not p.reliable:
             scores.append(math.inf)
             continue
-        sse, cnt = _open_loop(p, q, t, out_a, nb_a, sun_a, starts, h_rows, step)
+        sse, cnt = open_loop_sse(p, q, data)
         scores.append(math.sqrt(sse / cnt) if cnt else math.inf)
-    return _pick_lag(cands, scores)
+    return _pick_lag(cands, scores, inc)
 
 
 # ----- measured dead time -------------------------------------------------------------

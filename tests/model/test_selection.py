@@ -9,15 +9,23 @@ import pytest
 
 from rtm_core import ModelConfig
 from rtm_core import synthetic as syn
-from rtm_core.emitter import LAG_GRIDS, _pick_lag, lowpass, measured_dead_time, search_lag
+from rtm_core.emitter import (
+    LAG_GRIDS,
+    _pick_lag,
+    lowpass,
+    measured_dead_time,
+    open_loop_data,
+    search_lag,
+)
 from rtm_core.estimate import (
     TERMS,
     ZoneParams,
     _cv_folds,
-    cv_score,
     fit_zone,
     limit_step,
     missing_inputs,
+    open_loop_cv,
+    select_model,
     select_terms,
 )
 from rtm_core.features import (
@@ -62,8 +70,8 @@ def _spec(kind: str, seed: int) -> syn.RoomSpec:
             seed=seed,
         )
     if kind in ("neighbor", "nbdead"):  # b_o 0.025 + k_n 0.015, neighbours +-1.5 K
-        # nbdead: a 1.5 (steady rise 37.5 K); with a 2.0 the model without the neighbour
-        # term is implausible (see test_dead_neighbour_with_an_oversized_radiator...)
+        # neighbor: the canonical coupled room (a 2.0); nbdead: a 1.5 (steady rise 37.5 K),
+        # whose model without the neighbour term stays plausible
         return syn.radiator_room(
             a=2.0 if kind == "neighbor" else 1.5,
             b=0.025,
@@ -106,39 +114,61 @@ class Case:
         self.spec = _spec(kind, seed)
         run = syn.generate(self.spec, days, sample_minutes=5, windows=False)
         cfg = ModelConfig()
-        self.ring = resample(
+        ring = resample(
             syn.report_on_change(run, 0.1),
             cfg.step_minutes,
             cfg.max_gap_minutes,
             cfg.outdoor_max_gap_minutes,
         )
         if kind == "nbdead":
-            _kill_neighbour(self.ring)
-        self.u = _arr(self.ring.effort)
-        self.out = _arr(self.ring.outdoor)
-        self.nb = _arr(self.ring.neighbor) if self.spec.neighbor_c is not None else None
-        self.sun = _sun_rows(run, self.ring)
-        self.prep = prepare_ring(self.ring)
+            _kill_neighbour(ring)
+        self._setup(ring, _sun_rows(run, ring))
+
+    def _setup(self, ring: FineRing, sun: np.ndarray | None) -> None:
+        self.ring = ring
+        self.u = _arr(ring.effort)
+        self.out = _arr(ring.outdoor)
+        self.nb = _arr(ring.neighbor) if self.spec.neighbor_c is not None else None
+        self.sun = sun
+        self.prep = prepare_ring(ring)
+
+    def with_ring(self, ring: FineRing, row0: int = 0) -> Case:
+        """The same room on another ring (a part of this one, starting at row ``row0``)."""
+        other = object.__new__(Case)
+        other.spec = self.spec
+        sun = None if self.sun is None else self.sun[row0 : row0 + len(ring)]
+        other._setup(ring, sun)
+        return other
+
+    def q(self, tau: float, d: int) -> np.ndarray:
+        step = self.ring.step_minutes
+        return lowpass(self.u, tau, int(round(d / step)), step)
 
     def windows(self, tau: float, d: int):
-        q = lowpass(self.u, tau, int(round(d / self.ring.step_minutes)), self.ring.step_minutes)
+        q = self.q(tau, d)
         return windows_from_ring(self.ring, q, self.out, self.nb, self.sun, prep=self.prep)
 
     def fit(self, tau: float, d: int, terms=()) -> ZoneParams:
         return fit_zone(self.windows(tau, d), terms, quantum=0.1, tau_h_min=tau, d_min=d)
 
-    def lag(self, emitter: str) -> tuple[float, int]:
-        return search_lag(self.ring, self.fit, emitter, sun=self.sun, prep=self.prep)
+    def lag(self, emitter: str, incumbent=None) -> tuple[float, int] | None:
+        return search_lag(
+            self.ring, self.fit, emitter, sun=self.sun, prep=self.prep, incumbent=incumbent
+        )
 
-    def select(self, tau: float, d: int) -> ZoneParams:
-        win = self.windows(tau, d)
-        dropped = missing_inputs(win)
-        cands = tuple(t for t in TERMS if t not in dropped)
-        return select_terms(
-            lambda terms: fit_zone(win, terms, quantum=0.1, tau_h_min=tau, d_min=d),
-            lambda p: cv_score(win, p.terms, quantum=0.1, candidates=cands),
-            candidates=cands,
-            dropped_inputs=dropped,
+    def select(self, tau: float, d: int, old: ZoneParams | None = None, windows=None):
+        return select_model(
+            self.windows(tau, d) if windows is None else windows,
+            self.ring,
+            self.q(tau, d),
+            quantum=0.1,
+            tau_h_min=tau,
+            d_min=d,
+            out=self.out,
+            nb=self.nb,
+            sun=self.sun,
+            prep=self.prep,
+            old=old,
         )
 
 
@@ -174,7 +204,22 @@ def test_larger_lag_must_win_by_two_percent():
     assert _pick_lag(cands, [1.0, 0.975, 0.95]) == (30.0, 0)
     # an unusable candidate (no reliable fit) never wins
     assert _pick_lag(cands, [np.inf, 1.0, 0.99]) == (15.0, 0)
-    assert _pick_lag(cands, [np.inf, np.inf, np.inf]) == (0.0, 0)
+    # no evidence at all: nothing is chosen, or the incumbent stays
+    assert _pick_lag(cands, [np.inf, np.inf, np.inf]) is None
+    assert _pick_lag(cands, [np.inf, np.inf, np.inf], (15.0, 0)) == (15.0, 0)
+
+
+def test_the_incumbent_lag_is_kept_unless_beaten_by_two_percent():
+    cands = [(0.0, 0), (15.0, 0), (30.0, 0)]
+    # 30 wins the walk (2.5 % better than 0) but is only 1 % better than incumbent 15
+    assert _pick_lag(cands, [1.0, 0.985, 0.975], (15.0, 0)) == (15.0, 0)
+    assert _pick_lag(cands, [1.0, 0.985, 0.96], (15.0, 0)) == (30.0, 0)
+    # a smaller lag replaces a larger incumbent only by the same 2 %
+    assert _pick_lag(cands, [0.99, 1.2, 1.0], (30.0, 0)) == (30.0, 0)
+    assert _pick_lag(cands, [0.97, 1.2, 1.0], (30.0, 0)) == (0.0, 0)
+    # an incumbent without a usable score, or off the grid, does not hold
+    assert _pick_lag(cands, [1.0, np.inf, 0.99], (15.0, 0)) == (0.0, 0)
+    assert _pick_lag(cands, [1.0, 0.97, 0.99], (45.0, 0)) == (15.0, 0)
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
@@ -192,6 +237,41 @@ def test_radiator_lag_is_found(case, seed):
 def test_search_lag_rejects_an_unknown_emitter(case):
     with pytest.raises(ValueError):
         search_lag(case("radiator").ring, case("radiator").fit, "stove")
+
+
+def test_search_lag_without_evidence_returns_the_incumbent_or_none(case):
+    c = case("radiator")
+    short = c.with_ring(c.ring.head(20))  # shorter than the 3-hour horizon
+    assert short.lag("radiator") is None
+    assert short.lag("radiator", incumbent=(15.0, 10)) == (15.0, 10)
+
+
+ROLL_STARTS_D = (0, 2, 4, 7)  # 14-day rings starting on these days of the 21-day run
+
+
+def _rolling_lags(c: Case, incumbent: bool) -> list[tuple[float, int] | None]:
+    per_day = int(round(86400 / c.ring.step_s))
+    found: list[tuple[float, int] | None] = []
+    inc = None
+    for d0 in ROLL_STARTS_D:
+        row0 = d0 * per_day
+        sub = c.ring.copy()
+        sub.trim_before(c.ring.start_ts + row0 * c.ring.step_s)
+        lag = c.with_ring(sub.head(14 * per_day), row0).lag("floor", inc if incumbent else None)
+        found.append(lag)
+        inc = lag
+    return found
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_floor_lag_does_not_flip_on_rolling_refits_with_an_incumbent(case, seed):
+    # Without an incumbent seed 2 goes (120,60) (240,30) (240,30) (120,60): the two lags
+    # are within 1-6 % and a moves ~50 % at each flip. With it, a lag changes only on
+    # >= 2 % evidence and never flips back (seed 2: one change, at a 3.6 % margin).
+    found = _rolling_lags(case("floor", seed), incumbent=True)
+    changes = [i for i in range(1, len(found)) if found[i] != found[i - 1]]
+    assert len(changes) <= 1, found
+    assert all(108 <= lag[0] <= 288 for lag in found), found
 
 
 # ----- measured dead time -------------------------------------------------------------
@@ -293,6 +373,7 @@ def test_select_terms_skips_unreliable_candidates_and_reports_dropped_inputs():
 
 
 def test_cv_folds_are_three_day_blocks():
+    assert _cv_folds(np.array([0.0, 3 * DAY_S]), origin=-DAY_S).tolist() == [0, 1]
     ts = np.arange(0, 30 * DAY_S, 3600, dtype=float)
     folds = _cv_folds(ts, block_days=3.0, k=5)
     block = (ts // (3 * DAY_S)).astype(int)
@@ -329,41 +410,72 @@ def test_neighbour_term_is_dropped_when_there_is_no_exchange(case):
     assert p.reliable and p.reason is None
 
 
-def test_dead_neighbour_sensor_drops_the_term_and_stays_reliable(case):
-    # Review Focus 1: the neighbour sensor dies mid-season (NaN for the last 20 days)
-    c = case("nbdead")
+def _dead_neighbour(c: Case) -> tuple[Case, Case]:
+    """(the first 40 days with the neighbour alive, the 60 days with it dead for 20)."""
+    per_day = int(round(86400 / c.ring.step_s))
+    alive = c.with_ring(c.ring.head(40 * per_day))
+    ring = c.ring.copy()
+    _kill_neighbour(ring)
+    return alive, c.with_ring(ring)
+
+
+def test_dead_neighbour_keeps_the_last_good_exchange(case):
+    # Review Focus 1 on the canonical coupled room (a 2.0, b_o 0.025, k_n 0.015): the
+    # neighbour sensor dies 20 days before the end
+    alive, dead = _dead_neighbour(case("neighbor"))
+    old = alive.select(0.0, 20)
+    assert old.reliable and "neighbor" in old.terms
+    win = dead.windows(0.0, 20)
+    assert "neighbor" in missing_inputs(win)
+    p = dead.select(0.0, 20, old=old)
+    assert p.reliable and p.reason is None
+    assert "neighbor" not in p.terms and "neighbor" in p.dropped_inputs
+    assert p.k_n == old.k_n  # kept; its mean effect k_n*(T - T_nb) is in c
+    assert p.n_windows == fit_zone(win, p.terms, quantum=0.1).n_windows  # all 60 days
+    assert p.a == pytest.approx(2.0, rel=0.15)
+    assert _tau(p) == pytest.approx(25.0, rel=0.20)
+    assert p.c < old.c  # c absorbs -k_n * offset (neighbours ~ 1.5 K below the room)
+
+
+def test_dead_neighbour_without_a_last_good_set_says_neighbor_lost(case):
+    _, dead = _dead_neighbour(case("neighbor"))
+    p = dead.select(0.0, 20)
+    assert not p.reliable and p.reason == "neighbor_lost"
+    assert p.a / p.b_o > 80.0  # b_o alone understates the loss
+
+
+def test_dead_neighbour_on_a_smaller_radiator_stays_reliable_without_old(case):
+    c = case("nbdead")  # a 1.5: the model without the neighbour term stays plausible
     win = c.windows(0.0, 20)
     assert missing_inputs(win) == ("neighbor", "solar")  # this room has no sun index
     p = c.select(0.0, 20)
     assert p.reliable and p.reason is None
-    assert "neighbor" not in p.terms
-    assert p.dropped_inputs == ("neighbor", "solar")
+    assert "neighbor" not in p.terms and p.dropped_inputs == ("neighbor", "solar")
     assert p.a == pytest.approx(1.5, rel=0.15)
     assert p.n_windows == fit_zone(win, (), quantum=0.1).n_windows  # all 60 days used
-    # the room loses b_o + k_n = 0.04 1/h; without the neighbour term the exchange with
-    # neighbours at about the room temperature is absorbed by c, b_o ~ 0.025 stays
     assert p.b_o == pytest.approx(0.025, rel=0.25)
 
 
-def test_dead_neighbour_with_an_oversized_radiator_is_flagged_not_hidden(case):
-    # same room with a 2.0: the model without the neighbour term has a steady rise
-    # a/b_o ~ 85 K > 80 K, so it is not published; the status says why
+def test_without_a_sun_column_solar_is_not_offered(case):
+    c = case("kn0")
+    assert c.sun is None
+    p = c.select(0.0, 20)
+    assert "solar" in p.dropped_inputs
+    assert "solar" not in dict(p.selection)
+    assert all(np.isfinite(g) for _, g in p.selection)
+
+
+def test_open_loop_cv_scores_held_out_ring_starts(case):
     c = case("neighbor")
-    ring = c.ring.copy()
-    _kill_neighbour(ring)
-    q = lowpass(c.u, 0.0, 4)
-    win = windows_from_ring(ring, q, c.out, _arr(ring.neighbor), None)
-    dropped = missing_inputs(win)
-    cands = tuple(t for t in TERMS if t not in dropped)
-    p = select_terms(
-        lambda terms: fit_zone(win, terms, quantum=0.1, d_min=20),
-        lambda p: cv_score(win, p.terms, quantum=0.1, candidates=cands),
-        candidates=cands,
-        dropped_inputs=dropped,
+    win, q = c.windows(0.0, 20), c.q(0.0, 20)
+    data = open_loop_data(c.ring, nb=c.nb, prep=c.prep, qs=(q,), require=("neighbor",))
+    base = open_loop_cv(win, (), quantum=0.1, data=data, q=q, candidates=("neighbor",))
+    with_nb = open_loop_cv(
+        win, ("neighbor",), quantum=0.1, data=data, q=q, candidates=("neighbor",)
     )
-    assert "neighbor" in p.dropped_inputs and "neighbor" not in p.terms
-    assert not p.reliable and p.reason == "implausible"
-    assert p.a / p.b_o > 80.0
+    assert 0.0 < with_nb < base
+    no_start = data._replace(starts=data.starts[:0], start_ts=data.start_ts[:0])
+    assert open_loop_cv(win, (), quantum=0.1, data=no_start, q=q) == np.inf
 
 
 def test_missing_inputs_uses_the_last_14_days():
@@ -410,7 +522,9 @@ def test_limit_step_lets_a_clearly_better_or_new_model_through():
     assert limit_step(new, None, days=1.0, better_by=0.0) == new
     assert limit_step(new, old, days=1.0, better_by=0.10) == new
     assert limit_step(new._replace(terms=("solar",)), old, 1.0, 0.0).a == 3.2
-    assert limit_step(new._replace(tau_h_min=30.0), old, 1.0, 0.0).a == 3.2
+    # a lag change alone is clamped like any refit (near-tied slab lags move a by ~50 %)
+    assert limit_step(new._replace(tau_h_min=30.0), old, 1.0, 0.0).a == pytest.approx(2.4)
+    assert limit_step(new._replace(d_min=10), old, 1.0, 0.10).a == 3.2
     bad = new._replace(reliable=False, reason="implausible")
     assert limit_step(bad, old, 1.0, 0.0) == bad
 
@@ -435,7 +549,9 @@ def _hour_cols(u: np.ndarray) -> dict[str, np.ndarray]:
         "out_weather": np.full(n, 5.0),
         "nb_mean": np.full(n, np.nan),
         "u_mean": u,
-        "q_mean": np.full(n, 0.123),  # stale: must not be used when a lag is given
+        "q_mean": np.full(n, 0.123),  # stale: rolled up with another lag
+        "q_tau_min": np.full(n, 99.0),
+        "q_d_min": np.full(n, 0.0),
         "sun": np.full(n, np.nan),
         "setpoint": np.full(n, 20.0),
         "valid_min": np.full(n, 60, dtype=np.int64),
@@ -462,6 +578,11 @@ def test_archive_q_is_recomputed_from_u_mean_with_the_lag():
     win = windows_from_archive(cols, tau_h_min=0.0, d_min=30)
     assert win.Iq[win.ts == 10 * 3600][0] == pytest.approx(0.5)
     assert win.Iq[win.ts == 11 * 3600][0] == pytest.approx(1.0)
+    # rows rolled up with the asked lag keep their stored (5-minute) q_mean
+    assert (windows_from_archive(cols, tau_h_min=99.0, d_min=0).Iq == 0.123).all()
+    mixed = {**cols, "q_tau_min": np.where(np.arange(20) < 15, 0.0, np.nan)}
+    win = windows_from_archive(mixed, tau_h_min=0.0, d_min=0)
+    np.testing.assert_allclose(win.Iq, np.where(np.arange(20) < 15, 0.123, u))
 
 
 def test_archive_hours_with_a_switch_inside_are_down_weighted():
@@ -479,7 +600,7 @@ def test_concat_windows_keeps_every_column():
 
 
 # ----- budget -------------------------------------------------------------------------
-def _archive_cols(days: int, seed: int = 1) -> dict[str, np.ndarray]:
+def _archive_cols(days: int, seed: int = 1, end: float = 1_735_689_600) -> dict[str, np.ndarray]:
     """Hourly rows from an exact hourly model (a 2, b 0.03, k_n 0.01, s 1.0), numpy."""
     rng = np.random.default_rng(seed)
     n = days * 24
@@ -493,9 +614,8 @@ def _archive_cols(days: int, seed: int = 1) -> dict[str, np.ndarray]:
     for i in range(n):
         rhs = t[i] + 2.0 * u[i] - 0.03 * (t[i] / 2 - out[i]) - 0.01 * (t[i] / 2 - nb[i])
         t[i + 1] = (rhs + 0.2 + 1.0 * sun[i]) / (1 + 0.02)
-    end = 1_735_689_600 + n * 3600
     return {
-        "ts": end - (n - h) * 3600,
+        "ts": (int(end) // 3600 - n + h) * 3600,  # the archive ends where the ring starts
         "t_start": t[:-1] + rng.normal(0, 0.02, n),
         "t_end": t[1:] + rng.normal(0, 0.02, n),
         "t_mean": 0.5 * (t[:-1] + t[1:]),
@@ -513,7 +633,7 @@ def _archive_cols(days: int, seed: int = 1) -> dict[str, np.ndarray]:
 
 def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case):
     c = case("neighbor")
-    cols = _archive_cols(730)
+    cols = _archive_cols(730, end=c.ring.start_ts)
     t0 = time.perf_counter()
     arch: dict[tuple[float, int], object] = {}
 
@@ -528,16 +648,10 @@ def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case
         return fit_zone(windows(tau, d), (), quantum=0.1, tau_h_min=tau, d_min=d)
 
     tau, d = search_lag(c.ring, fit, "radiator", prep=c.prep)
-    win = windows(tau, d)
-    dropped = missing_inputs(win)
-    cands = tuple(t for t in TERMS if t not in dropped)
-    p = select_terms(
-        lambda terms: fit_zone(win, terms, quantum=0.1, tau_h_min=tau, d_min=d),
-        lambda q: cv_score(win, q.terms, quantum=0.1, candidates=cands),
-        candidates=cands,
-        dropped_inputs=dropped,
-    )
+    p = c.select(tau, d, windows=windows(tau, d))
     elapsed = time.perf_counter() - t0
     assert p.reliable, p.reason
-    # measured 0.39-0.42 s (radiator grid; floor grid 0.55 s) on a 2-core dev machine
-    assert elapsed < 3.0, elapsed
+    # the ring has no sun column: solar is not offered although the archive has one
+    assert "solar" in p.dropped_inputs and "neighbor" in dict(p.selection)
+    # measured ~0.5 s (radiator grid) on a loaded 2-core dev machine, see the report
+    assert elapsed < 1.5, elapsed

@@ -30,6 +30,10 @@ class HourRow(NamedTuple):
     setpoint: float | None
     valid_min: int  # minutes of valid data inside the hour (0..60)
     flags: int
+    # emitter lag (minutes) ``q_mean`` was computed with; None = unknown (older rows):
+    # archive windows recompute q from ``u_mean`` when the searched lag differs
+    q_tau_min: float | None = None
+    q_d_min: float | None = None
 
 
 class ZoneParams(NamedTuple):

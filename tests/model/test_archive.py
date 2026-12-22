@@ -158,6 +158,22 @@ def test_roundtrip_preserves_none_and_flags():
     assert c["flags"][0] == 5
 
 
+def test_roundtrip_keeps_the_q_lag_and_reads_old_stores_as_unknown():
+    a = HourlyArchive()
+    a.extend([row(ts=3600 * k, q_tau_min=15.0, q_d_min=10.0) for k in range(1, 4)])
+    a.append(row(ts=3600 * 4))  # unknown lag
+    a.extend([row(ts=3600 * k, q_tau_min=0.0, q_d_min=20.0) for k in range(5, 7)])
+    d = json.loads(json.dumps(a.to_dict()))
+    assert d["q_lag"] == [[3, 15.0, 10.0], [1, None, None], [2, 0.0, 20.0]]
+    c = HourlyArchive.from_dict(d).columns()
+    np.testing.assert_array_equal(c["q_tau_min"], [15, 15, 15, np.nan, 0, 0])
+    np.testing.assert_array_equal(c["q_d_min"], [10, 10, 10, np.nan, 20, 20])
+    old = {k: v for k, v in d.items() if k != "q_lag"}  # a store from before the column
+    assert np.isnan(HourlyArchive.from_dict(old).columns()["q_tau_min"]).all()
+    with pytest.raises(ValueError, match="q_lag"):
+        HourlyArchive.from_dict({**d, "q_lag": [[2, 0.0, 20.0]]})
+
+
 @pytest.mark.parametrize("col", ["t_mean", "flags", "valid_min", "sun"])
 def test_from_dict_rejects_missing_or_short_columns(col):
     a = HourlyArchive()

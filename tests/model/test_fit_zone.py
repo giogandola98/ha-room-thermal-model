@@ -406,11 +406,13 @@ def test_radiator_recovered_on_the_ring(synth, seed):
 @pytest.mark.parametrize("seed", SEEDS)
 def test_radiator_recovered_on_the_archive(synth, seed):
     spec, ring, q, _ = synth("radiator", seed)
-    rows = rollup(ring, q, None, ring.end_ts)
+    rows = rollup(ring, q, None, ring.end_ts, u=_arr(ring.effort), q_lag=(0.0, 20.0))
     arch = HourlyArchive()
     arch.extend(rows)
     cols = arch.columns()
-    win = windows_from_archive(cols, cols["out_sensor"], None)
+    # rolled up with the lag that is asked for: the stored 5-minute q_mean is used as is
+    win = windows_from_archive(cols, cols["out_sensor"], None, tau_h_min=0.0, d_min=20)
+    np.testing.assert_array_equal(win.Iq, windows_from_archive(cols, cols["out_sensor"], None).Iq)
     p = fit_zone(win, (), quantum=0.1)
     assert p.reliable, p.reason
     assert p.a == pytest.approx(2.0, rel=0.15)

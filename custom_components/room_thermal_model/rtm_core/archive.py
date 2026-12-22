@@ -11,6 +11,9 @@ Serialisation (``to_dict`` / ``from_dict``) is columnar and compact:
   as integers;
 - ``u_mean q_mean sun``: ×1000 as integers;
 - ``valid_min``, ``flags``: plain integers;
+- ``q_lag``: the emitter lag ``(τ_h, d)`` in minutes each row's ``q_mean`` was built with,
+  run-length encoded as ``[[rows, tau, d], …]`` in row order (``tau``/``d`` ``null`` =
+  unknown); optional on load (stores written before it existed read as unknown lag);
 - every column except ``ts`` / ``flags`` is delta-encoded against the previous non-null
   value (keeps two years of hours well under 1 MB); ``null`` = missing.
 """
@@ -32,6 +35,7 @@ _TEMP_COLS = ("t_start", "t_end", "t_mean", "out_sensor", "out_weather", "nb_mea
 _FRAC_COLS = ("u_mean", "q_mean", "sun")
 _FLOAT_COLS = _TEMP_COLS + _FRAC_COLS
 _INT_COLS = ("valid_min", "flags")
+_LAG_COLS = ("q_tau_min", "q_d_min")  # optional, plain numbers
 
 
 def _scale(col: str) -> int:
@@ -85,6 +89,10 @@ class HourlyArchive:
             )
         for c in _INT_COLS:
             out[c] = np.array([getattr(r, c) for r in rows], dtype=np.int64)
+        for c in _LAG_COLS:
+            out[c] = np.array(
+                [np.nan if (v := getattr(r, c)) is None else v for r in rows], dtype=float
+            )
         for arr in out.values():
             arr.flags.writeable = False
         return out
@@ -125,6 +133,14 @@ class HourlyArchive:
             d[c] = vals
         for c in _INT_COLS:
             d[c] = [getattr(r, c) for r in rows]
+        runs: list[list[Any]] = []
+        for r in rows:
+            lag = [r.q_tau_min, r.q_d_min]
+            if runs and runs[-1][1:] == lag:
+                runs[-1][0] += 1
+            else:
+                runs.append([1, *lag])
+        d["q_lag"] = runs
         return d
 
     @classmethod
@@ -157,6 +173,15 @@ class HourlyArchive:
                     prev += x
                     vals.append(prev / k)
             cols[c] = vals
+        lag_cols: dict[str, list[float | None]] = {c: [] for c in _LAG_COLS}
+        for run in d.get("q_lag") or [[n, None, None]]:
+            count, tau, dly = int(run[0]), run[1], run[2]
+            lag_cols["q_tau_min"] += [None if tau is None else float(tau)] * count
+            lag_cols["q_d_min"] += [None if dly is None else float(dly)] * count
+        if len(lag_cols["q_tau_min"]) != n:
+            raise ValueError(
+                f"hourly archive: column 'q_lag' covers {len(lag_cols['q_tau_min'])} rows, not {n}"
+            )
         for i in range(n):
             # direct fill: columns validated above, ts unique by dict key; rows() sorts on read
             a._rows[ts[i]] = HourRow(
@@ -164,5 +189,6 @@ class HourlyArchive:
                 valid_min=int(d["valid_min"][i]),
                 flags=int(d["flags"][i]),
                 **{c: cols[c][i] for c in _FLOAT_COLS},
+                **{c: lag_cols[c][i] for c in _LAG_COLS},
             )
         return a

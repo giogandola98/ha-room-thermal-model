@@ -16,6 +16,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .episodes import learning_effort
+from .lag import hourly_state
 from .ring import FineRing
 from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
 
@@ -299,10 +300,13 @@ def windows_from_archive(
     filtering). Hour means stand in for the integrals (``Iout = t_mean − out``,
     ``Iq = q``, ``Iq_cold = q·(T_ref − out)``, …).
 
-    ``q`` of the hour: with ``tau_h_min`` given (the searched lag, fit time), the hour mean
-    of the emitter state recomputed from ``u_mean`` with ``(τ_h, d)``
-    (:func:`rtm_core.emitter.hourly_state` on the consecutive-hour grid; a missing hour is
-    unknown heat and taints the next 3·τ_h); with ``tau_h_min=None`` the stored ``q_mean``.
+    ``q`` of the hour: the stored ``q_mean`` when ``tau_h_min`` is ``None`` or when the row
+    was rolled up with that lag (``q_tau_min`` / ``q_d_min`` equal to ``(τ_h, d)``: the
+    5-minute state, the most accurate); otherwise (lag searched since, or unknown) the hour
+    mean of the emitter state recomputed from ``u_mean`` with ``(τ_h, d)``
+    (:func:`rtm_core.lag.hourly_state` on the consecutive-hour grid, ``d`` as a fraction
+    of the hour; a missing hour is unknown heat and taints the next 3·τ_h). Recomputing
+    takes ``u`` constant inside the hour: on the synthetic radiator ``a`` +3–6 %.
 
     Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH``, rows with no valid minutes
     and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor / ``q`` are dropped;
@@ -319,17 +323,17 @@ def windows_from_archive(
         weights = archive_weights(ts, cols["valid_min"])
     weights = np.asarray(weights, dtype=float)
     u = np.asarray(cols["u_mean"], dtype=float)
-    if tau_h_min is None:
-        qm = np.asarray(cols["q_mean"], dtype=float)
-    else:
-        from .emitter import hourly_state  # emitter imports this module
-
-        qm = np.full(len(ts), np.nan)
-        if len(ts):
+    qm = np.asarray(cols["q_mean"], dtype=float)
+    if tau_h_min is not None and len(ts):
+        n = len(ts)
+        q_tau = np.asarray(cols.get("q_tau_min", np.full(n, np.nan)), dtype=float)
+        q_d = np.asarray(cols.get("q_d_min", np.full(n, np.nan)), dtype=float)
+        same = (q_tau == float(tau_h_min)) & (q_d == float(d_min))  # NaN: unknown lag
+        if not same.all():
             pos = ((ts - ts.min()) // HOUR_S).astype(np.int64)
             full = np.full(int(pos.max()) + 1, np.nan)
             full[pos] = u
-            qm = hourly_state(full, tau_h_min, d_min)[pos]
+            qm = np.where(same, qm, hourly_state(full, tau_h_min, d_min)[pos])
     lo, hi = SWITCH_HOUR_U
     weights = np.where((u > lo) & (u < hi), weights * switch_weight, weights)
     t0, t1, tm = cols["t_start"], cols["t_end"], cols["t_mean"]

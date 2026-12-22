@@ -9,7 +9,9 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .features import Windows
+from .emitter import OpenLoopData, open_loop_data, open_loop_sse
+from .features import RingPrep, Windows
+from .ring import FineRing
 from .types import ZoneParams
 
 MAX_COLUMNS = 7
@@ -303,57 +305,92 @@ INPUT_MIN_SHARE = 0.5
 _INPUT_COLUMNS = (("neighbor", "Inb"), ("solar", "Isun"))
 
 
-def _cv_folds(ts: np.ndarray, block_days: float = CV_BLOCK_DAYS, k: int = CV_FOLDS) -> np.ndarray:
-    """Fold of each window: consecutive ``block_days`` blocks (from the oldest window)
-    go to folds ``0, 1, …, k−1, 0, 1, …`` in turn, so a block is never split and
-    neighbouring blocks are held out separately."""
+def _cv_folds(
+    ts: np.ndarray,
+    block_days: float = CV_BLOCK_DAYS,
+    k: int = CV_FOLDS,
+    origin: float | None = None,
+) -> np.ndarray:
+    """Fold of each timestamp: consecutive ``block_days`` blocks from ``origin`` (default:
+    the oldest ``ts``) go to folds ``0, 1, …, k−1, 0, 1, …`` in turn, so a block is never
+    split and neighbouring blocks are held out separately."""
     ts = np.asarray(ts, dtype=float)
     if ts.size == 0:
         return np.zeros(0, dtype=int)
-    block = ((ts - ts.min()) // (block_days * 86400.0)).astype(np.int64)
+    t0 = float(ts.min()) if origin is None else float(origin)
+    block = ((ts - t0) // (block_days * 86400.0)).astype(np.int64)
     return (block % k).astype(int)
 
 
-def cv_score(
+def _theta_params(
+    theta: np.ndarray, names: list[str], terms: Sequence[str], tau_h_min: float, d_min: int
+) -> ZoneParams:
+    est = dict.fromkeys(("a", "b_o", "k_n", "c", "s", "a1"), 0.0)
+    for name, v in zip(names, theta, strict=True):
+        est[name] = float(v)
+    return ZoneParams(
+        **est,
+        tau_h_min=float(tau_h_min),
+        d_min=int(d_min),
+        terms=tuple(t for t in TERMS if t in terms),
+        reliable=True,
+        reason=None,
+    )
+
+
+def open_loop_cv(
     windows: Windows,
     terms: Sequence[str],
     *,
     quantum: float,
+    data: OpenLoopData,
+    q: np.ndarray,
     candidates: Sequence[str] = TERMS,
     block_days: float = CV_BLOCK_DAYS,
     folds: int = CV_FOLDS,
 ) -> float:
-    """Blocked cross-validated error of the integral balance with ``terms``.
+    """Blocked cross-validated 3-hour open-loop RMSE of the model with ``terms`` (spec §3.1).
 
-    The windows are cut into ``block_days`` (3-day) blocks, dealt round-robin to ``folds``
-    folds (:func:`_cv_folds`); each fold is predicted by the fit (same NNLS, ``c`` clip
-    and window filters as :func:`fit_zone`) on the other folds. Returns the weighted
-    held-out RMSE of ``ΔT`` over the window (K). Only windows usable by *every* term in
-    ``candidates`` are scored, so the scores of different term sets compare the same
-    windows. ``inf`` when a fold cannot be fitted.
+    Time is cut into ``block_days`` (3-day) blocks from the oldest window or start, dealt
+    round-robin to ``folds`` folds. For each fold, the ring's heating starts in its blocks
+    (``data``, :func:`rtm_core.emitter.open_loop_data`) are simulated open loop
+    (:func:`rtm_core.emitter.open_loop_sse`, ``q`` = the ring's emitter state) with the
+    integral-balance fit (same filters, NNLS and ``c`` clip as :func:`fit_zone`) on every
+    window — archive hours and ring windows — outside the held-out blocks that contain
+    those starts, i.e. the archive plus the remaining ring blocks. The fits are Gram
+    updates (all windows minus the held-out ones). Only windows usable by every term in
+    ``candidates`` are fitted, and ``data`` should require their inputs, so scores of
+    different term sets compare the same data. ``inf`` without any start, or when a fold
+    leaves fewer than 48 training windows.
     """
     D = _design(windows, terms, quantum, mask_terms=candidates)
     ok = D.fit
-    fold = _cv_folds(np.asarray(windows.ts), block_days, folds)
-    parts = []
-    for f in range(folds):
-        m = ok & (fold == f)
-        parts.append((int(m.sum()), _Gram.of(D.X[m], D.y[m], D.w[m])))
-    total = parts[0][1]
-    for _, g in parts[1:]:
-        total = _Gram(total.G + g.G, total.b + g.b, total.yy + g.yy, total.wsum + g.wsum)
+    wts = np.asarray(windows.ts, dtype=float)
+    sts = np.asarray(data.start_ts, dtype=float)
+    if sts.size == 0 or not ok.any():
+        return math.inf
+    origin = min(float(wts.min()), float(sts.min()))
+    day = block_days * 86400.0
+    wblock = ((wts - origin) // day).astype(np.int64)
+    sblock = ((sts - origin) // day).astype(np.int64)
+    sfold = (sblock % folds).astype(int)
+    total = _Gram.of(D.X[ok], D.y[ok], D.w[ok])
     n_ok = int(ok.sum())
     sse = 0.0
-    wsum = 0.0
-    for n_test, g in parts:
-        if n_test == 0:
+    cnt = 0
+    for f in range(folds):
+        sel = sfold == f
+        if not sel.any():
             continue
-        if n_ok - n_test < MIN_WINDOWS:
+        held = ok & np.isin(wblock, np.unique(sblock[sel]))
+        if n_ok - int(held.sum()) < MIN_WINDOWS:
             return math.inf
-        theta = _estimate(total - g, D.names)
-        sse += g.sse(theta)
-        wsum += g.wsum
-    return math.sqrt(max(sse, 0.0) / wsum) if wsum > 0 else math.inf
+        theta = _estimate(total - _Gram.of(D.X[held], D.y[held], D.w[held]), D.names)
+        p = _theta_params(theta, D.names, terms, 0.0, 0)
+        s_, n_ = open_loop_sse(p, q, data, data.starts[sel])
+        sse += s_
+        cnt += n_
+    return math.sqrt(sse / cnt) if cnt else math.inf
 
 
 def missing_inputs(
@@ -388,7 +425,7 @@ def select_terms(
 
     Starts from the base model ``build(())``; at each step every remaining candidate is
     added in turn (``build(terms + (t,))``) and scored (``score(params)``, lower is better:
-    normally :func:`cv_score`, the blocked 3-day cross-validated error). The best one is
+    normally :func:`open_loop_cv`, via :func:`select_model`). The best one is
     kept when it lowers the current error by at least 3 %; otherwise selection stops.
     Candidates whose fit is not ``reliable`` (or scores non-finite) are skipped; an
     implausible base model is still scored as the reference (a missing term can be what
@@ -430,6 +467,79 @@ def select_terms(
     )
 
 
+def _had_input(windows: Windows, term: str) -> bool:
+    field = dict(_INPUT_COLUMNS)[term]
+    return bool(np.isfinite(np.asarray(getattr(windows, field), dtype=float)).any())
+
+
+def select_model(
+    windows: Windows,
+    ring: FineRing,
+    q: np.ndarray,
+    *,
+    quantum: float,
+    tau_h_min: float,
+    d_min: int,
+    out: np.ndarray | None = None,
+    nb: np.ndarray | None = None,
+    sun: np.ndarray | None = None,
+    prep: RingPrep | None = None,
+    old: ZoneParams | None = None,
+) -> ZoneParams:
+    """Model selection at one emitter lag: candidates, score and the dead-neighbour rule.
+
+    - Candidates = :data:`TERMS` minus :func:`missing_inputs` of ``windows`` (an input
+      without data in the last 14 days, or never given — e.g. no sun column — is simply
+      not offered) and minus an input the ring lacks at more than half of its heating
+      starts (the score runs on the ring); the starts require the inputs of every
+      candidate, so every term set is scored on the same starts.
+    - :func:`select_terms` with ``build`` = :func:`fit_zone` on ``windows`` and ``score``
+      = :func:`open_loop_cv` (3-day blocks, 3-hour open-loop RMSE on the ring's held-out
+      heating starts; ``q`` = the ring's emitter state at this lag).
+    - **Neighbour lost** (``"neighbor"`` dropped although some windows had a neighbour
+      value: the sensor died; Review Focus 1). The exchange ``k_n·(T − T_nb)`` with
+      neighbours at their usual offset to the room is then absorbed by ``c`` (it is
+      ``k_n·offset``, a constant), so the fit stays a good predictor, but ``b_o`` alone
+      understates the loss and the rise check can fail. With ``old`` (the last good set)
+      fitted with the neighbour term, ``k_n`` keeps ``old.k_n``: the term stays out of
+      ``terms`` (no neighbour input to drive it, its mean effect is in ``c``), and the
+      plausibility check uses ``b_o + k_n``. Without such an ``old``, an implausible fit
+      is reported as ``"neighbor_lost"`` instead of ``"implausible"``.
+    """
+    dropped = list(missing_inputs(windows))
+    data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q,))
+    for term, arr in (("neighbor", data.nb), ("solar", data.sun)):
+        # the open-loop score needs the input on the ring too (it may be in the archive
+        # windows only): missing in more than half of the ring's starts → not offered
+        if term in dropped:
+            continue
+        have = 0.0
+        if arr is not None and len(data.starts):
+            have = float(np.isfinite(arr[data.starts]).mean())
+        if have < INPUT_MIN_SHARE:
+            dropped.append(term)
+    dropped = [t for t in TERMS if t in dropped]
+    cands = tuple(t for t in TERMS if t not in dropped)
+    require = tuple(t for t in cands if t in ("neighbor", "solar"))
+    if require:
+        data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q,), require=require)
+    p = select_terms(
+        lambda terms: fit_zone(windows, terms, quantum=quantum, tau_h_min=tau_h_min, d_min=d_min),
+        lambda m: open_loop_cv(windows, m.terms, quantum=quantum, data=data, q=q, candidates=cands),
+        candidates=cands,
+        dropped_inputs=tuple(dropped),
+    )
+    if "neighbor" in dropped and _had_input(windows, "neighbor"):
+        if old is not None and "neighbor" in old.terms and old.k_n > 0:
+            p = p._replace(k_n=float(old.k_n))
+            if p.reason in (None, "implausible"):
+                ok = plausible(p)[0]
+                p = p._replace(reliable=ok, reason=None if ok else "implausible")
+        elif p.reason == "implausible":
+            p = p._replace(reason="neighbor_lost")
+    return p
+
+
 # ----- stability ----------------------------------------------------------------------
 STEP_REL_PER_DAY = 0.20  # published parameters move ≤ 20 % per day once ready
 STEP_FREE_BETTER = 0.10  # ...unless the new set's held-out error is ≥ 10 % better
@@ -446,19 +556,13 @@ def limit_step(
     (``max(|old|, floor)`` with a small per-parameter floor, so that a parameter at 0 can
     leave it; ``a, b_o, k_n, s, a1`` stay ≥ 0). ``new`` is returned unchanged when there
     is no ``old`` set, when ``new`` is not reliable (it is not published anyway), when
-    its held-out error is better by ``better_by`` ≥ 0.10, or when the structure changed
-    (other ``terms`` or another lag ``τ_h`` / ``d``: the parameters mean other things and
-    are not comparable). If the clamped mix fails :func:`plausible` it is marked
-    ``"implausible"``. ``days`` = time since ``old`` was fitted.
+    its held-out error is better by ``better_by`` ≥ 0.10, or when the terms changed (the
+    parameters mean other things and are not comparable). A change of the emitter lag
+    alone is clamped like any refit: a near-tie between two slab lags moves ``a`` by
+    ~50 % and must not pass on its own. If the clamped mix fails :func:`plausible` it is
+    marked ``"implausible"``. ``days`` = time since ``old`` was fitted.
     """
-    if (
-        old is None
-        or not new.reliable
-        or better_by >= STEP_FREE_BETTER
-        or new.terms != old.terms
-        or new.tau_h_min != old.tau_h_min
-        or new.d_min != old.d_min
-    ):
+    if old is None or not new.reliable or better_by >= STEP_FREE_BETTER or new.terms != old.terms:
         return new
     rel = STEP_REL_PER_DAY * max(0.0, float(days))
     upd: dict[str, float] = {}

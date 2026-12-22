@@ -37,7 +37,8 @@ def rollup(
     q: np.ndarray,
     sun: np.ndarray | None,
     upto_ts: float,
-    u: np.ndarray | None = None,
+    u: np.ndarray,
+    q_lag: tuple[float, float] | None = None,
 ) -> list[HourRow]:
     """Hourly rows for every complete UTC hour of ``ring`` that ends at or before ``upto_ts``.
 
@@ -57,8 +58,9 @@ def rollup(
     - ``out_sensor`` / ``out_weather`` / ``nb_mean`` / ``setpoint``: means of the ring's
       outdoor, weather, neighbour and setpoint columns (``None`` when no row has a value).
     - ``q_mean``: the mean of ``q``; ``u_mean``: the mean of ``u`` (the delivered heat
-      signal before the emitter lag, from which the archive windows can recompute ``q``
-      with another lag), or of ``q`` when ``u`` is not given.
+      signal before the emitter lag, from which the archive windows recompute ``q`` when
+      the searched lag differs); ``q_tau_min`` / ``q_d_min``: ``q_lag``, the ``(τ_h, d)``
+      in minutes ``q`` was computed with (``None`` = unknown).
     - ``sun``: mean of ``sun`` (``None`` when not given).
     - ``flags`` (OR-ed over the hour): ``F_WINDOW`` from ``ring.window``, ``F_EXCLUDED``
       from ``ring.excluded``, ``F_THROTTLE`` from :func:`~rtm_core.features.throttle_mask`,
@@ -72,7 +74,7 @@ def rollup(
     step in UTC epoch seconds): row indices of an hour would not be well defined.
     """
     n = len(ring)
-    if len(q) != n or (sun is not None and len(sun) != n) or (u is not None and len(u) != n):
+    if len(q) != n or (sun is not None and len(sun) != n) or len(u) != n:
         raise ValueError("rollup: q, u and sun must have one value per ring row")
     start = ring.start_ts
     if start is None or n == 0:
@@ -122,12 +124,14 @@ def rollup(
                     out_sensor=_mean(ring.outdoor[sl]),
                     out_weather=_mean(ring.weather[sl]),
                     nb_mean=_mean(ring.neighbor[sl]),
-                    u_mean=q_mean if u is None else _mean(u[sl]),
+                    u_mean=_mean(u[sl]),
                     q_mean=q_mean,
                     sun=None if sun is None else _mean(sun[sl]),
                     setpoint=_mean(ring.setpoint[sl]),
                     valid_min=int(valid_min),
                     flags=flags,
+                    q_tau_min=None if q_lag is None else float(q_lag[0]),
+                    q_d_min=None if q_lag is None else float(q_lag[1]),
                 )
             )
         h += HOUR_S
