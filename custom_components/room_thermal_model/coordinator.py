@@ -68,6 +68,7 @@ from .const import (
     ISSUE_SETPOINT_BELOW_CURRENT,
     LEAD_MAX_ITERATIONS,
     LEAD_TOLERANCE_MINUTES,
+    NIGHT_SUN_ELEVATION_DEG,
     PREHEAT_HOLD_MINUTES,
     SAMPLE_DEBOUNCE_S,
     SAMPLE_INTERVAL_MINUTES,
@@ -87,7 +88,7 @@ from .const import (
     UNREACHABLE_MARGIN_K,
 )
 from .forecast import WeatherForecast
-from .history import async_load_zone_history
+from .history import async_load_neighbor_statistics, async_load_zone_history
 from .inputs import (
     INVALID_STATES,
     ZoneInputs,
@@ -108,6 +109,7 @@ from .rtm_core.base import (
     ThermalParameters,
 )
 from .rtm_core.lead import lead_minutes
+from .rtm_core.sun import elevation_deg
 from .storage import STORAGE_SCHEMA, RTMStorage, StoredData
 
 _LOGGER = logging.getLogger(__name__)
@@ -334,9 +336,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         model_data = stored.get("model")
         stored_inputs = stored.get("inputs")
         inputs_changed = stored_inputs is not None and stored_inputs != self.inputs.signature
-        # a different outdoor source makes the stored outdoor column inconsistent: the data
-        # is then replaced by the recorder history (shorter, but learnt from one source)
-        replace_history = inputs_changed and self._outdoor_changed(stored_inputs)
+        # a different outdoor source makes the stored outdoor column inconsistent: data older
+        # than the recorder history keeps it only at night, where the sources agree
+        rebuild_outdoor = inputs_changed and self._outdoor_changed(stored_inputs)
+        # neighbour sensors: rebuild their column of older data from long-term statistics
+        backfill_neighbors = inputs_changed and bool(self.inputs.neighbor_sensors)
         if isinstance(model_data, dict) and model_data:
             try:
                 self.model = await self.hass.async_add_executor_job(
@@ -373,7 +377,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             # column of old data) or an input change
             self.config_entry.async_create_background_task(
                 self.hass,
-                self.async_retrain(replace=replace_history),
+                self.async_retrain(
+                    rebuild_outdoor=rebuild_outdoor, backfill_neighbors=backfill_neighbors
+                ),
                 f"{DOMAIN}_history_merge",
             )
 
@@ -797,12 +803,21 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
 
     # ------------------------------------------------------------------ actions
 
-    async def async_retrain(self, bootstrap: bool = False, replace: bool = False) -> int:
+    async def async_retrain(
+        self,
+        bootstrap: bool = False,
+        replace: bool = False,
+        rebuild_outdoor: bool = False,
+        backfill_neighbors: bool = False,
+    ) -> int:
         """Merge the recorder history into the model data (or replace the data with it).
 
         The history wins where it has data; older stored data (beyond the recorder
-        retention) is kept unless ``replace``. The one-off history merge flag is set
-        even when the recorder returns nothing. Returns the number of samples loaded.
+        retention) is kept unless ``replace``. After an input change, ``rebuild_outdoor``
+        keeps the outdoor value of the older data only at night and ``backfill_neighbors``
+        fills its neighbour column from the long-term statistics. The one-off history merge
+        flag is set even when the recorder returns nothing. Returns the number of samples
+        loaded.
         """
         async with self._retrain_lock:
             try:
@@ -821,6 +836,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                         )
                     else:
                         self._dirty = True
+                        history_start = min(s.ts for s in samples)
+                        await self._async_rebuild_old_data(
+                            history_start, rebuild_outdoor, backfill_neighbors
+                        )
                 await self._async_flush_samples()
                 await self._async_fit_if_due(dt_util.utcnow(), force=bool(samples))
                 self.bootstrapped = True
@@ -831,6 +850,35 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if not self._unloading:
             await self.async_request_refresh()
         return len(samples)
+
+    async def _async_rebuild_old_data(
+        self, history_start: datetime, rebuild_outdoor: bool, backfill_neighbors: bool
+    ) -> None:
+        """Make data older than the recorder history consistent with the new inputs."""
+        before = history_start.timestamp()
+        if rebuild_outdoor:
+            lat, lon = self.hass.config.latitude, self.hass.config.longitude
+
+            def night(ts: float) -> bool:
+                return elevation_deg(ts, lat, lon) < NIGHT_SUN_ELEVATION_DEG
+
+            cleared = await self._async_model_job(self.model.drop_outdoor, before, night)
+            _LOGGER.info(
+                "Outdoor source of %s changed: %d older daytime rows cleared",
+                self.zone_name,
+                cleared,
+            )
+        if backfill_neighbors:
+            start = history_start - timedelta(days=self.history_days)
+            points = await async_load_neighbor_statistics(
+                self.hass, self.inputs, start, history_start
+            )
+            filled = await self._async_model_job(self.model.fill_neighbor, points, before)
+            _LOGGER.info(
+                "Neighbour temperatures of %s: %d older rows filled from statistics",
+                self.zone_name,
+                filled,
+            )
 
     async def async_reset(self) -> None:
         """Forget everything learnt (learning restarts from live samples)."""

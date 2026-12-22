@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from homeassistant.core import HomeAssistant, State
@@ -18,7 +19,7 @@ from custom_components.room_thermal_model.const import (
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.room_thermal_model.history import reduce_states
+from custom_components.room_thermal_model.history import _neighbor_points, reduce_states
 from custom_components.room_thermal_model.inputs import (
     ZoneInputs,
     build_sample,
@@ -27,7 +28,16 @@ from custom_components.room_thermal_model.inputs import (
 )
 from custom_components.room_thermal_model.rtm_core.base import Sample
 
-from .conftest import CLIMATE, OUTDOOR, WEATHER, climate_attrs, make_entry, set_inputs, setup_entry
+from .conftest import (
+    CLIMATE,
+    OUTDOOR,
+    WEATHER,
+    FakeModel,
+    climate_attrs,
+    make_entry,
+    set_inputs,
+    setup_entry,
+)
 
 C = "°C"
 T0 = datetime(2026, 1, 10, 13, 0, tzinfo=UTC)
@@ -147,22 +157,22 @@ async def test_reconfigure_stores_mode_and_neighbors(hass: HomeAssistant) -> Non
 
 
 @pytest.mark.parametrize(
-    ("stored_inputs", "replace"),
+    ("stored_inputs", "rebuild"),
     [
         ([CLIMATE, OUTDOOR, WEATHER], True),  # outdoor mode switched to min
         ([CLIMATE, OUTDOOR, WEATHER, "@outdoor_mode=weather"], True),
-        ([CLIMATE, OUTDOOR, WEATHER, NB1, "@outdoor_mode=min"], False),  # a neighbour removed
+        ([CLIMATE, OUTDOOR, WEATHER, NB1, "@outdoor_mode=min"], False),  # a neighbour changed
     ],
 )
-async def test_outdoor_change_replaces_history(
+async def test_input_change_rebuilds_older_data(
     hass: HomeAssistant,
     fake_model: None,
     hass_storage: dict[str, Any],
     no_history: Any,
     stored_inputs: list[str],
-    replace: bool,
+    rebuild: bool,
 ) -> None:
-    """A new outdoor source replaces the stored data with the recorder history."""
+    """Older data is kept: daytime outdoor values cleared, neighbours from statistics."""
     set_inputs(hass, full=True)
     entry = make_entry(hass, full=True)
     hass.config_entries.async_update_entry(
@@ -183,10 +193,45 @@ async def test_outdoor_change_replaces_history(
         },
     }
     no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]
-    await setup_entry(hass, entry)
+    calls: dict[str, Any] = {}
+
+    def drop_outdoor(self: Any, before_ts: float, keep: Any) -> int:
+        calls["drop"] = (before_ts, keep(T0.timestamp()), keep(T0.timestamp() + 8 * 3600))
+        return 0
+
+    def fill_neighbor(self: Any, points: Any, before_ts: float, max_gap_s: float = 0) -> int:
+        calls["fill"] = (list(points), before_ts)
+        return len(points)
+
+    points = [(T0.timestamp() - 7200.0, 19.0), (T0.timestamp() - 3600.0, 19.5)]
+    with (
+        patch.object(FakeModel, "drop_outdoor", drop_outdoor, create=True),
+        patch.object(FakeModel, "fill_neighbor", fill_neighbor, create=True),
+        patch(
+            "custom_components.room_thermal_model.coordinator.async_load_neighbor_statistics",
+            return_value=points,
+        ) as stats,
+    ):
+        await setup_entry(hass, entry)
     model = entry.runtime_data.model
-    assert model.history_calls == [replace]
+    assert model.history_calls == [False]  # merged, never replaced
+    if rebuild:
+        # test location San Diego: T0 = 05:00 local (night), 8 h later 13:00 (day)
+        assert calls["drop"] == (T0.timestamp(), True, False)
+    else:
+        assert "drop" not in calls
+    assert calls["fill"] == (points, T0.timestamp())
+    assert stats.call_args.args[3] == T0
     signature = entry.runtime_data.inputs.signature
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert hass_storage[key]["data"]["inputs"] == signature
+
+
+def test_neighbor_points_need_every_sensor() -> None:
+    """Hourly points are the mean of all neighbours, at mid-hour."""
+    stats = {
+        NB1: [{"start": 0.0, "mean": 20.0}, {"start": 3600.0, "mean": 21.0}],
+        NB2: [{"start": 0.0, "mean": 18.0}, {"start": 3600.0, "mean": None}],
+    }
+    assert _neighbor_points(stats, (NB1, NB2)) == [(1800.0, 19.0)]

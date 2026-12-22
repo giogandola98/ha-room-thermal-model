@@ -28,7 +28,7 @@
           "heat_source_entity": "Optional. Entität, die an ist, solange der Kessel / die Wärmepumpe tatsächlich Wärme erzeugt (z. B. Binärsensor „Heizung aktiv“ des Kessels oder die Brennerleistung: > 0 = an). Das Thermostat meldet oft Heizen bei stehendem Kessel; damit zählt Heizen nur bei laufender Wärmequelle.",
           "outdoor_temperature_sensor": "Optional. Aktuelle Außentemperatur (der Verlauf wird zum Lernen verwendet).",
           "weather_entity": "Optional. Vorhersage für das Vorheizfenster (stündlich, sonst zweimal täglich, sonst täglich) und Außentemperatur, wenn kein Außensensor gesetzt ist.",
-          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Eine Änderung ersetzt die gelernten Daten durch den Recorder-Verlauf.",
+          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen.",
           "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur.",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Home Return Predictor): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen.",
           "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
@@ -58,7 +58,7 @@
           "heat_source_entity": "Optional. Entität, die an ist, solange der Kessel / die Wärmepumpe tatsächlich Wärme erzeugt (z. B. Binärsensor „Heizung aktiv“ des Kessels oder die Brennerleistung: > 0 = an). Das Thermostat meldet oft Heizen bei stehendem Kessel; damit zählt Heizen nur bei laufender Wärmequelle.",
           "outdoor_temperature_sensor": "Optional. Aktuelle Außentemperatur (der Verlauf wird zum Lernen verwendet).",
           "weather_entity": "Optional. Vorhersage für das Vorheizfenster (stündlich, sonst zweimal täglich, sonst täglich) und Außentemperatur, wenn kein Außensensor gesetzt ist.",
-          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Eine Änderung ersetzt die gelernten Daten durch den Recorder-Verlauf.",
+          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen.",
           "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur.",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Home Return Predictor): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen."
         }

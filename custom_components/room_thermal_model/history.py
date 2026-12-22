@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
@@ -195,3 +196,55 @@ async def async_load_zone_history(
     except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
         _LOGGER.warning("Could not read history for %s: %s", inputs.climate, err)
         return []
+
+
+def _neighbor_points(
+    stats: dict[str, list[Any]], entity_ids: tuple[str, ...]
+) -> list[tuple[float, float]]:
+    """Hourly mean of all neighbours (hours where every one has a mean), at mid-hour."""
+    per_hour: dict[float, list[float]] = {}
+    for entity_id in entity_ids:
+        for row in stats.get(entity_id, []):
+            mean = row.get("mean")
+            start = row.get("start")
+            if mean is None or start is None:
+                continue
+            per_hour.setdefault(float(start), []).append(float(mean))
+    return sorted(
+        (start + 1800.0, sum(vals) / len(vals))
+        for start, vals in per_hour.items()
+        if len(vals) == len(entity_ids)
+    )
+
+
+async def async_load_neighbor_statistics(
+    hass: HomeAssistant, inputs: ZoneInputs, start: datetime, end: datetime
+) -> list[tuple[float, float]]:
+    """Hourly mean neighbour temperature (°C) from the long-term statistics.
+
+    The recorder keeps states for ``purge_keep_days`` (10 by default) but hourly means of
+    measurement sensors for years: they rebuild the neighbour column of data older than
+    the state history. Empty when unavailable.
+    """
+    if not inputs.neighbor_sensors or "recorder" not in hass.config.components:
+        return []
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.statistics import statistics_during_period
+    from homeassistant.const import UnitOfTemperature
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        stats = await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start,
+            end,
+            set(inputs.neighbor_sensors),
+            "hour",
+            {"temperature": UnitOfTemperature.CELSIUS},
+            {"mean"},
+        )
+    except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
+        _LOGGER.warning("Could not read neighbour statistics for %s: %s", inputs.climate, err)
+        return []
+    return _neighbor_points(stats, inputs.neighbor_sensors)
