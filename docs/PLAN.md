@@ -1,4 +1,4 @@
-# Implementation plan — Room Thermal Model
+# Implementation plan — Heatcast
 
 Generic Home Assistant integration (any `climate` entity, any brand) that learns a
 physical thermal model per zone from history and exposes how many minutes of heating a

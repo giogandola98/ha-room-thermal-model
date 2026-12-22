@@ -1,14 +1,176 @@
-# Room Thermal Model
+# Heatcast
 
-A generic Home Assistant integration that **learns how each room heats up and cools
+**Heatcast — learns how each room heats and cools, and tells your heating when to start.**
+
+[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
+[![Release](https://img.shields.io/github/v/release/giogandola98/ha-heatcast)](https://github.com/giogandola98/ha-heatcast/releases)
+
+> Formerly *Room Thermal Model*. The integration domain is still `room_thermal_model` and
+> will change to `heatcast` at 1.0 with an automatic migration.
+
+## What it does and why
+
+Heatcast is a Home Assistant integration that **learns how each room heats up and cools
 down** from your own history, and tells you **how many minutes of heating a room needs**
-to reach a target temperature, so that automations can start heating at the right time.
+to reach a target temperature. Automations can then start heating at the right time
+instead of at a fixed hour, so a room is warm when you arrive without heating it for
+longer than necessary.
 
 It works with **any `climate` entity** (TRVs, generic_thermostat, Versatile Thermostat,
 smart thermostats…) and only reads standard Home Assistant attributes. It never controls
 anything: it only exposes sensors.
 
-## How it works
+## Features
+
+- Learns a per-room thermal model (heating response, heat loss, emitter lag) from the
+  recorder history, so it is useful from day one with a few days of data.
+- Optional neighbouring-room term, so a room warmed by the rooms next to it is not
+  mistaken for a very well insulated one.
+- Forecasts the preheat minutes needed to reach a target, using the weather forecast
+  when available.
+- With an arrival-time sensor: the latest time to start heating, the temperature
+  expected at arrival, and a latching "preheat now" binary sensor.
+- Corrects the full-power prediction using the real heat-ups it has observed, and
+  reports a model maturity score.
+- Handles thermostatic valves, setback schedules, dead sensors and implausible fits.
+- Services to retrain, reset and export diagnostics; diagnostics download is supported.
+- Translations: English, German, French, Italian.
+
+## Requirements
+
+- Home Assistant 2026.1 or newer.
+- The `recorder` integration (for the history import).
+- At least one `climate` entity. An outdoor temperature source (sensor and/or weather
+  entity) is strongly recommended.
+
+## Installation
+
+### HACS (custom repository)
+
+HACS → ⋮ → **Custom repositories** → `https://github.com/giogandola98/ha-heatcast`,
+category **Integration** → install → restart Home Assistant.
+
+### Manual
+
+Copy `custom_components/room_thermal_model/` into the `custom_components` folder of your
+Home Assistant configuration directory and restart. (The folder keeps its current name
+until the domain changes at 1.0.)
+
+## Configuration
+
+One config entry per zone. Settings → Devices & services → Add integration →
+**Heatcast**.
+
+| Input | Required | Notes |
+|---|---|---|
+| Zone name | yes | used for entity ids |
+| Climate entity | yes | `current_temperature`, `hvac_action`, target `temperature`, HVAC mode |
+| Room temperature sensor | no | overrides the climate's temperature (e.g. a sensor away from the radiator) |
+| Heating effort sensor (%) | no | valve opening / heating demand 0–100 %; otherwise `hvac_action` is used (heating = 100 %, idle/off = 0 %); if the climate has no `hvac_action`, "mode on and target > current" |
+| Heat source | no | on while the boiler / heat pump really produces heat (binary sensor, switch, or a numeric sensor such as the burner power: > 0 = on). Recommended with a central boiler: thermostats often report `heating` while the boiler is idle. Heating counts only while it is on |
+| Outdoor temperature sensor | no | current value and history |
+| Weather entity | no | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
+| Outdoor temperature source | no | `sensor` (default: the sensor, the weather as fallback), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high in the afternoon (never too low), which makes the room look far better insulated than it is: use `min` or `weather` then. After a change, the data older than the recorder history (10 days by default) is kept, but keeps its outdoor value only at night (sun below −3°), when a sun-warmed sensor and the weather agree |
+| Neighbouring room sensors | no | temperature sensors of the adjacent rooms (all of them must have a value; their mean is used). See *How it works*. When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
+| Arrival sensor | no | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Home Return Predictor](https://github.com/giogandola98/ha-home-return-predictor)); enables preheat start / preheat now |
+
+Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
+climate preset temperature; or the value of a sensor), preheat preset (`comfort`), target
+sensor, data half-life (21 days),
+history window (30 days), update interval (5 min), hold after the arrival time (30 min),
+maximum sensor age (360 min), preheat quantile (0.8).
+
+**Target modes and setback schedules.** "Follow the climate's target" uses the setpoint
+the climate has *right now*. With a schedule that lowers the setpoint while nobody is
+home (e.g. eco 18 °C while the room is at 19 °C), the zone sees no need to heat: preheat
+minutes are 0 with reason `setpoint_below_current`, and preheat start / preheat now never
+fire. After 24 hours in that state with an arrival sensor, a repair issue suggests the
+preset mode. **"Thermostat preset temperature"** reads the climate's
+`preset_temperatures` attribute (Versatile Thermostat): the target is
+`preset_temperatures.<preset>_temp` of the configured preheat preset (default
+`comfort`), whatever preset is active; without that attribute the fixed target is used.
+**"Value of a sensor"** reads a numeric sensor, `number` or `input_number` (°C, else the
+system unit) as the target, so the preheat can aim at what your schedule wants at the
+expected arrival (e.g. a template that picks the day or night preset temperature from the
+arrival time); while it is unavailable the fixed target is used.
+
+**Setback floor.** When the climate's current setpoint is below the room temperature, the
+thermostat holds it: the predicted cooling before a preheat (and the temperature at
+arrival) does not go below that setpoint, so the preheat starts from the setback
+temperature rather than from a room that has cooled towards the outdoor temperature.
+
+**Dead sensors.** The indoor temperature counts as missing when the entity providing it
+has not reported for longer than the maximum sensor age (`last_reported`, which also
+moves when an unchanged value is reported); the zone then reports `no_temperature`. The
+same limit applies, per entity, to the history import.
+
+The history import replays the recorder: between state changes the last states are
+carried forward for at most 15 minutes. Longer silences (Home Assistant down, recorder
+gaps) are treated as missing data, like in live operation.
+Without any outdoor source the model still works but cannot follow the weather, so
+expect larger errors.
+
+## Entities and attributes
+
+Per zone:
+
+| Entity | Content |
+|---|---|
+| `sensor.<zone>_preheat_minutes` | minutes of heating needed to reach the target (central estimate, corrected on real heat-ups); unknown while learning, when unreachable or without outdoor data (attribute `reason`, e.g. `unreachable`, `no_outdoor`). Attributes `minutes_p50`, `minutes_p80`, `minutes_full_power`, `band_correction_minutes` |
+| `sensor.<zone>_hold_cost` | K/h the zone loses at the target at the current outdoor temperature (what heating must supply to hold it); attribute `duty_percent` = share of full heating power |
+| `sensor.<zone>_max_reachable_temperature` | highest temperature reachable at the outdoor temperature averaged over the preheat window, capped at the climate's `max_temp` (30 °C when unknown); unknown while the model is unreliable (attribute `reliable`); the uncapped model value is in the `details` attribute of the preheat sensor as `t_infinity_c` |
+| `sensor.<zone>_model_maturity` | 0–100 %; attributes `rmse_c`, `baseline_rmse_c` (1 h ahead), `rmse_4h_c`, `baseline_rmse_4h_c` (4 h ahead), `duration_mae_minutes`, `heating_hours`, `cooling_hours` |
+| `sensor.<zone>_preheat_start` | latest time to start heating to be at the target on arrival (only with an arrival sensor). The room keeps cooling until then, so it is computed from the temperature the room will have at the start time, not the current one. When the target is unreachable it aims at 0.5 K below the max reachable temperature instead |
+| `binary_sensor.<zone>_preheat_now` | on when it is time to start heating (only with an arrival sensor). It latches: once on it stays on until the arrival, also if the room reaches the target early or the arrival sensor is unknown for one or two updates. It is released when the arrival moves more than 30 min later than the arrival it latched on (attribute `arrival_at_latch`), when the arrival stays unavailable for more than two updates before its time (someone came home), or `arrival_hold_minutes` (option, default 30) after an arrival time that passed without anybody arriving. The latch survives a restart. Attributes: `arrival`, `preheat_start`, `arrival_at_latch`, `hold_until`, `lead_minutes` |
+| `sensor.<zone>_arrival_temperature` | temperature expected at the arrival without preheating, not below the setback setpoint (only with an arrival sensor; unknown while the model is unreliable) |
+| `sensor.<zone>_time_constant`, `_heating_rate`, `_dead_time` | diagnostic: learnt parameters; **unknown while the model is unreliable** (attribute `reliable`, the raw value in `raw_value`). With neighbouring rooms the time constant is the total one (1/b) and has the attributes `neighbor_weight`, `outdoor_time_constant_hours` and `neighbor_time_constant_hours` |
+
+When the target is unreachable, `sensor.<zone>_preheat_minutes` stays unknown with reason
+`unreachable`, while preheat start and preheat now still work as described above.
+
+The `reason` attribute of the preheat sensors explains why there is no value: for example
+`setpoint_below_current` (target followed from the climate, whose current setpoint is
+below the room temperature: no preheat; see the setback note above),
+`unreachable` (the target is above the max reachable temperature), `no_neighbor` (the
+zone is coupled to its neighbours but none of their temperatures is known), `no_outdoor` (the
+model needs outdoor data but none is available: no sensor, no forecast and no reference
+learnt yet) or `unreliable` (the learnt parameters failed the plausibility check; the
+diagnostics show `unreliable_reason`).
+
+## Services
+
+`room_thermal_model.retrain`, `room_thermal_model.reset` and
+`room_thermal_model.export_diagnostics`. Each accepts an optional `entity_id` (any entity
+of the zone, multiple allowed) and an optional `config_entry_id`; a call without a target
+acts on every zone. Diagnostics download is also supported.
+
+`retrain` merges the recorder history into the stored data (the recorder wins where it
+has data, so data older than the recorder retention is kept); `replace: true` discards the
+stored data and rebuilds it from the recorder only. After an upgrade the history is merged
+once automatically, which fills in the climate setpoint of data recorded before the
+setpoint was tracked.
+
+### Example: start heating in time
+
+```yaml
+automation:
+  - alias: Living room preheat
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.living_room_preheat_now
+        to: "on"
+    actions:
+      - action: climate.set_preset_mode
+        target:
+          entity_id: climate.living_room
+        data:
+          preset_mode: comfort
+```
+
+With Home Return Predictor's VTherm blueprint, set the blueprint's "preheat minutes
+sensor" input to `sensor.<zone>_preheat_minutes`.
+
+## How the model works
 
 Each zone is modelled as a single thermal mass that gains heat from the heater and loses
 it to the outside (a lumped *RC* model), on a 5-minute grid:
@@ -86,139 +248,6 @@ lower that error by 2 %, otherwise the zone stays uncoupled.
 Ideas for the dead-time detection, cooling-curve cross-check and forecast averaging come
 from [Ecronika/ha-preheat](https://github.com/Ecronika/ha-preheat) (MIT, © 2025 Ecronika).
 
-## Installation
-
-HACS → ⋮ → **Custom repositories** → `https://github.com/giogandola98/ha-room-thermal-model`,
-category **Integration** → install → restart Home Assistant.
-Manual: copy `custom_components/room_thermal_model/` into your config directory.
-
-Requires Home Assistant 2026.1+ and the `recorder` (for the history import).
-
-## Configuration (one entry per zone)
-
-Settings → Devices & services → Add integration → **Room Thermal Model**.
-
-| Input | Required | Notes |
-|---|---|---|
-| Zone name | yes | used for entity ids |
-| Climate entity | yes | `current_temperature`, `hvac_action`, target `temperature`, HVAC mode |
-| Room temperature sensor | no | overrides the climate's temperature (e.g. a sensor away from the radiator) |
-| Heating effort sensor (%) | no | valve opening / heating demand 0–100 %; otherwise `hvac_action` is used (heating = 100 %, idle/off = 0 %); if the climate has no `hvac_action`, "mode on and target > current" |
-| Heat source | no | on while the boiler / heat pump really produces heat (binary sensor, switch, or a numeric sensor such as the burner power: > 0 = on). Recommended with a central boiler: thermostats often report `heating` while the boiler is idle. Heating counts only while it is on |
-| Outdoor temperature sensor | no | current value and history |
-| Weather entity | no | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
-| Outdoor temperature source | no | `sensor` (default: the sensor, the weather as fallback), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high in the afternoon (never too low), which makes the room look far better insulated than it is: use `min` or `weather` then. After a change, the data older than the recorder history (10 days by default) is kept, but keeps its outdoor value only at night (sun below −3°), when a sun-warmed sensor and the weather agree |
-| Neighbouring room sensors | no | temperature sensors of the adjacent rooms (all of them must have a value; their mean is used). See *How it works*. When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
-| Arrival sensor | no | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Home Return Predictor](https://github.com/giogandola98/ha-home-return-predictor)); enables preheat start / preheat now |
-
-Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
-climate preset temperature; or the value of a sensor), preheat preset (`comfort`), target
-sensor, data half-life (21 days),
-history window (30 days), update interval (5 min), hold after the arrival time (30 min),
-maximum sensor age (360 min), preheat quantile (0.8).
-
-**Target modes and setback schedules.** "Follow the climate's target" uses the setpoint
-the climate has *right now*. With a schedule that lowers the setpoint while nobody is
-home (e.g. eco 18 °C while the room is at 19 °C), the zone sees no need to heat: preheat
-minutes are 0 with reason `setpoint_below_current`, and preheat start / preheat now never
-fire. After 24 hours in that state with an arrival sensor, a repair issue suggests the
-preset mode. **"Thermostat preset temperature"** reads the climate's
-`preset_temperatures` attribute (Versatile Thermostat): the target is
-`preset_temperatures.<preset>_temp` of the configured preheat preset (default
-`comfort`), whatever preset is active; without that attribute the fixed target is used.
-**"Value of a sensor"** reads a numeric sensor, `number` or `input_number` (°C, else the
-system unit) as the target, so the preheat can aim at what your schedule wants at the
-expected arrival (e.g. a template that picks the day or night preset temperature from the
-arrival time); while it is unavailable the fixed target is used.
-
-**Setback floor.** When the climate's current setpoint is below the room temperature, the
-thermostat holds it: the predicted cooling before a preheat (and the temperature at
-arrival) does not go below that setpoint, so the preheat starts from the setback
-temperature rather than from a room that has cooled towards the outdoor temperature.
-
-**Dead sensors.** The indoor temperature counts as missing when the entity providing it
-has not reported for longer than the maximum sensor age (`last_reported`, which also
-moves when an unchanged value is reported); the zone then reports `no_temperature`. The
-same limit applies, per entity, to the history import.
-
-The history import replays the recorder: between state changes the last states are
-carried forward for at most 15 minutes. Longer silences (Home Assistant down, recorder
-gaps) are treated as missing data, like in live operation.
-Without any outdoor source the model still works but cannot follow the weather, so
-expect larger errors.
-
-## Entities (per zone)
-
-| Entity | Content |
-|---|---|
-| `sensor.<zone>_preheat_minutes` | minutes of heating needed to reach the target (central estimate, corrected on real heat-ups); unknown while learning, when unreachable or without outdoor data (attribute `reason`, e.g. `unreachable`, `no_outdoor`). Attributes `minutes_p50`, `minutes_p80`, `minutes_full_power`, `band_correction_minutes` |
-| `sensor.<zone>_hold_cost` | K/h the zone loses at the target at the current outdoor temperature (what heating must supply to hold it); attribute `duty_percent` = share of full heating power |
-| `sensor.<zone>_max_reachable_temperature` | highest temperature reachable at the outdoor temperature averaged over the preheat window, capped at the climate's `max_temp` (30 °C when unknown); unknown while the model is unreliable (attribute `reliable`); the uncapped model value is in the `details` attribute of the preheat sensor as `t_infinity_c` |
-| `sensor.<zone>_model_maturity` | 0–100 %; attributes `rmse_c`, `baseline_rmse_c` (1 h ahead), `rmse_4h_c`, `baseline_rmse_4h_c` (4 h ahead), `duration_mae_minutes`, `heating_hours`, `cooling_hours` |
-| `sensor.<zone>_preheat_start` | latest time to start heating to be at the target on arrival (only with an arrival sensor). The room keeps cooling until then, so it is computed from the temperature the room will have at the start time, not the current one. When the target is unreachable it aims at 0.5 K below the max reachable temperature instead |
-| `binary_sensor.<zone>_preheat_now` | on when it is time to start heating (only with an arrival sensor). It latches: once on it stays on until the arrival, also if the room reaches the target early or the arrival sensor is unknown for one or two updates. It is released when the arrival moves more than 30 min later than the arrival it latched on (attribute `arrival_at_latch`), when the arrival stays unavailable for more than two updates before its time (someone came home), or `arrival_hold_minutes` (option, default 30) after an arrival time that passed without anybody arriving. The latch survives a restart. Attributes: `arrival`, `preheat_start`, `arrival_at_latch`, `hold_until`, `lead_minutes` |
-| `sensor.<zone>_arrival_temperature` | temperature expected at the arrival without preheating, not below the setback setpoint (only with an arrival sensor; unknown while the model is unreliable) |
-| `sensor.<zone>_time_constant`, `_heating_rate`, `_dead_time` | diagnostic: learnt parameters; **unknown while the model is unreliable** (attribute `reliable`, the raw value in `raw_value`). With neighbouring rooms the time constant is the total one (1/b) and has the attributes `neighbor_weight`, `outdoor_time_constant_hours` and `neighbor_time_constant_hours` |
-
-When the target is unreachable, `sensor.<zone>_preheat_minutes` stays unknown with reason
-`unreachable`, while preheat start and preheat now still work as described above.
-
-The `reason` attribute of the preheat sensors explains why there is no value: for example
-`setpoint_below_current` (target followed from the climate, whose current setpoint is
-below the room temperature: no preheat; see the setback note above),
-`unreachable` (the target is above the max reachable temperature), `no_neighbor` (the
-zone is coupled to its neighbours but none of their temperatures is known), `no_outdoor` (the
-model needs outdoor data but none is available: no sensor, no forecast and no reference
-learnt yet) or `unreliable` (the learnt parameters failed the plausibility check; the
-diagnostics show `unreliable_reason`).
-
-Changing the input sensors via **Reconfigure** keeps the stored data, drops only the
-learnt parameters and merges the recorder history of the new inputs over the stored data
-(the recorder wins where it has data); the next fit relearns the parameters.
-
-`retrain` merges the recorder history into the stored data (the recorder wins where it
-has data, so data older than the recorder retention is kept); `replace: true` discards the
-stored data and rebuilds it from the recorder only (the previous behaviour). After the
-upgrade to this version the history is merged once automatically, which fills in the
-climate setpoint of data recorded before the setpoint was tracked.
-
-Services: `room_thermal_model.retrain`, `room_thermal_model.reset`,
-`room_thermal_model.export_diagnostics`. Each accepts an optional `entity_id` (any entity
-of the zone, multiple allowed) and an optional `config_entry_id`; a call without a target
-acts on every zone. Diagnostics download is supported.
-
-## Example: start heating in time
-
-```yaml
-automation:
-  - alias: Living room preheat
-    triggers:
-      - trigger: state
-        entity_id: binary_sensor.living_room_preheat_now
-        to: "on"
-    actions:
-      - action: climate.set_preset_mode
-        target:
-          entity_id: climate.living_room
-        data:
-          preset_mode: comfort
-```
-
-With Home Return Predictor's VTherm blueprint, set the blueprint's "preheat minutes
-sensor" input to `sensor.<zone>_preheat_minutes`.
-
-## Development
-
-```bash
-pip install -r requirements_test.txt
-pytest                     # pure model tests (no HA) + integration tests
-python scripts/simulate.py --days 30   # synthetic rooms: learning curve
-python -I scripts/replay/replay_fit.py diag_zone.json   # refit + score a diagnostics dump
-```
-
-The model core (`rtm_core/`) is pure standard-library Python behind a `ThermalModel`
-interface, so it can be tested alone or replaced by another backend.
-
 ## Limitations
 
 - One thermal mass per zone: strong solar gains are only captured on average. Adjacent
@@ -228,3 +257,34 @@ interface, so it can be tested alone or replaced by another backend.
 - The heating effort from `hvac_action` is on/off; a real valve-opening sensor gives
   more precise results.
 - Without an outdoor source, preheat estimates cannot adapt to the weather.
+
+## Troubleshooting and diagnostics
+
+- Check the `reason` attribute of the preheat sensors (see above) to see why there is no
+  value, and the `reliable` attribute of the parameter sensors.
+- Download diagnostics from Settings → Devices & services → Heatcast → zone, or call
+  `room_thermal_model.export_diagnostics`.
+- Changing the input sensors via **Reconfigure** keeps the stored data, drops only the
+  learnt parameters and merges the recorder history of the new inputs over the stored
+  data (the recorder wins where it has data); the next fit relearns the parameters.
+- To relearn from scratch, call `room_thermal_model.retrain` with `replace: true`, or
+  `room_thermal_model.reset`.
+- A diagnostics dump can be refit and scored offline with
+  `python -I scripts/replay/replay_fit.py diag_zone.json`.
+
+## Contributing and development
+
+```bash
+pip install -r requirements_test.txt
+pytest                                  # pure model tests (no HA) + integration tests
+ruff check . && ruff format --check .   # lint and formatting
+python scripts/simulate.py --days 30    # synthetic rooms: learning curve
+```
+
+The model core (`rtm_core/`) is pure standard-library Python behind a `ThermalModel`
+interface, so it can be tested alone or replaced by another backend. Issues and pull
+requests are welcome at <https://github.com/giogandola98/ha-heatcast>.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

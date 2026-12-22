@@ -206,10 +206,10 @@
   },
   "exceptions": {
     "not_loaded": {
-      "message": "Room Thermal Model non ha zone caricate."
+      "message": "Heatcast non ha zone caricate."
     },
     "unknown_zone": {
-      "message": "{target} non appartiene a nessuna zona di Room Thermal Model."
+      "message": "{target} non appartiene a nessuna zona di Heatcast."
     },
     "update_failed": {
       "message": "Aggiornamento della zona {zone} non riuscito: {error}"

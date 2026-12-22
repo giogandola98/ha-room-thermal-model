@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refit the thermal model from Room Thermal Model diagnostics dumps and score it.
+"""Refit the thermal model from Heatcast diagnostics dumps and score it.
 
 Standalone (imports only ``rtm_core``). Each argument is a diagnostics JSON downloaded from
 Home Assistant (Settings → Devices → zone → Download diagnostics); the learnt state in
