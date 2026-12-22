@@ -49,7 +49,7 @@ def test_baseline_has_finite_mae(name, seed):
 
 def test_baseline_matches_committed_numbers(request):
     current = {f"{name}/{seed}": _evaluate(name, seed) for name, seed in CASES}
-    if request.config.getoption("--update-baseline"):
+    if request.config.getoption("--update-baseline", default=False):
         BASELINE.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n")
         return
     assert BASELINE.exists(), "run pytest tests/model/test_baseline_gate.py --update-baseline"

@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import baseline_v05  # noqa: E402
 
-from rtm_core.evaluate import heatup_targets, summarize  # noqa: E402
+from rtm_core.evaluate import heatup_targets, predict_heatups, summarize  # noqa: E402
 from rtm_core.grid import Grid, dt_of  # noqa: E402
 
 
@@ -51,11 +51,9 @@ def evaluate(restore: Callable[[dict[str, Any]], Any], state: dict[str, Any]) ->
     model = restore(state)
     if state.get("last_fit_ts") is not None:
         model.fit(dt_of(state["last_fit_ts"]))
-    pred: list[float | None] = []
-    for u in ups:
-        t0 = ring.indoor[u.k0]
-        est = model.preheat(dt_of(ring.ts(u.k0)), t0, u.target_c, ring.outdoor[u.k0])
-        pred.append(est.minutes if est.reachable else None)
+    else:
+        print("note: the stored model has no fit (last_fit_ts is None)", file=sys.stderr)
+    pred = predict_heatups(model, ring, ups)
     return {"n_heatups": len(ups), **summarize(pred, [u.actual_min for u in ups])}
 
 
@@ -75,6 +73,8 @@ def main() -> None:
     print(f"{head[0]:8s} " + " ".join(f"{h:>8s}" for h in head[1:]))
     for name, restore in MODELS.items():
         r = evaluate(restore, state)
+        if not r["n"]:
+            print(f"note: {name}: no heat-up could be scored", file=sys.stderr)
         print(
             f"{name:8s} {r['n_heatups']:8d} {r['n']:6d} {_fmt(r['bias'], '+8.1f')} "
             f"{_fmt(r['mae'], '7.1f')} {_fmt(r['rel_mae'], '6.2f')} "

@@ -181,6 +181,11 @@ def _predict_heatups(
     model = factory()
     model.load_history([s for s in samples if s.ts.timestamp() < fit_ts], replace=True)
     model.fit(dt_of(fit_ts))
+    return predict_heatups(model, ring, ups)
+
+
+def predict_heatups(model: ThermalModel, ring: Grid, ups: Sequence[HeatUp]) -> list[float | None]:
+    """Central preheat minutes of ``model`` at each heat-up's first row (None = no estimate)."""
     out: list[float | None] = []
     for u in ups:
         t0 = ring.indoor[u.k0]

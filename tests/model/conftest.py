@@ -49,12 +49,3 @@ def trained():
 @pytest.fixture
 def run_of():
     return synthetic_run
-
-
-def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption(
-        "--update-baseline",
-        action="store_true",
-        default=False,
-        help="rewrite tests/model/baseline_v05.json instead of comparing with it",
-    )
