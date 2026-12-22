@@ -72,7 +72,7 @@ One config entry per zone. Settings → Devices & services → Add integration �
 | Weather entity | no | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
 | Outdoor temperature source | no | `sensor` (default: the sensor, the weather as fallback), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high in the afternoon (never too low), which makes the room look far better insulated than it is: use `min` or `weather` then. After a change, the data older than the recorder history (10 days by default) is kept, but keeps its outdoor value only at night (sun below −3°), when a sun-warmed sensor and the weather agree |
 | Neighbouring room sensors | no | temperature sensors of the adjacent rooms (all of them must have a value; their mean is used). See *How it works*. When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
-| Arrival sensor | no | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Home Return Predictor](https://github.com/giogandola98/ha-home-return-predictor)); enables preheat start / preheat now |
+| Arrival sensor | no | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward)); enables preheat start / preheat now |
 
 Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
 climate preset temperature; or the value of a sensor), preheat preset (`comfort`), target
@@ -167,7 +167,7 @@ automation:
           preset_mode: comfort
 ```
 
-With Home Return Predictor's VTherm blueprint, set the blueprint's "preheat minutes
+With Homeward's VTherm blueprint, set the blueprint's "preheat minutes
 sensor" input to `sensor.<zone>_preheat_minutes`.
 
 ## How the model works

@@ -30,7 +30,7 @@
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
           "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree.",
           "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
-          "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Home Return Predictor): enables the preheat start and preheat now entities.",
+          "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Homeward): enables the preheat start and preheat now entities.",
           "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
           "target_temperature": "Target used in fixed mode (also the fallback when the thermostat has no set temperature).",
           "preheat_preset": "With the preset target mode: preset whose temperature (preset_temperatures.PRESET_temp (PRESET = this preset)) is the preheat target, e.g. comfort. Falls back to the fixed target when the thermostat does not expose it.",
@@ -60,7 +60,7 @@
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
           "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree.",
           "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
-          "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Home Return Predictor): enables the preheat start and preheat now entities."
+          "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Homeward): enables the preheat start and preheat now entities."
         }
       }
     },
