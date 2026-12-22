@@ -27,6 +27,10 @@ exactly minute by minute::
 - optional effort events (``effort_events``): an extra sample (effort only) at every minute
   the reported effort changes between regular samples, like Home Assistant recording a
   state change with its own timestamp;
+- optional sun (``sun_index``): a solar index per minute, clear-sky irradiance from the
+  sun's elevation (Haurwitz, W/m² / 1000) × a daily cloud factor ``0.35 + 0.65·(1 − cloud)``
+  at a generic 45° N / 0° E site; the room gains ``solar_gain · index`` K/h (0 = index
+  only, the sun does not heat the room);
 - optional constant heat signal (``forced_effort``): the thermostat is bypassed and the
   reported and delivered effort stay at that value (a run without heating contrast);
 - disturbances: unflagged window openings (1–3 K drop in 10–20 min by default), missing data
@@ -44,6 +48,9 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from .base import Sample, ThermalParameters
+from .sun import elevation_deg
+
+SUN_SITE = (45.0, 0.0)  # generic synthetic site (latitude, longitude), not a real home
 
 DEFAULT_START = datetime(2025, 1, 6, 0, 0, tzinfo=UTC)  # a Monday
 
@@ -83,6 +90,8 @@ class RoomSpec:
     tpi_period_minutes: int = 0  # > 0: TPI/PWM cycling thermostat with this period
     tpi_band_k: float = 1.5  # proportional band of the TPI duty
     effort_events: bool = False  # extra effort-only samples at every reported switch
+    sun_index: bool = False  # produce the per-minute solar index (SyntheticRun.sun)
+    solar_gain: float = 0.0  # K/h per unit of the solar index (needs sun_index)
     seed: int = 1
 
     @property
@@ -181,6 +190,32 @@ class OutdoorProfile:
         return self.mean + level + self.amp * math.sin(2 * math.pi * (hour - 9.0) / 24.0)
 
 
+class SunProfile:
+    """Solar index per minute: Haurwitz clear-sky global irradiance / 1000 W/m² times a
+    daily cloud factor ``0.35 + 0.65·(1 − cloud)``, cloud drawn uniformly per day."""
+
+    STEP_MIN = 10  # elevation computed every 10 minutes, linearly interpolated
+
+    def __init__(self, spec: RoomSpec, days: float, start: datetime) -> None:
+        rng = random.Random(spec.seed * 15485863 + 11)
+        start_ts = start.timestamp()
+        self.cloud = [rng.uniform(0.0, 1.0) for _ in range(int(days) + 2)]
+        n = int(days * 1440) // self.STEP_MIN + 2
+        self.elev = [
+            elevation_deg(start_ts + i * self.STEP_MIN * 60.0, *SUN_SITE) for i in range(n)
+        ]
+
+    def __call__(self, t_min: float) -> float:
+        i, f = divmod(t_min / self.STEP_MIN, 1.0)
+        i = int(i)
+        elev = self.elev[i] + (self.elev[i + 1] - self.elev[i]) * f
+        if elev <= 0.0:
+            return 0.0
+        cz = math.sin(math.radians(elev))
+        clear = 1098.0 * cz * math.exp(-0.059 / cz) / 1000.0
+        return clear * (0.35 + 0.65 * (1.0 - self.cloud[int(t_min // 1440)]))
+
+
 class NeighborProfile:
     """Mean temperature of the neighbouring rooms: a daily cycle (their own schedule, phase
     shifted against the outdoor one) plus a slow multi-day swing."""
@@ -211,6 +246,7 @@ class SyntheticRun:
     outdoor_profile: OutdoorProfile
     windows: list[tuple[datetime, float]] = field(default_factory=list)  # (start, drop K)
     neighbor: list[float] = field(default_factory=list)  # per minute (true), [] = none
+    sun: list[float] = field(default_factory=list)  # per minute solar index, [] = none
 
     def minute(self, ts: datetime) -> int:
         return int((ts - self.start).total_seconds() // 60)
@@ -293,6 +329,8 @@ def generate(
     q = spec.quantum
     neighbor = NeighborProfile(spec) if spec.neighbor_c is not None else None
     nb_list: list[float] = []
+    sun_profile = SunProfile(spec, days, start) if spec.sun_index else None
+    sun_list: list[float] = []
     emitter = 0.0
     em_alpha = (
         1.0 - math.exp(-1.0 / spec.emitter_tau_minutes) if spec.emitter_tau_minutes > 0 else 1.0
@@ -336,6 +374,11 @@ def generate(
         tnb = neighbor(m) if neighbor is not None else None
         if tnb is not None:
             nb_list.append(tnb)
+        gain = spec.c
+        if sun_profile is not None:
+            isun = sun_profile(m)
+            sun_list.append(isun)
+            gain += spec.solar_gain * isun
         if (
             spec.effort_events
             and m % sample_minutes != 0
@@ -369,10 +412,10 @@ def generate(
             emitter += em_alpha * (u_del - emitter)
             u_del = emitter
         if spec.k_n > 0 and tnb is not None:
-            teq = (spec.b * tout + spec.k_n * tnb + spec.a * u_del + spec.c) / (spec.b + spec.k_n)
+            teq = (spec.b * tout + spec.k_n * tnb + spec.a * u_del + gain) / (spec.b + spec.k_n)
             temp = teq + (temp - teq) * decay_n
         else:
-            teq = tout + (spec.a * u_del + spec.c) / spec.b
+            teq = tout + (spec.a * u_del + gain) / spec.b
             temp = teq + (temp - teq) * decay
         if m in window_at:
             win_left, drop = window_at[m]
@@ -381,7 +424,17 @@ def generate(
             temp -= win_rate
             win_left -= 1
     return SyntheticRun(
-        spec, start, samples, true_temp, out_list, u_hist, sp_list, outdoor, win_list, nb_list
+        spec,
+        start,
+        samples,
+        true_temp,
+        out_list,
+        u_hist,
+        sp_list,
+        outdoor,
+        win_list,
+        nb_list,
+        sun_list,
     )
 
 

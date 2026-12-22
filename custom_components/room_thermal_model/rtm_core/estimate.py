@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import combinations
+from typing import NamedTuple
 
 import numpy as np
 
@@ -64,7 +65,13 @@ def nnls_small(
     else:
         Xw = X * w[:, None]
         G, b, yy = Xw.T @ X, Xw.T @ y, float((y * w) @ y)
+    return _nnls_gram(G, b, yy, free_set)
 
+
+def _nnls_gram(G: np.ndarray, b: np.ndarray, yy: float, free_set: set[int]) -> np.ndarray:
+    """The subset enumeration of :func:`nnls_small` on ``G = XᵀWX``, ``b = XᵀWy``,
+    ``yy = yᵀWy``."""
+    p = len(b)
     fixed = sorted(free_set)
     optional = [i for i in range(p) if i not in free_set]
     best = np.zeros(p)
@@ -111,11 +118,106 @@ def plausible(p: ZoneParams) -> tuple[bool, str | None]:
     return True, None
 
 
-def _solve(X: np.ndarray, y: np.ndarray, w: np.ndarray, free: Sequence[int]) -> np.ndarray:
-    """``nnls_small`` on columns standardised to unit weighted RMS (signs unchanged)."""
-    scale = np.sqrt((w[:, None] * X * X).sum(axis=0) / max(float(w.sum()), 1e-300))
+class _Gram(NamedTuple):
+    """Weighted normal equations of a window set: ``G = XᵀWX``, ``b = XᵀWy``, ``yy = yᵀWy``,
+    ``wsum = Σw``. Additive over disjoint window sets (cross-validation folds)."""
+
+    G: np.ndarray
+    b: np.ndarray
+    yy: float
+    wsum: float
+
+    @classmethod
+    def of(cls, X: np.ndarray, y: np.ndarray, w: np.ndarray) -> _Gram:
+        Xw = X * w[:, None]
+        return cls(Xw.T @ X, Xw.T @ y, float((y * w) @ y), float(w.sum()))
+
+    def __sub__(self, other: _Gram) -> _Gram:  # type: ignore[override]
+        return _Gram(self.G - other.G, self.b - other.b, self.yy - other.yy, self.wsum - other.wsum)
+
+    def sse(self, theta: np.ndarray) -> float:
+        return self.yy - 2.0 * float(theta @ self.b) + float(theta @ self.G @ theta)
+
+
+def _solve(g: _Gram, free: Sequence[int]) -> np.ndarray:
+    """NNLS on columns standardised to unit weighted RMS (signs unchanged)."""
+    scale = np.sqrt(np.clip(np.diag(g.G), 0.0, None) / max(g.wsum, 1e-300))
     scale[~(scale > 0)] = 1.0
-    return nnls_small(X / scale, y, w, free) / scale
+    Gs = g.G / scale[:, None] / scale[None, :]
+    return _nnls_gram(Gs, g.b / scale, g.yy, {int(i) for i in free}) / scale
+
+
+class _Design(NamedTuple):
+    X: np.ndarray  # columns in ``names`` order
+    y: np.ndarray
+    w: np.ndarray
+    names: list[str]
+    usable: np.ndarray  # finite in every used column, w > 0, hours > 0
+    fit: np.ndarray  # usable, not throttled, passing the acceptance test
+    heating: np.ndarray  # Iq > 0.3·hours
+    rate: np.ndarray  # Iq / hours
+
+
+def _design(
+    windows: Windows, terms: Sequence[str], quantum: float, mask_terms: Sequence[str] = ()
+) -> _Design:
+    """Design matrix of the integral balance for ``terms``. ``mask_terms`` (a superset of
+    ``terms``) also requires their columns to be finite, so that fits with different terms
+    can be compared on the same windows."""
+    bad = [t for t in (*terms, *mask_terms) if t not in TERMS]
+    if bad:
+        raise ValueError(f"unknown terms: {bad}")
+    used = tuple(t for t in TERMS if t in terms)
+    y = np.asarray(windows.y, dtype=float)
+    iq = np.asarray(windows.Iq, dtype=float)
+    hours = np.asarray(windows.hours, dtype=float)
+    w = np.asarray(windows.w, dtype=float)
+    cols: list[np.ndarray] = [iq, -np.asarray(windows.Iout, dtype=float), hours]
+    names = ["a", "b_o", "c"]
+    extra = {
+        "neighbor": ("k_n", -np.asarray(windows.Inb, dtype=float)),
+        "solar": ("s", np.asarray(windows.Isun, dtype=float)),
+        "cold_gain": ("a1", np.asarray(windows.Iq_cold, dtype=float)),
+    }
+    for term in used:
+        name, col = extra[term]
+        cols.append(col)
+        names.append(name)
+    X = np.column_stack(cols) if len(y) else np.empty((0, len(cols)))
+    usable = np.isfinite(X).all(axis=1) & np.isfinite(y) & np.isfinite(w) & (w > 0) & (hours > 0)
+    for term in mask_terms:
+        usable &= np.isfinite(extra[term][1])
+    fit = usable.copy()
+    if windows.throttled is not None:
+        fit &= ~np.asarray(windows.throttled, dtype=bool)
+    heating = iq > HEATING_SHARE * hours
+    if quantum > 0:
+        with np.errstate(divide="ignore"):
+            rel = quantum * math.sqrt(1.0 / 6.0) / np.abs(y)
+        fit &= ~(heating & (rel > QUANT_MAX_REL))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rate = iq / hours
+    return _Design(X, y, w, names, usable, fit, heating, rate)
+
+
+def _estimate(g: _Gram, names: list[str]) -> np.ndarray:
+    """NNLS with ``c`` free; ``c`` outside ±0.5 K/h is clipped and the rest refitted."""
+    ci = names.index("c")
+    theta = _solve(g, free=(ci,))
+    if abs(theta[ci]) > C_MAX:
+        c = math.copysign(C_MAX, theta[ci])
+        rest = [j for j in range(len(names)) if j != ci]
+        sub_g = _Gram(
+            g.G[np.ix_(rest, rest)],
+            g.b[rest] - c * g.G[rest, ci],
+            g.yy - 2.0 * c * g.b[ci] + c * c * g.G[ci, ci],
+            g.wsum,
+        )
+        sub = _solve(sub_g, free=())
+        theta = np.zeros(len(names))
+        theta[rest] = sub
+        theta[ci] = c
+    return theta
 
 
 def fit_zone(
@@ -143,64 +245,35 @@ def fit_zone(
     Reliability (parameters are returned in every case, ``reliable`` gates publication):
     fewer than 48 usable windows (throttled ones included) → ``"too_few_windows"``; heat
     signal without contrast over those windows (std of ``Iq/hours`` < 0.02, or fewer than
-    24 heating windows ``Iq > 0.3·hours``) → ``"no_heating_contrast"``; fewer than 48
-    windows after the throttle drop and the acceptance test → ``"too_few_windows"``;
-    :func:`plausible` fails → ``"implausible"``.
+    24 heating windows ``Iq > 0.3·hours``) → ``"no_heating_contrast"``; fewer than 24
+    heating windows left among the fitted windows (after the throttle drop and the
+    acceptance test) → ``"no_heating_contrast"`` too; fewer than 48 fitted windows →
+    ``"too_few_windows"``; :func:`plausible` fails → ``"implausible"``.
     ``tau_h_min`` / ``d_min`` (the emitter lag ``Iq`` was built with) are echoed.
     """
-    bad = [t for t in terms if t not in TERMS]
-    if bad:
-        raise ValueError(f"unknown terms: {bad}")
     used = tuple(t for t in TERMS if t in terms)
-    y = np.asarray(windows.y, dtype=float)
-    iq = np.asarray(windows.Iq, dtype=float)
-    hours = np.asarray(windows.hours, dtype=float)
-    w = np.asarray(windows.w, dtype=float)
-    cols: list[np.ndarray] = [iq, -np.asarray(windows.Iout, dtype=float), hours]
-    names = ["a", "b_o", "c"]
-    for term, field, name, sign in (
-        ("neighbor", windows.Inb, "k_n", -1.0),
-        ("solar", windows.Isun, "s", 1.0),
-        ("cold_gain", windows.Iq_cold, "a1", 1.0),
-    ):
-        if term in used:
-            cols.append(sign * np.asarray(field, dtype=float))
-            names.append(name)
-    X = np.column_stack(cols) if len(y) else np.empty((0, len(cols)))
-    ok = np.isfinite(X).all(axis=1) & np.isfinite(y) & np.isfinite(w) & (w > 0) & (hours > 0)
+    D = _design(windows, terms, quantum)
+    ok = D.usable
     n_usable = int(ok.sum())
 
     reason: str | None = None
     if n_usable < MIN_WINDOWS:
         reason = "too_few_windows"
     else:
-        rate = iq[ok] / hours[ok]
-        n_heating = int((rate > HEATING_SHARE).sum())
-        if float(rate.std()) < CONTRAST_MIN_STD or n_heating < CONTRAST_MIN_HEATING:
+        n_heating = int(D.heating[ok].sum())
+        if float(D.rate[ok].std()) < CONTRAST_MIN_STD or n_heating < CONTRAST_MIN_HEATING:
             reason = "no_heating_contrast"
-    if windows.throttled is not None:
-        ok &= ~np.asarray(windows.throttled, dtype=bool)
-    if quantum > 0:
-        with np.errstate(divide="ignore"):
-            rel = quantum * math.sqrt(1.0 / 6.0) / np.abs(y)
-        ok &= ~((iq > HEATING_SHARE * hours) & (rel > QUANT_MAX_REL))
+    ok = D.fit
     n_fit = int(ok.sum())
+    if reason is None and int(D.heating[ok].sum()) < CONTRAST_MIN_HEATING:
+        reason = "no_heating_contrast"
     if reason is None and n_fit < MIN_WINDOWS:
         reason = "too_few_windows"
 
     est = dict.fromkeys(("a", "b_o", "k_n", "c", "s", "a1"), 0.0)
-    if n_fit >= len(names):
-        Xf, yf, wf = X[ok], y[ok], w[ok]
-        ci = names.index("c")
-        theta = _solve(Xf, yf, wf, free=(ci,))
-        if abs(theta[ci]) > C_MAX:
-            c = math.copysign(C_MAX, theta[ci])
-            rest = [j for j in range(len(names)) if j != ci]
-            sub = _solve(Xf[:, rest], yf - c * Xf[:, ci], wf, free=())
-            theta = np.zeros(len(names))
-            theta[rest] = sub
-            theta[ci] = c
-        for name, v in zip(names, theta, strict=True):
+    if n_fit >= len(D.names):
+        theta = _estimate(_Gram.of(D.X[ok], D.y[ok], D.w[ok]), D.names)
+        for name, v in zip(D.names, theta, strict=True):
             est[name] = float(v)
     p = ZoneParams(
         a=est["a"],
@@ -219,3 +292,184 @@ def fit_zone(
     if reason is None and not plausible(p)[0]:
         reason = "implausible"
     return p._replace(reliable=reason is None, reason=reason)
+
+
+# ----- model selection ----------------------------------------------------------------
+TERM_KEEP_REL = 0.03  # a term is kept when it lowers the blocked-CV error by 3 %
+CV_BLOCK_DAYS = 3.0
+CV_FOLDS = 5
+INPUT_RECENT_DAYS = 14.0  # an input is offered when it covers half of the last 14 days
+INPUT_MIN_SHARE = 0.5
+_INPUT_COLUMNS = (("neighbor", "Inb"), ("solar", "Isun"))
+
+
+def _cv_folds(ts: np.ndarray, block_days: float = CV_BLOCK_DAYS, k: int = CV_FOLDS) -> np.ndarray:
+    """Fold of each window: consecutive ``block_days`` blocks (from the oldest window)
+    go to folds ``0, 1, …, k−1, 0, 1, …`` in turn, so a block is never split and
+    neighbouring blocks are held out separately."""
+    ts = np.asarray(ts, dtype=float)
+    if ts.size == 0:
+        return np.zeros(0, dtype=int)
+    block = ((ts - ts.min()) // (block_days * 86400.0)).astype(np.int64)
+    return (block % k).astype(int)
+
+
+def cv_score(
+    windows: Windows,
+    terms: Sequence[str],
+    *,
+    quantum: float,
+    candidates: Sequence[str] = TERMS,
+    block_days: float = CV_BLOCK_DAYS,
+    folds: int = CV_FOLDS,
+) -> float:
+    """Blocked cross-validated error of the integral balance with ``terms``.
+
+    The windows are cut into ``block_days`` (3-day) blocks, dealt round-robin to ``folds``
+    folds (:func:`_cv_folds`); each fold is predicted by the fit (same NNLS, ``c`` clip
+    and window filters as :func:`fit_zone`) on the other folds. Returns the weighted
+    held-out RMSE of ``ΔT`` over the window (K). Only windows usable by *every* term in
+    ``candidates`` are scored, so the scores of different term sets compare the same
+    windows. ``inf`` when a fold cannot be fitted.
+    """
+    D = _design(windows, terms, quantum, mask_terms=candidates)
+    ok = D.fit
+    fold = _cv_folds(np.asarray(windows.ts), block_days, folds)
+    parts = []
+    for f in range(folds):
+        m = ok & (fold == f)
+        parts.append((int(m.sum()), _Gram.of(D.X[m], D.y[m], D.w[m])))
+    total = parts[0][1]
+    for _, g in parts[1:]:
+        total = _Gram(total.G + g.G, total.b + g.b, total.yy + g.yy, total.wsum + g.wsum)
+    n_ok = int(ok.sum())
+    sse = 0.0
+    wsum = 0.0
+    for n_test, g in parts:
+        if n_test == 0:
+            continue
+        if n_ok - n_test < MIN_WINDOWS:
+            return math.inf
+        theta = _estimate(total - g, D.names)
+        sse += g.sse(theta)
+        wsum += g.wsum
+    return math.sqrt(max(sse, 0.0) / wsum) if wsum > 0 else math.inf
+
+
+def missing_inputs(
+    windows: Windows,
+    recent_days: float = INPUT_RECENT_DAYS,
+    min_share: float = INPUT_MIN_SHARE,
+) -> tuple[str, ...]:
+    """Optional inputs (``"neighbor"``, ``"solar"``) whose value is missing in more than
+    half of the windows of the last ``recent_days`` (14) days: not offered to model
+    selection (Review Focus 1: a neighbour sensor that dies mid-season must not pin the
+    fit to the windows from before it died). No window at all → both missing."""
+    ts = np.asarray(windows.ts, dtype=float)
+    if ts.size == 0:
+        return tuple(t for t, _ in _INPUT_COLUMNS)
+    recent = ts >= ts.max() - recent_days * 86400.0
+    dropped = []
+    for term, field in _INPUT_COLUMNS:
+        share = float(np.isfinite(np.asarray(getattr(windows, field))[recent]).mean())
+        if share < min_share:
+            dropped.append(term)
+    return tuple(dropped)
+
+
+def select_terms(
+    build: Callable[[Sequence[str]], ZoneParams],
+    score: Callable[[ZoneParams], float],
+    *,
+    candidates: Sequence[str] = TERMS,
+    dropped_inputs: Sequence[str] = (),
+) -> ZoneParams:
+    """Forward selection of the optional terms (spec §3.1, [Bacher & Madsen 2011]).
+
+    Starts from the base model ``build(())``; at each step every remaining candidate is
+    added in turn (``build(terms + (t,))``) and scored (``score(params)``, lower is better:
+    normally :func:`cv_score`, the blocked 3-day cross-validated error). The best one is
+    kept when it lowers the current error by at least 3 %; otherwise selection stops.
+    Candidates whose fit is not ``reliable`` (or scores non-finite) are skipped; an
+    implausible base model is still scored as the reference (a missing term can be what
+    makes it implausible), but is returned only when no term is kept. Terms in
+    ``dropped_inputs`` are never tried; they are reported in ``dropped_inputs``, and each
+    tried term's last relative gain in ``selection`` (NaN = its fit was not usable).
+    """
+    dropped = tuple(dropped_inputs)
+    pool = [t for t in TERMS if t in candidates and t not in dropped]
+    current: tuple[str, ...] = ()
+    best = build(current)
+    if not best.reliable and best.reason != "implausible":
+        return best._replace(dropped_inputs=dropped)
+    # an implausible base is still the reference: a missing term can be why it is
+    # implausible (e.g. the neighbour loss absorbed into c leaves b_o alone too small)
+    best_score = score(best)
+    gains: dict[str, float] = {}
+    while pool and math.isfinite(best_score) and best_score > 0:
+        trial: list[tuple[float, str, ZoneParams]] = []
+        for t in pool:
+            p = build((*current, t))
+            sc = score(p) if p.reliable else math.inf
+            if not math.isfinite(sc):
+                gains[t] = math.nan  # not usable (unreliable fit or no score)
+                continue
+            gain = 1.0 - sc / best_score
+            gains[t] = gain
+            trial.append((gain, t, p))
+        if not trial:
+            break
+        gain, t, p = max(trial, key=lambda x: x[0])
+        if gain < TERM_KEEP_REL:
+            break
+        current = tuple(x for x in TERMS if x in (*current, t))
+        pool.remove(t)
+        best, best_score = p, best_score * (1.0 - gain)
+    return best._replace(
+        dropped_inputs=dropped, selection=tuple((t, gains[t]) for t in TERMS if t in gains)
+    )
+
+
+# ----- stability ----------------------------------------------------------------------
+STEP_REL_PER_DAY = 0.20  # published parameters move ≤ 20 % per day once ready
+STEP_FREE_BETTER = 0.10  # ...unless the new set's held-out error is ≥ 10 % better
+# scale of a parameter whose old value is (near) 0: the 20 % applies to max(|old|, this)
+STEP_FLOOR = {"a": 0.1, "b_o": 0.002, "k_n": 0.002, "c": 0.05, "s": 0.05, "a1": 0.001}
+
+
+def limit_step(
+    new: ZoneParams, old: ZoneParams | None, days: float, better_by: float
+) -> ZoneParams:
+    """Stability rule (spec §3.2): limit how far a refit moves the published parameters.
+
+    Each of ``a, b_o, k_n, c, s, a1`` may move at most ``0.2 · days`` × its old magnitude
+    (``max(|old|, floor)`` with a small per-parameter floor, so that a parameter at 0 can
+    leave it; ``a, b_o, k_n, s, a1`` stay ≥ 0). ``new`` is returned unchanged when there
+    is no ``old`` set, when ``new`` is not reliable (it is not published anyway), when
+    its held-out error is better by ``better_by`` ≥ 0.10, or when the structure changed
+    (other ``terms`` or another lag ``τ_h`` / ``d``: the parameters mean other things and
+    are not comparable). If the clamped mix fails :func:`plausible` it is marked
+    ``"implausible"``. ``days`` = time since ``old`` was fitted.
+    """
+    if (
+        old is None
+        or not new.reliable
+        or better_by >= STEP_FREE_BETTER
+        or new.terms != old.terms
+        or new.tau_h_min != old.tau_h_min
+        or new.d_min != old.d_min
+    ):
+        return new
+    rel = STEP_REL_PER_DAY * max(0.0, float(days))
+    upd: dict[str, float] = {}
+    for name, floor in STEP_FLOOR.items():
+        o, v = float(getattr(old, name)), float(getattr(new, name))
+        span = rel * max(abs(o), floor)
+        v = min(max(v, o - span), o + span)
+        if name != "c":
+            v = max(0.0, v)
+        upd[name] = v
+    p = new._replace(**upd)
+    if not plausible(p)[0]:
+        return p._replace(reliable=False, reason="implausible")
+    return p

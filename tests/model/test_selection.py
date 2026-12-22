@@ -1,0 +1,543 @@
+"""Emitter lag search, measured dead time, forward term selection and the stability rule."""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+import pytest
+
+from rtm_core import ModelConfig
+from rtm_core import synthetic as syn
+from rtm_core.emitter import LAG_GRIDS, _pick_lag, lowpass, measured_dead_time, search_lag
+from rtm_core.estimate import (
+    TERMS,
+    ZoneParams,
+    _cv_folds,
+    cv_score,
+    fit_zone,
+    limit_step,
+    missing_inputs,
+    select_terms,
+)
+from rtm_core.features import (
+    concat_windows,
+    prepare_ring,
+    windows_from_archive,
+    windows_from_ring,
+)
+from rtm_core.ring import FineRing, resample
+
+LAG_DAYS = 21  # the lag search runs on the fine ring (14 days kept; a few more here)
+SEL_DAYS = 60
+DAY_S = 86400
+
+
+# ----- synthetic pipeline -------------------------------------------------------------
+def _arr(col) -> np.ndarray:
+    return np.array([np.nan if v is None else v for v in col], dtype=float)
+
+
+def _spec(kind: str, seed: int) -> syn.RoomSpec:
+    if kind == "floor":  # slab lag 180 min after a 30-min transport delay
+        return syn.underfloor_room(
+            emitter_tau_minutes=180.0, dead_time_minutes=30.0, effort_events=True, seed=seed
+        )
+    if kind == "radiator":  # radiator lag 15 min, 10 min delay
+        return syn.radiator_room(
+            a=2.0,
+            b=0.04,
+            emitter_tau_minutes=15.0,
+            dead_time_minutes=10.0,
+            effort_events=True,
+            seed=seed,
+        )
+    if kind in ("solar", "nosolar"):  # a 2, tau 25 h; sun index offered in both
+        return syn.radiator_room(
+            a=2.0,
+            b=0.04,
+            sun_index=True,
+            solar_gain=1.5 if kind == "solar" else 0.0,
+            effort_events=True,
+            seed=seed,
+        )
+    if kind in ("neighbor", "nbdead"):  # b_o 0.025 + k_n 0.015, neighbours +-1.5 K
+        # nbdead: a 1.5 (steady rise 37.5 K); with a 2.0 the model without the neighbour
+        # term is implausible (see test_dead_neighbour_with_an_oversized_radiator...)
+        return syn.radiator_room(
+            a=2.0 if kind == "neighbor" else 1.5,
+            b=0.025,
+            k_n=0.015,
+            c=0.1,
+            neighbor_c=18.0,
+            neighbor_amp=1.5,
+            effort_events=True,
+            seed=seed,
+        )
+    if kind == "kn0":  # neighbour sensor, no coupling
+        return syn.radiator_room(a=2.0, b=0.04, neighbor_c=19.0, effort_events=True, seed=seed)
+    raise KeyError(kind)
+
+
+def _sun_rows(run: syn.SyntheticRun, ring: FineRing) -> np.ndarray | None:
+    """Per-row mean of the run's per-minute solar index, aligned with the ring rows."""
+    if not run.spec.sun_index:
+        return None
+    per = int(round(ring.step_minutes))
+    m0 = int(round((ring.start_ts - run.start.timestamp()) / 60.0))
+    sun = np.asarray(run.sun, dtype=float)
+    n = len(ring)
+    pad = np.full(n * per, np.nan)
+    seg = sun[m0 : m0 + n * per]
+    pad[: len(seg)] = seg
+    return pad.reshape(n, per).mean(axis=1)
+
+
+def _kill_neighbour(ring: FineRing) -> None:
+    """The neighbour sensor dies 20 days before the end of the ring."""
+    cut = ring.end_ts - 20 * DAY_S
+    ring.neighbor = [None if ring.ts(k) >= cut else v for k, v in enumerate(ring.neighbor)]
+
+
+class Case:
+    """One synthetic room on the fine ring, with everything the estimator needs."""
+
+    def __init__(self, kind: str, seed: int, days: int) -> None:
+        self.spec = _spec(kind, seed)
+        run = syn.generate(self.spec, days, sample_minutes=5, windows=False)
+        cfg = ModelConfig()
+        self.ring = resample(
+            syn.report_on_change(run, 0.1),
+            cfg.step_minutes,
+            cfg.max_gap_minutes,
+            cfg.outdoor_max_gap_minutes,
+        )
+        if kind == "nbdead":
+            _kill_neighbour(self.ring)
+        self.u = _arr(self.ring.effort)
+        self.out = _arr(self.ring.outdoor)
+        self.nb = _arr(self.ring.neighbor) if self.spec.neighbor_c is not None else None
+        self.sun = _sun_rows(run, self.ring)
+        self.prep = prepare_ring(self.ring)
+
+    def windows(self, tau: float, d: int):
+        q = lowpass(self.u, tau, int(round(d / self.ring.step_minutes)), self.ring.step_minutes)
+        return windows_from_ring(self.ring, q, self.out, self.nb, self.sun, prep=self.prep)
+
+    def fit(self, tau: float, d: int, terms=()) -> ZoneParams:
+        return fit_zone(self.windows(tau, d), terms, quantum=0.1, tau_h_min=tau, d_min=d)
+
+    def lag(self, emitter: str) -> tuple[float, int]:
+        return search_lag(self.ring, self.fit, emitter, sun=self.sun, prep=self.prep)
+
+    def select(self, tau: float, d: int) -> ZoneParams:
+        win = self.windows(tau, d)
+        dropped = missing_inputs(win)
+        cands = tuple(t for t in TERMS if t not in dropped)
+        return select_terms(
+            lambda terms: fit_zone(win, terms, quantum=0.1, tau_h_min=tau, d_min=d),
+            lambda p: cv_score(win, p.terms, quantum=0.1, candidates=cands),
+            candidates=cands,
+            dropped_inputs=dropped,
+        )
+
+
+@pytest.fixture(scope="module")
+def case():
+    cache: dict[tuple[str, int], Case] = {}
+
+    def get(kind: str, seed: int = 1) -> Case:
+        if (kind, seed) not in cache:
+            days = LAG_DAYS if kind in ("floor", "radiator") else SEL_DAYS
+            cache[kind, seed] = Case(kind, seed, days)
+        return cache[kind, seed]
+
+    return get
+
+
+def _tau(p: ZoneParams) -> float:
+    return 1.0 / (p.b_o + p.k_n)
+
+
+# ----- lag search ---------------------------------------------------------------------
+def test_lag_grids_are_the_briefs():
+    assert LAG_GRIDS["radiator"] == ((0, 15, 30, 60), (0, 10, 20))
+    assert LAG_GRIDS["convector"] == ((0, 10), (0, 5, 10))
+    assert LAG_GRIDS["floor"] == ((30, 60, 120, 240, 360), (0, 30, 60, 120, 180))
+
+
+def test_larger_lag_must_win_by_two_percent():
+    cands = [(0.0, 0), (15.0, 0), (30.0, 0)]
+    # 1.5 % better is not enough; 2.5 % better than the current best is
+    assert _pick_lag(cands, [1.0, 0.985, 0.99]) == (0.0, 0)
+    assert _pick_lag(cands, [1.0, 0.975, 0.99]) == (15.0, 0)
+    assert _pick_lag(cands, [1.0, 0.975, 0.95]) == (30.0, 0)
+    # an unusable candidate (no reliable fit) never wins
+    assert _pick_lag(cands, [np.inf, 1.0, 0.99]) == (15.0, 0)
+    assert _pick_lag(cands, [np.inf, np.inf, np.inf]) == (0.0, 0)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_floor_heating_lag_is_found(case, seed):
+    tau, d = case("floor", seed).lag("floor")
+    assert 108 <= tau <= 288, (tau, d)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_radiator_lag_is_found(case, seed):
+    tau, d = case("radiator", seed).lag("radiator")
+    assert tau <= 30, (tau, d)
+
+
+def test_search_lag_rejects_an_unknown_emitter(case):
+    with pytest.raises(ValueError):
+        search_lag(case("radiator").ring, case("radiator").fit, "stove")
+
+
+# ----- measured dead time -------------------------------------------------------------
+def test_measured_dead_time_on_a_radiator(case):
+    # truth: 10 min transport delay + 15 min lag; +0.1 K over the trend comes a bit later
+    m = measured_dead_time(case("radiator").ring)
+    assert m is not None
+    assert 10.0 <= m <= 45.0
+
+
+def test_measured_dead_time_needs_three_cycles():
+    step = 5.0
+    n = 200
+    ring = FineRing(step, start_ts=0.0)
+    indoor: list[float | None] = [18.0] * n
+    effort: list[float | None] = [0.0] * n
+    # two heat-ups only: off for 1 h, on at row 20 / 120, +0.1 K per 5 min from 4 rows later
+    for k0 in (20, 120):
+        for k in range(k0, k0 + 30):
+            effort[k] = 1.0
+            indoor[k] = 18.0 + max(0, k - k0 - 3) * 0.1
+        for k in range(k0 + 30, k0 + 80):
+            indoor[k] = 18.0
+    ring.indoor, ring.effort = indoor, effort
+    ring.outdoor = [5.0] * n
+    ring.excluded = [False] * n
+    ring.setpoint = [None] * n
+    ring.neighbor = [None] * n
+    ring.weather = [None] * n
+    ring.window = [False] * n
+    assert measured_dead_time(ring) is None
+    # a third cycle: now the median (20 min to the first +0.1 K) is returned
+    for k in range(160, 190):
+        effort[k] = 1.0
+        indoor[k] = 18.0 + max(0, k - 160 - 3) * 0.1
+    assert measured_dead_time(ring) == pytest.approx(20.0)
+
+
+# ----- term selection -----------------------------------------------------------------
+def _params(terms=(), **kw) -> ZoneParams:
+    base = {
+        "a": 2.0,
+        "b_o": 0.04,
+        "k_n": 0.0,
+        "c": 0.2,
+        "s": 0.0,
+        "a1": 0.0,
+        "tau_h_min": 0.0,
+        "d_min": 0,
+        "terms": tuple(terms),
+        "reliable": True,
+        "reason": None,
+        "n_windows": 1000,
+    }
+    base.update(kw)
+    return ZoneParams(**base)
+
+
+def test_select_terms_forward_with_the_three_percent_rule():
+    errors = {
+        (): 1.00,
+        ("neighbor",): 0.98,  # 2 % alone: not enough
+        ("solar",): 0.90,  # 10 %: kept first
+        ("cold_gain",): 0.99,
+        ("neighbor", "solar"): 0.86,  # 4.4 % over solar alone: kept
+        ("solar", "cold_gain"): 0.89,
+        ("neighbor", "solar", "cold_gain"): 0.85,  # 1.2 %: rejected
+    }
+    built: list[tuple[str, ...]] = []
+
+    def build(terms):
+        key = tuple(t for t in TERMS if t in terms)
+        built.append(key)
+        return _params(key)
+
+    p = select_terms(build, lambda q: errors[q.terms])
+    assert p.terms == ("neighbor", "solar")
+    assert p.reliable and p.reason is None
+    gains = dict(p.selection)
+    assert set(gains) == set(TERMS)
+    assert gains["cold_gain"] == pytest.approx(1 - 0.85 / 0.86)
+    assert () in built
+
+
+def test_select_terms_skips_unreliable_candidates_and_reports_dropped_inputs():
+    def build(terms):
+        key = tuple(t for t in TERMS if t in terms)
+        return _params(key, reliable="solar" not in key, reason=None if "solar" not in key else "x")
+
+    errors = {(): 1.0, ("solar",): 0.5, ("cold_gain",): 0.99}
+    p = select_terms(
+        build,
+        lambda q: errors[q.terms],
+        candidates=("solar", "cold_gain"),
+        dropped_inputs=("neighbor",),
+    )
+    assert p.terms == ()
+    assert p.dropped_inputs == ("neighbor",)
+
+
+def test_cv_folds_are_three_day_blocks():
+    ts = np.arange(0, 30 * DAY_S, 3600, dtype=float)
+    folds = _cv_folds(ts, block_days=3.0, k=5)
+    block = (ts // (3 * DAY_S)).astype(int)
+    for b in np.unique(block):
+        assert len(np.unique(folds[block == b])) == 1  # a block is never split
+    assert len(np.unique(folds)) == 5
+    assert folds[0] != folds[block == 1][0]  # neighbouring blocks go to different folds
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_solar_term_is_kept_when_the_sun_heats(case, seed):
+    p = case("solar", seed).select(0.0, 20)
+    assert "solar" in p.terms
+    assert p.reliable and p.reason is None
+    assert p.s == pytest.approx(1.5, rel=0.25)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_solar_term_is_dropped_when_the_sun_does_not_heat(case, seed):
+    p = case("nosolar", seed).select(0.0, 20)
+    assert "solar" not in p.terms
+    assert p.reliable and p.reason is None
+
+
+def test_neighbour_term_is_kept_when_the_exchange_is_real(case):
+    p = case("neighbor").select(0.0, 20)
+    assert "neighbor" in p.terms
+    assert p.k_n == pytest.approx(0.015, rel=0.25)
+
+
+def test_neighbour_term_is_dropped_when_there_is_no_exchange(case):
+    p = case("kn0").select(0.0, 20)
+    assert "neighbor" not in p.terms
+    assert p.reliable and p.reason is None
+
+
+def test_dead_neighbour_sensor_drops_the_term_and_stays_reliable(case):
+    # Review Focus 1: the neighbour sensor dies mid-season (NaN for the last 20 days)
+    c = case("nbdead")
+    win = c.windows(0.0, 20)
+    assert missing_inputs(win) == ("neighbor", "solar")  # this room has no sun index
+    p = c.select(0.0, 20)
+    assert p.reliable and p.reason is None
+    assert "neighbor" not in p.terms
+    assert p.dropped_inputs == ("neighbor", "solar")
+    assert p.a == pytest.approx(1.5, rel=0.15)
+    assert p.n_windows == fit_zone(win, (), quantum=0.1).n_windows  # all 60 days used
+    # the room loses b_o + k_n = 0.04 1/h; without the neighbour term the exchange with
+    # neighbours at about the room temperature is absorbed by c, b_o ~ 0.025 stays
+    assert p.b_o == pytest.approx(0.025, rel=0.25)
+
+
+def test_dead_neighbour_with_an_oversized_radiator_is_flagged_not_hidden(case):
+    # same room with a 2.0: the model without the neighbour term has a steady rise
+    # a/b_o ~ 85 K > 80 K, so it is not published; the status says why
+    c = case("neighbor")
+    ring = c.ring.copy()
+    _kill_neighbour(ring)
+    q = lowpass(c.u, 0.0, 4)
+    win = windows_from_ring(ring, q, c.out, _arr(ring.neighbor), None)
+    dropped = missing_inputs(win)
+    cands = tuple(t for t in TERMS if t not in dropped)
+    p = select_terms(
+        lambda terms: fit_zone(win, terms, quantum=0.1, d_min=20),
+        lambda p: cv_score(win, p.terms, quantum=0.1, candidates=cands),
+        candidates=cands,
+        dropped_inputs=dropped,
+    )
+    assert "neighbor" in p.dropped_inputs and "neighbor" not in p.terms
+    assert not p.reliable and p.reason == "implausible"
+    assert p.a / p.b_o > 80.0
+
+
+def test_missing_inputs_uses_the_last_14_days():
+    n = 30 * 96  # 30 days of 15-min windows
+    ts = np.arange(n) * 900.0
+    nb = np.zeros(n)
+    nb[-14 * 96 : -7 * 96 - 1] = np.nan  # just under half of the last 14 days missing
+    sun = np.zeros(n)
+    sun[-14 * 96 :][::2] = np.nan
+    sun[-1] = np.nan  # one more than half missing
+    win = _windows(ts, Inb=nb, Isun=sun)
+    assert missing_inputs(win) == ("solar",)
+
+
+def _windows(ts, **cols):
+    from rtm_core.features import Windows
+
+    n = len(ts)
+    base = {k: np.zeros(n) for k in ("y", "Iq", "Iout", "Inb", "Isun", "Iq_cold")}
+    base.update(cols)
+    return Windows(
+        hours=np.ones(n), w=np.ones(n), ts=np.asarray(ts, dtype=float), throttled=None, **base
+    )
+
+
+# ----- stability ----------------------------------------------------------------------
+def test_limit_step_clamps_a_sixty_percent_jump_to_twenty():
+    old = _params(a=2.0, b_o=0.04, c=0.2)
+    new = _params(a=3.2, b_o=0.016, c=0.32)
+    p = limit_step(new, old, days=1.0, better_by=0.0)
+    assert p.a == pytest.approx(2.4)
+    assert p.b_o == pytest.approx(0.032)
+    assert p.c == pytest.approx(0.24)
+    # two days allow 40 %
+    assert limit_step(new, old, days=2.0, better_by=0.0).a == pytest.approx(2.8)
+    # within the limit: unchanged
+    small = _params(a=2.2)
+    assert limit_step(small, old, days=1.0, better_by=0.0).a == pytest.approx(2.2)
+
+
+def test_limit_step_lets_a_clearly_better_or_new_model_through():
+    old = _params(a=2.0)
+    new = _params(a=3.2)
+    assert limit_step(new, None, days=1.0, better_by=0.0) == new
+    assert limit_step(new, old, days=1.0, better_by=0.10) == new
+    assert limit_step(new._replace(terms=("solar",)), old, 1.0, 0.0).a == 3.2
+    assert limit_step(new._replace(tau_h_min=30.0), old, 1.0, 0.0).a == 3.2
+    bad = new._replace(reliable=False, reason="implausible")
+    assert limit_step(bad, old, 1.0, 0.0) == bad
+
+
+def test_limit_step_lets_a_zero_parameter_grow():
+    # k_n pinned at 0 by the sign constraint must be able to leave 0
+    old = _params(terms=("neighbor",), k_n=0.0)
+    new = _params(terms=("neighbor",), k_n=0.01)
+    p = limit_step(new, old, days=1.0, better_by=0.0)
+    assert 0.0 < p.k_n <= 0.01
+
+
+# ----- archive: emitter state from u_mean ---------------------------------------------
+def _hour_cols(u: np.ndarray) -> dict[str, np.ndarray]:
+    n = len(u)
+    return {
+        "ts": np.arange(n, dtype=np.int64) * 3600,
+        "t_start": np.full(n, 20.0),
+        "t_end": np.full(n, 20.0),
+        "t_mean": np.full(n, 20.0),
+        "out_sensor": np.full(n, 5.0),
+        "out_weather": np.full(n, 5.0),
+        "nb_mean": np.full(n, np.nan),
+        "u_mean": u,
+        "q_mean": np.full(n, 0.123),  # stale: must not be used when a lag is given
+        "sun": np.full(n, np.nan),
+        "setpoint": np.full(n, 20.0),
+        "valid_min": np.full(n, 60, dtype=np.int64),
+        "flags": np.zeros(n, dtype=np.int64),
+    }
+
+
+def test_archive_q_is_recomputed_from_u_mean_with_the_lag():
+    u = np.r_[np.zeros(10), np.ones(10)]
+    cols = _hour_cols(u)
+    # no lag given: the stored q_mean
+    assert (windows_from_archive(cols).Iq == 0.123).all()
+    # zero lag: q = u
+    np.testing.assert_allclose(windows_from_archive(cols, tau_h_min=0.0).Iq, u)
+    # 60-min lag: exact hour mean of the first-order response to the hourly steps
+    win = windows_from_archive(cols, tau_h_min=60.0)
+    g = 1.0 - np.exp(-1.0)  # tau/H (1 - e^-H/tau) with tau = H
+    k = np.arange(10)
+    start = 1.0 - np.exp(-k * 1.0)  # state at the start of each "on" hour
+    expected_on = 1.0 + (start - 1.0) * g
+    on = win.ts >= 10 * 3600
+    np.testing.assert_allclose(win.Iq[on], expected_on, atol=1e-12)
+    # 30-min delay: half of the step lands in the first "on" hour
+    win = windows_from_archive(cols, tau_h_min=0.0, d_min=30)
+    assert win.Iq[win.ts == 10 * 3600][0] == pytest.approx(0.5)
+    assert win.Iq[win.ts == 11 * 3600][0] == pytest.approx(1.0)
+
+
+def test_archive_hours_with_a_switch_inside_are_down_weighted():
+    u = np.array([0.0, 0.03, 0.5, 0.97, 1.0])
+    win = windows_from_archive(_hour_cols(u), weights=np.ones(5), tau_h_min=0.0)
+    np.testing.assert_allclose(win.w, [1.0, 1.0, 0.2, 1.0, 1.0])
+
+
+def test_concat_windows_keeps_every_column():
+    a = _windows(np.arange(3) * 900.0, y=np.ones(3))
+    b = _windows(np.arange(2) * 3600.0 + 1e6, y=np.full(2, 2.0))
+    c = concat_windows(a, b)
+    assert len(c.y) == 5 and list(c.y) == [1, 1, 1, 2, 2]
+    assert c.throttled is not None and not c.throttled.any()
+
+
+# ----- budget -------------------------------------------------------------------------
+def _archive_cols(days: int, seed: int = 1) -> dict[str, np.ndarray]:
+    """Hourly rows from an exact hourly model (a 2, b 0.03, k_n 0.01, s 1.0), numpy."""
+    rng = np.random.default_rng(seed)
+    n = days * 24
+    h = np.arange(n)
+    out = 5 + 6 * np.sin(2 * np.pi * h / (24 * 365)) + 4 * np.sin(2 * np.pi * (h % 24 - 9) / 24)
+    nb = 19 + np.sin(2 * np.pi * h / 70)
+    sun = np.clip(np.sin(2 * np.pi * (h % 24 - 6) / 24), 0, None) * rng.uniform(0.2, 1, n)
+    u = ((h % 24 >= 6) & (h % 24 < 9) | (h % 24 >= 17) & (h % 24 < 22)).astype(float)
+    t = np.empty(n + 1)
+    t[0] = 18.0
+    for i in range(n):
+        rhs = t[i] + 2.0 * u[i] - 0.03 * (t[i] / 2 - out[i]) - 0.01 * (t[i] / 2 - nb[i])
+        t[i + 1] = (rhs + 0.2 + 1.0 * sun[i]) / (1 + 0.02)
+    end = 1_735_689_600 + n * 3600
+    return {
+        "ts": end - (n - h) * 3600,
+        "t_start": t[:-1] + rng.normal(0, 0.02, n),
+        "t_end": t[1:] + rng.normal(0, 0.02, n),
+        "t_mean": 0.5 * (t[:-1] + t[1:]),
+        "out_sensor": out,
+        "out_weather": out,
+        "nb_mean": nb,
+        "u_mean": u,
+        "q_mean": u,
+        "sun": sun,
+        "setpoint": np.full(n, 20.0),
+        "valid_min": np.full(n, 60, dtype=np.int64),
+        "flags": np.zeros(n, dtype=np.int64),
+    }
+
+
+def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case):
+    c = case("neighbor")
+    cols = _archive_cols(730)
+    t0 = time.perf_counter()
+    arch: dict[tuple[float, int], object] = {}
+
+    def windows(tau, d):
+        if (tau, d) not in arch:
+            arch[tau, d] = concat_windows(
+                windows_from_archive(cols, tau_h_min=tau, d_min=d), c.windows(tau, d)
+            )
+        return arch[tau, d]
+
+    def fit(tau, d):
+        return fit_zone(windows(tau, d), (), quantum=0.1, tau_h_min=tau, d_min=d)
+
+    tau, d = search_lag(c.ring, fit, "radiator", prep=c.prep)
+    win = windows(tau, d)
+    dropped = missing_inputs(win)
+    cands = tuple(t for t in TERMS if t not in dropped)
+    p = select_terms(
+        lambda terms: fit_zone(win, terms, quantum=0.1, tau_h_min=tau, d_min=d),
+        lambda q: cv_score(win, q.terms, quantum=0.1, candidates=cands),
+        candidates=cands,
+        dropped_inputs=dropped,
+    )
+    elapsed = time.perf_counter() - t0
+    assert p.reliable, p.reason
+    # measured 0.39-0.42 s (radiator grid; floor grid 0.55 s) on a 2-core dev machine
+    assert elapsed < 3.0, elapsed

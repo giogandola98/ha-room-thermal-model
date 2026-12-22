@@ -51,16 +51,20 @@ def _spec(kind: str, seed: int) -> syn.RoomSpec:
         return syn.radiator_room(a=2.0, b=0.04, neighbor_c=19.0, effort_events=True, seed=seed)
     if kind == "slow":  # a 0.6, tau 80 h
         return syn.slow_radiator_room(quantum=0.2, effort_events=True, seed=seed)
-    if kind in ("neighbor", "tpi"):  # b_o + k_n = 0.04, k_n = 0.015, neighbours +-1.5 K
+    if kind in ("neighbor", "tpi", "tpi_big", "polled"):
+        # b_o + k_n = 0.04, k_n = 0.015, neighbours +-1.5 K; tpi_big: oversized emitter
+        # (a 4.0) on a TPI with a 3 K band, the duty rarely reaches 1; polled: effort only
+        # on the regular 5-minute samples (no switch timestamps)
         return syn.radiator_room(
-            a=2.0,
+            a=4.0 if kind == "tpi_big" else 2.0,
             b=0.025,
             k_n=0.015,
             c=0.1,
             neighbor_c=18.0,
             neighbor_amp=1.5,
-            effort_events=True,
-            tpi_period_minutes=15 if kind == "tpi" else 0,
+            effort_events=kind != "polled",
+            tpi_period_minutes=15 if kind in ("tpi", "tpi_big") else 0,
+            tpi_band_k=3.0 if kind == "tpi_big" else 1.5,
             seed=seed,
         )
     if kind == "const1":  # always heating with a realistic radiator
@@ -270,10 +274,18 @@ def test_throttled_windows_count_for_contrast_but_are_not_fitted():
     y[:100] += 5.0  # garbage: would wreck the fit if used
     p = fit_zone(win._replace(y=y, throttled=thr), (), quantum=0.0)
     assert p.n_windows == 300 and p.a == pytest.approx(2.0, rel=0.01)
-    # contrast is judged on all of them: heating only in throttled windows still counts
+    # contrast is judged on all of them, and again on the fitted ones (Task 2.3): heating
+    # only in throttled windows passes the first check but leaves nothing to learn a from
     iq = np.where(thr, 0.9, 0.0)
     q = win._replace(Iq=iq, throttled=thr)
+    assert fit_zone(q, (), quantum=0.0).reason == "no_heating_contrast"
+    # 24 heating windows among the fitted ones are enough
+    iq[100:124] = 0.9
+    q = win._replace(Iq=iq, y=win.y + 2.0 * (iq - win.Iq), throttled=thr)
     assert fit_zone(q, (), quantum=0.0).reason != "no_heating_contrast"
+    iq[123] = 0.0
+    q = win._replace(Iq=iq, y=win.y + 2.0 * (iq - win.Iq), throttled=thr)
+    assert fit_zone(q, (), quantum=0.0).reason == "no_heating_contrast"
 
 
 # ----- window builders ----------------------------------------------------------------
@@ -406,6 +418,23 @@ def test_radiator_recovered_on_the_archive(synth, seed):
 
 
 @pytest.mark.parametrize("seed", SEEDS)
+def test_radiator_recovered_on_the_archive_with_q_from_u_mean(synth, seed):
+    # Task 2.3: q recomputed from the hourly mean effort with the lag (d 20 min) at fit
+    # time. Hour-constant u misplaces switches inside the hour: a +3..+6 %, tau -2..-7 %
+    # (the 5-minute q rolled up directly: a and tau within 1-4 %)
+    spec, ring, q, _ = synth("radiator", seed)
+    rows = rollup(ring, q, None, ring.end_ts, u=_arr(ring.effort))
+    arch = HourlyArchive()
+    arch.extend(rows)
+    cols = arch.columns()
+    win = windows_from_archive(cols, cols["out_sensor"], None, tau_h_min=0.0, d_min=20)
+    p = fit_zone(win, (), quantum=0.1)
+    assert p.reliable, p.reason
+    assert p.a == pytest.approx(2.0, rel=0.10)
+    assert _tau(p) == pytest.approx(25.0, rel=0.10)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
 def test_slow_radiator_with_coarse_sparse_sensor(synth, seed):
     spec, _, _, win = synth("slow", seed)
     p = fit_zone(win, (), quantum=0.2)
@@ -429,6 +458,31 @@ def test_neighbour_exchange_recovered_with_a_cycling_thermostat(synth):
     # down-weighting keeps them (dropping them would leave no heating window)
     spec, _, _, win = synth("tpi", 1)
     assert int((win.Iq > 0.3 * win.hours).sum()) >= 100
+    p = fit_zone(win, ("neighbor",), quantum=0.1)
+    assert p.reliable, p.reason
+    assert p.k_n == pytest.approx(0.015, rel=0.25)
+    assert p.a == pytest.approx(2.0, rel=0.15)
+    assert _tau(p) == pytest.approx(25.0, rel=0.15)
+
+
+def test_neighbour_exchange_recovered_with_an_oversized_cycling_emitter(synth):
+    # nearly every heating window contains a switch: dropping them would leave none.
+    # The room of the Task 2.2 comparison (a 4.0, tau 25 h) has a true steady rise of
+    # 100 K, outside the 3-80 K publication band: the gate rightly says "implausible";
+    # the parameters themselves are recovered.
+    spec, _, _, win = synth("tpi_big", 1)
+    assert int((win.Iq > 0.3 * win.hours).sum()) >= 100
+    p = fit_zone(win, ("neighbor",), quantum=0.1)
+    assert p.reason == "implausible"
+    assert p.k_n == pytest.approx(0.015, rel=0.25)
+    assert p.a == pytest.approx(4.0, rel=0.15)
+    assert _tau(p) == pytest.approx(25.0, rel=0.15)
+
+
+def test_neighbour_exchange_recovered_with_polled_effort(synth):
+    # effort sampled only every 5 minutes (switch inside a row): the x0.2 down-weighting
+    # of switch windows alone has to carry the bias
+    spec, _, _, win = synth("polled", 1)
     p = fit_zone(win, ("neighbor",), quantum=0.1)
     assert p.reliable, p.reason
     assert p.k_n == pytest.approx(0.015, rel=0.25)

@@ -42,6 +42,12 @@ class ZoneParams(NamedTuple):
     the optional terms that were fitted. ``reliable`` gates publication; ``reason`` says why
     not (``"too_few_windows"``, ``"no_heating_contrast"``, ``"implausible"``). The values
     are returned anyway for diagnostics. ``n_windows`` = windows used by the fit.
+
+    Model selection (:func:`rtm_core.estimate.select_terms`) fills two diagnostics:
+    ``dropped_inputs`` = optional inputs that were not offered as candidate terms because
+    their data is missing (e.g. ``"neighbor"`` after the neighbour sensor died), and
+    ``selection`` = ``(term, gain)`` per candidate term, the relative blocked-CV error
+    improvement it brought the last time it was tried (kept when ≥ 3 %).
     """
 
     a: float
@@ -56,3 +62,5 @@ class ZoneParams(NamedTuple):
     reliable: bool
     reason: str | None
     n_windows: int = 0
+    dropped_inputs: tuple[str, ...] = ()
+    selection: tuple[tuple[str, float], ...] = ()

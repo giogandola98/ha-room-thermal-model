@@ -26,8 +26,10 @@ COLD_REF_C = 20.0  # T_ref of the cold-gain term a1·q·(T_ref − T_out) (spec 
 ARCHIVE_HALF_LIFE_D = 60.0  # archive weight max(floor, 0.5^(age / half-life))
 ARCHIVE_WEIGHT_FLOOR = 0.15
 ARCHIVE_DROP_FLAGS = F_EXCLUDED | F_WINDOW | F_GLITCH  # F_THROTTLE: kept, marked throttled
+HOUR_S = 3600
 SWITCH_DQ = 0.05  # a row-to-row change of q larger than this is a heat switch
 SWITCH_WEIGHT = 0.2  # weight of a ring window that contains a heat switch
+SWITCH_HOUR_U = (0.05, 0.95)  # archive hour with u_mean strictly inside: a switch inside
 
 
 def interpolate_steps(
@@ -137,6 +139,34 @@ class Windows(NamedTuple):
     throttled: np.ndarray | None = None
 
 
+class RingPrep(NamedTuple):
+    """Row features of a ring that do not depend on the emitter lag (computed once, shared
+    by the window builds of a lag search): ``t`` the interpolated indoor staircase (NaN =
+    missing), ``point_bad`` = missing indoor / excluded / glitch, ``window`` = window
+    opening, ``throttled`` = :func:`throttle_mask`."""
+
+    t: np.ndarray
+    point_bad: np.ndarray
+    window: np.ndarray
+    throttled: np.ndarray
+
+
+def prepare_ring(ring: FineRing) -> RingPrep:
+    """:class:`RingPrep` of ``ring`` (pass it to :func:`windows_from_ring` and
+    :func:`rtm_core.emitter.search_lag` when building windows for several lags)."""
+    n = len(ring)
+    max_rows = int(round(MAX_INTERP_HOURS * 60.0 / ring.step_minutes))
+    t = _as_float(interpolate_steps(ring.indoor, ring.excluded, max_rows, GLITCH_JUMP_K), n)
+    excluded = np.array(ring.excluded, dtype=bool).reshape(n)
+    glitch = np.array(glitch_mask(ring.indoor), dtype=bool).reshape(n)
+    return RingPrep(
+        t=t,
+        point_bad=np.isnan(t) | excluded | glitch,
+        window=np.array(ring.window, dtype=bool).reshape(n),
+        throttled=np.array(throttle_mask(ring), dtype=bool).reshape(n),
+    )
+
+
 def _as_float(col: list[float | None] | np.ndarray | None, n: int) -> np.ndarray:
     if col is None:
         return np.full(n, np.nan)
@@ -159,6 +189,7 @@ def windows_from_ring(
     h_rows: int = 12,
     stride: int = 3,
     switch_weight: float = SWITCH_WEIGHT,
+    prep: RingPrep | None = None,
 ) -> Windows:
     """Windows of ``h_rows`` rows every ``stride`` rows over the fine ring.
 
@@ -172,15 +203,18 @@ def windows_from_ring(
     means). It is dropped when a point has no indoor/outdoor value or is excluded or a
     glitch, or an interval is excluded, a window opening, a glitch or has an unknown
     ``q``. A window with a throttling interval (:func:`throttle_mask`) is kept with
-    ``throttled`` = True (contrast check only, never fitted).
+    ``throttled`` = True (contrast check only, never fitted). ``prep``: the ring's
+    lag-independent row features (:func:`prepare_ring`), computed here when not given.
 
     Weight 1, except ``switch_weight`` (0.2) for a window that contains a heat switch
     (``|q[i+1] − q[i]| > SWITCH_DQ`` between two of its intervals). Around a switch the
     row-level ``q`` is misaligned with the heat that really arrived (switch inside a
     5-minute row, dead time rounded to rows): an error on ``Iq`` that follows the
     heating schedule, which the ``c`` and neighbour terms absorb (``k_n`` +25–35 % on
-    the synthetic rooms). Dropping those windows removes more of the bias but leaves no
-    heating window at all for a cycling (TPI/PWM) thermostat; down-weighting keeps them.
+    the synthetic rooms). Dropping those windows removes more of the bias, but with an
+    oversized emitter on a cycling (TPI/PWM) thermostat, whose duty rarely reaches 1,
+    nearly every heating window contains a switch and none would be left (``a`` could
+    not be estimated); down-weighting keeps them.
     """
     n = len(ring)
     q = np.asarray(q, dtype=float)
@@ -193,18 +227,17 @@ def windows_from_ring(
     if n <= h_rows or ring.start_ts is None:
         return Windows(*([empty] * 9))
     step_h = ring.step_minutes / 60.0
-    max_rows = int(round(MAX_INTERP_HOURS * 60.0 / ring.step_minutes))
-    t = _as_float(interpolate_steps(ring.indoor, ring.excluded, max_rows, GLITCH_JUMP_K), n)
-    excluded = np.array(ring.excluded, dtype=bool)
-    glitch = np.array(glitch_mask(ring.indoor), dtype=bool)
-    point_bad = np.isnan(t) | np.isnan(out) | excluded | glitch
-    interval_bad = point_bad | np.array(ring.window, dtype=bool) | np.isnan(q)
+    if prep is None:
+        prep = prepare_ring(ring)
+    t = prep.t
+    point_bad = prep.point_bad | np.isnan(out)
+    interval_bad = point_bad | prep.window | np.isnan(q)
     ks = np.arange(0, n - h_rows, stride)
     c_pt, c_iv = _csum(point_bad), _csum(interval_bad)
     ok = (c_pt[ks + h_rows + 1] - c_pt[ks] == 0) & (c_iv[ks + h_rows] - c_iv[ks] == 0)
     ks = ks[ok]
     ke = ks + h_rows
-    c_thr = _csum(np.array(throttle_mask(ring), dtype=bool))
+    c_thr = _csum(prep.throttled)
     throttled = c_thr[ke] - c_thr[ks] > 0
     jump = np.abs(np.diff(np.nan_to_num(q))) > SWITCH_DQ  # jump[i]: between rows i, i+1
     c_sw = _csum(jump)
@@ -253,6 +286,10 @@ def windows_from_archive(
     cols: dict[str, np.ndarray],
     out: np.ndarray | None = None,
     weights: np.ndarray | None = None,
+    *,
+    tau_h_min: float | None = None,
+    d_min: float = 0.0,
+    switch_weight: float = SWITCH_WEIGHT,
 ) -> Windows:
     """One window per archive hour (``H`` = 1 h, ``y = t_end − t_start``).
 
@@ -260,17 +297,19 @@ def windows_from_archive(
     ``out_sensor``, falling back to ``out_weather`` where the sensor is missing);
     ``weights`` per row (default: :func:`archive_weights`, computed over all rows before
     filtering). Hour means stand in for the integrals (``Iout = t_mean − out``,
-    ``Iq = q_mean``, ``Iq_cold = q_mean·(T_ref − out)``, …). ``q_mean`` must be the
-    emitter state (low-passed effort) of the hour.
+    ``Iq = q``, ``Iq_cold = q·(T_ref − out)``, …).
+
+    ``q`` of the hour: with ``tau_h_min`` given (the searched lag, fit time), the hour mean
+    of the emitter state recomputed from ``u_mean`` with ``(τ_h, d)``
+    (:func:`rtm_core.emitter.hourly_state` on the consecutive-hour grid; a missing hour is
+    unknown heat and taints the next 3·τ_h); with ``tau_h_min=None`` the stored ``q_mean``.
 
     Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH``, rows with no valid minutes
-    and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor / ``q_mean`` are
-    dropped; ``F_THROTTLE`` rows are kept with ``throttled`` = True (contrast check only);
-    a missing neighbour mean or sun index stays NaN. Hour rows carry no switch timing,
-    so no switch down-weighting here.
-
-    TODO(Task 2.3): recompute ``q`` from ``u_mean`` with the searched lag at fit time
-    (the lag search carries it) instead of trusting the stored ``q_mean``.
+    and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor / ``q`` are dropped;
+    ``F_THROTTLE`` rows are kept with ``throttled`` = True (contrast check only); a missing
+    neighbour mean or sun index stays NaN. Hour rows carry no switch timing: an hour whose
+    ``u_mean`` is strictly between 0.05 and 0.95 is taken to contain a switch and gets
+    ``switch_weight`` (×0.2), like a ring window with a switch.
     """
     ts = np.asarray(cols["ts"])
     if out is None:
@@ -279,7 +318,21 @@ def windows_from_archive(
     if weights is None:
         weights = archive_weights(ts, cols["valid_min"])
     weights = np.asarray(weights, dtype=float)
-    t0, t1, tm, qm = cols["t_start"], cols["t_end"], cols["t_mean"], cols["q_mean"]
+    u = np.asarray(cols["u_mean"], dtype=float)
+    if tau_h_min is None:
+        qm = np.asarray(cols["q_mean"], dtype=float)
+    else:
+        from .emitter import hourly_state  # emitter imports this module
+
+        qm = np.full(len(ts), np.nan)
+        if len(ts):
+            pos = ((ts - ts.min()) // HOUR_S).astype(np.int64)
+            full = np.full(int(pos.max()) + 1, np.nan)
+            full[pos] = u
+            qm = hourly_state(full, tau_h_min, d_min)[pos]
+    lo, hi = SWITCH_HOUR_U
+    weights = np.where((u > lo) & (u < hi), weights * switch_weight, weights)
+    t0, t1, tm = cols["t_start"], cols["t_end"], cols["t_mean"]
     keep = (
         ((cols["flags"] & ARCHIVE_DROP_FLAGS) == 0)
         & (cols["valid_min"] > 0)
@@ -303,3 +356,21 @@ def windows_from_archive(
         ts=ts[keep].astype(float),
         throttled=(cols["flags"][keep] & F_THROTTLE) != 0,
     )
+
+
+def concat_windows(*parts: Windows) -> Windows:
+    """Windows of several sources (archive hours, ring windows) in one set, in order.
+
+    A part without ``throttled`` counts as not throttled.
+    """
+    fields = [f for f in Windows._fields if f != "throttled"]
+    cols = {
+        f: np.concatenate([np.asarray(getattr(p, f), dtype=float) for p in parts]) for f in fields
+    }
+    thr = np.concatenate(
+        [
+            np.zeros(len(p.y), dtype=bool) if p.throttled is None else np.asarray(p.throttled, bool)
+            for p in parts
+        ]
+    )
+    return Windows(**cols, throttled=thr)

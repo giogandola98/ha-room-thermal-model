@@ -64,6 +64,19 @@ def test_rollup_twice_gives_same_archive():
     assert [r.ts for r in short] == [EPOCH + h * HOUR for h in range(1, 5)]
 
 
+def test_rollup_keeps_the_heat_signal_before_the_lag_in_u_mean():
+    ring = make_ring(EPOCH, 2 * 24 * PER_H)
+    u = q_of(ring)
+    q = np.full(len(ring), 0.25)  # whatever the lagged state is
+    rows = rollup(ring, q, None, EPOCH + 2 * 86400, u=u)
+    for r in rows:
+        k0 = (r.ts - EPOCH) // STEP
+        assert r.q_mean == pytest.approx(0.25)
+        assert r.u_mean == pytest.approx(float(np.mean(u[k0 : k0 + PER_H])))
+    with pytest.raises(ValueError):
+        rollup(ring, q, None, EPOCH + 86400, u=u[:-1])
+
+
 def test_hole_emits_no_rows():
     start = EPOCH
     ring = make_ring(start, 24 * PER_H)
