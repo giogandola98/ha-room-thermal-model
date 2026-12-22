@@ -43,7 +43,14 @@ class ZoneParams(NamedTuple):
     neighbours, ``c`` K/h constant gains (clipped to ±0.5), ``s`` solar gain per unit of
     the solar index, ``a1`` cold-gain coefficient (1/h per unit of ``q·(T_ref − T_out)``),
     ``tau_h_min`` / ``d_min`` the emitter lag the windows were built with. ``terms`` are
-    the optional terms that were fitted. ``reliable`` gates publication; ``reason`` says why
+    the optional terms that were fitted.
+
+    Invariant: a coefficient drives the dynamics only when its term is in ``terms``
+    (``k_n`` ↔ ``"neighbor"``, ``s`` ↔ ``"solar"``, ``a1`` ↔ ``"cold_gain"``). The one
+    exception is ``k_n`` with ``"neighbor"`` in ``dropped_inputs`` (sensor lost): it is
+    the retained conductance of the last good set, used for the plausibility check
+    (``b_o + k_n``) and carried to the next refit, never in a prediction (its mean effect
+    ``k_n·⟨T − T_nb⟩`` is in ``c``). ``reliable`` gates publication; ``reason`` says why
     not (``"too_few_windows"``, ``"no_heating_contrast"``, ``"implausible"``). The values
     are returned anyway for diagnostics. ``n_windows`` = windows used by the fit.
 

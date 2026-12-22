@@ -9,6 +9,7 @@ import pytest
 
 from rtm_core import ModelConfig
 from rtm_core import synthetic as syn
+from rtm_core.archive import HourlyArchive
 from rtm_core.emitter import (
     LAG_GRIDS,
     _pick_lag,
@@ -35,6 +36,7 @@ from rtm_core.features import (
     windows_from_ring,
 )
 from rtm_core.ring import FineRing, resample
+from rtm_core.rollup import rollup
 
 LAG_DAYS = 21  # the lag search runs on the fine ring (14 days kept; a few more here)
 SEL_DAYS = 60
@@ -77,6 +79,17 @@ def _spec(kind: str, seed: int) -> syn.RoomSpec:
             b=0.025,
             k_n=0.015,
             c=0.1,
+            neighbor_c=18.0,
+            neighbor_amp=1.5,
+            effort_events=True,
+            seed=seed,
+        )
+    if kind == "border":  # weak coupling (k_n 0.003): the term's gain sits around 3 %
+        return syn.radiator_room(
+            a=2.0,
+            b=0.037,
+            k_n=0.003,
+            c=0.2,
             neighbor_c=18.0,
             neighbor_amp=1.5,
             effort_events=True,
@@ -156,7 +169,14 @@ class Case:
             self.ring, self.fit, emitter, sun=self.sun, prep=self.prep, incumbent=incumbent
         )
 
-    def select(self, tau: float, d: int, old: ZoneParams | None = None, windows=None):
+    def select(
+        self,
+        tau: float,
+        d: int,
+        old: ZoneParams | None = None,
+        windows=None,
+        incumbent_terms=None,
+    ):
         return select_model(
             self.windows(tau, d) if windows is None else windows,
             self.ring,
@@ -169,6 +189,7 @@ class Case:
             sun=self.sun,
             prep=self.prep,
             old=old,
+            incumbent_terms=incumbent_terms,
         )
 
 
@@ -486,6 +507,112 @@ def test_dead_neighbour_on_a_smaller_radiator_stays_reliable_without_old(case):
     assert p.b_o == pytest.approx(0.025, rel=0.25)
 
 
+def _grid_steps(emitter: str, a: tuple[float, int], b: tuple[float, int]) -> int:
+    taus, ds = LAG_GRIDS[emitter]
+    return max(
+        abs(taus.index(int(a[0])) - taus.index(int(b[0]))), abs(ds.index(a[1]) - ds.index(b[1]))
+    )
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_end_to_end_coupled_room(case, seed):
+    # search_lag on the base model, then selection at the found lag (no lag passed in).
+    # The base model of this room is implausible at the true lag (rise ~85 K): before the
+    # Phase 2 review fix it scored inf there, and seeds 1-3 got (0,0) without the term
+    # or (30,20) with k_n ~0.043
+    c = case("neighbor", seed)
+    lag = c.lag("radiator")
+    assert lag is not None and _grid_steps("radiator", lag, (0.0, 20)) <= 1, lag
+    p = c.select(*lag)
+    assert p.reliable and p.reason is None
+    assert "neighbor" in p.terms
+    assert p.k_n == pytest.approx(0.015, rel=0.25)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_end_to_end_solar_room(case, seed):
+    c = case("solar", seed)
+    lag = c.lag("radiator")
+    assert lag is not None and _grid_steps("radiator", lag, (0.0, 20)) <= 1, lag
+    p = c.select(*lag)
+    assert p.reliable and p.terms == ("solar",)
+    assert p.s == pytest.approx(1.5, rel=0.25)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_end_to_end_floor_room(case, seed):
+    # The truth (180, 30) is not on the floor grid: the search lands on (120, 60) or
+    # (240, 30); at (120, 60) cold_gain is kept (+4-9 %) as a stand-in for the lag error
+    # (a 1.0 + a1*(20 - T_out) ~ the true 1.5). Only the offered inputs are asserted.
+    c = case("floor", seed)
+    lag = c.lag("floor")
+    assert lag is not None and 108 <= lag[0] <= 288, lag
+    p = c.select(*lag)
+    assert p.reliable and p.reason is None
+    assert set(p.terms) <= {"cold_gain"} and set(p.dropped_inputs) == {"neighbor", "solar"}
+
+
+def test_borderline_term_does_not_toggle_with_an_incumbent(case):
+    # k_n 0.003: on 30-day rings starting every 5 days the neighbour gain is 3.3 2.5 2.1
+    # 2.7 3.0 3.2 3.4 % (seed 3, found by scanning seeds 1-3 for a gain near 3 %): without
+    # an incumbent the term toggles in, out and in again; with one it stays
+    c = case("border", 3)
+    per_day = int(round(86400 / c.ring.step_s))
+
+    def roll(incumbent: bool) -> list[tuple[str, ...]]:
+        found, inc = [], None
+        for d0 in range(0, 31, 5):
+            sub = c.ring.copy()
+            sub.trim_before(c.ring.start_ts + d0 * 86400)
+            part = c.with_ring(sub.head(30 * per_day), d0 * per_day)
+            p = part.select(0.0, 20, incumbent_terms=inc if incumbent else None)
+            assert p.reliable, p.reason
+            found.append(p.terms)
+            inc = p.terms
+        return found
+
+    free = roll(False)
+    assert any(free[i] != free[i - 1] and free[i] in free[: i - 1] for i in range(2, len(free)))
+    held = roll(True)
+    changes = [i for i in range(1, len(held)) if held[i] != held[i - 1]]
+    assert len(changes) <= 1, held
+
+
+def test_select_terms_incumbent_needs_three_percent(case):
+    errors = {(): 1.0, ("solar",): 0.975, ("cold_gain",): 0.99, ("solar", "cold_gain"): 0.97}
+
+    def build(terms):
+        return _params(tuple(t for t in TERMS if t in terms))
+
+    score = lambda q: errors[q.terms]  # noqa: E731
+    assert select_terms(build, score, candidates=("solar", "cold_gain")).terms == ()
+    # the incumbent (solar) is only 2.5 % better than the selected base: it stays; the
+    # base would need to be 3 % better than it to replace it
+    held = select_terms(build, score, candidates=("solar", "cold_gain"), incumbent_terms=("solar",))
+    assert held.terms == ("solar",)
+    errors[()] = 0.94  # now the base is 3.6 % better than the incumbent
+    assert (
+        select_terms(
+            build, score, candidates=("solar", "cold_gain"), incumbent_terms=("solar",)
+        ).terms
+        == ()
+    )
+    # an incumbent using a term that is no longer offered does not hold
+    assert (
+        select_terms(build, score, candidates=("cold_gain",), incumbent_terms=("solar",)).terms
+        == ()
+    )
+
+
+def test_solar_only_in_the_archive_is_not_offered(case):
+    # the score runs on the ring: an input the ring lacks is not a candidate
+    c = case("kn0")
+    cols = _archive_cols(60, end=c.ring.start_ts, b_o=0.04, k_n=0.0, c=0.3, s=0.5)
+    win = concat_windows(windows_from_archive(cols, tau_h_min=0.0, d_min=20), c.windows(0.0, 20))
+    p = c.select(0.0, 20, windows=win)
+    assert "solar" in p.dropped_inputs and all(np.isfinite(g) for _, g in p.selection)
+
+
 def test_without_a_sun_column_solar_is_not_offered(case):
     c = case("kn0")
     assert c.sun is None
@@ -630,8 +757,20 @@ def test_concat_windows_keeps_every_column():
 
 
 # ----- budget -------------------------------------------------------------------------
-def _archive_cols(days: int, seed: int = 1, end: float = 1_735_689_600) -> dict[str, np.ndarray]:
-    """Hourly rows from an exact hourly model (a 2, b 0.03, k_n 0.01, s 1.0), numpy."""
+def _archive_cols(
+    days: int,
+    seed: int = 1,
+    end: float = 1_735_689_600,
+    *,
+    b_o: float = 0.03,
+    k_n: float = 0.01,
+    c: float = 0.2,
+    s: float = 1.0,
+) -> dict[str, np.ndarray]:
+    """Hourly rows from an exact hourly model (a 2 and the given b_o, k_n, c, s), numpy.
+
+    ``s`` = 0: no sun column (NaN). The archive ends at ``end`` (where the ring starts).
+    """
     rng = np.random.default_rng(seed)
     n = days * 24
     h = np.arange(n)
@@ -641,11 +780,11 @@ def _archive_cols(days: int, seed: int = 1, end: float = 1_735_689_600) -> dict[
     u = ((h % 24 >= 6) & (h % 24 < 9) | (h % 24 >= 17) & (h % 24 < 22)).astype(float)
     t = np.empty(n + 1)
     t[0] = 18.0
-    for i in range(n):
-        rhs = t[i] + 2.0 * u[i] - 0.03 * (t[i] / 2 - out[i]) - 0.01 * (t[i] / 2 - nb[i])
-        t[i + 1] = (rhs + 0.2 + 1.0 * sun[i]) / (1 + 0.02)
+    for i in range(n):  # balance on the hour mean (t0 + t1)/2, solved for t1
+        rhs = t[i] + 2.0 * u[i] - b_o * (t[i] / 2 - out[i]) - k_n * (t[i] / 2 - nb[i])
+        t[i + 1] = (rhs + c + s * sun[i]) / (1 + (b_o + k_n) / 2)
     return {
-        "ts": (int(end) // 3600 - n + h) * 3600,  # the archive ends where the ring starts
+        "ts": (int(end) // 3600 - n + h) * 3600,
         "t_start": t[:-1] + rng.normal(0, 0.02, n),
         "t_end": t[1:] + rng.normal(0, 0.02, n),
         "t_mean": 0.5 * (t[:-1] + t[1:]),
@@ -654,16 +793,32 @@ def _archive_cols(days: int, seed: int = 1, end: float = 1_735_689_600) -> dict[
         "nb_mean": nb,
         "u_mean": u,
         "q_mean": u,
-        "sun": sun,
+        "sun": sun if s > 0 else np.full(n, np.nan),
         "setpoint": np.full(n, 20.0),
         "valid_min": np.full(n, 60, dtype=np.int64),
         "flags": np.zeros(n, dtype=np.int64),
     }
 
 
+def _tiled_archive(c: Case, days: int) -> dict[str, np.ndarray]:
+    """Archive of the same room: the ring rolled up to hours (u_mean = effort, lag of
+    q_mean unknown, so q is recomputed at fit time) and tiled back in time to ``days``
+    days before the ring's start."""
+    rows = rollup(c.ring, c.q(0.0, 20), None, c.ring.end_ts, u=c.u)
+    arch = HourlyArchive()
+    arch.extend(rows)
+    one = arch.columns()
+    span = (int(one["ts"][-1]) // 3600 - int(one["ts"][0]) // 3600 + 1) * 3600
+    tiles = -(-days * 86400 // span)
+    cols = {k: np.concatenate([v] * tiles) for k, v in one.items()}
+    shift = np.repeat(np.arange(tiles, 0, -1), len(one["ts"])) * span
+    cols["ts"] = np.concatenate([one["ts"]] * tiles) - shift
+    return cols
+
+
 def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case):
     c = case("neighbor")
-    cols = _archive_cols(730, end=c.ring.start_ts)
+    cols = _tiled_archive(c, 730)
     t0 = time.perf_counter()
     arch: dict[tuple[float, int], object] = {}
 
@@ -681,7 +836,10 @@ def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case
     p = c.select(tau, d, windows=windows(tau, d))
     elapsed = time.perf_counter() - t0
     assert p.reliable, p.reason
-    # the ring has no sun column: solar is not offered although the archive has one
-    assert "solar" in p.dropped_inputs and "neighbor" in dict(p.selection)
-    # measured ~0.5 s (radiator grid) on a loaded 2-core dev machine, see the report
-    assert elapsed < 1.5, elapsed
+    # the archive is the same room (the ring tiled back); before the review fix it was a
+    # different room (b_o 0.03, k_n 0.01, sun) and the neighbour term was dropped
+    assert "solar" in p.dropped_inputs and "neighbor" in p.terms
+    # measured 0.3 s (radiator grid) on a 2-core dev machine, 0.9 s under heavy load;
+    # the guard is loose against flaky CI (the per-fit 100 ms budget is checked on a
+    # single fit_zone in test_fit_zone.py)
+    assert elapsed < 3.0, elapsed

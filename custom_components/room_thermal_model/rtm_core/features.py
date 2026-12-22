@@ -31,6 +31,7 @@ HOUR_S = 3600
 SWITCH_DQ = 0.05  # a row-to-row change of q larger than this is a heat switch
 SWITCH_WEIGHT = 0.2  # weight of a ring window that contains a heat switch
 SWITCH_HOUR_U = (0.05, 0.95)  # archive hour with u_mean strictly inside: a switch inside
+# (heating thresholds: see the note in rtm_core.estimate)
 
 
 def interpolate_steps(
@@ -168,10 +169,15 @@ def prepare_ring(ring: FineRing) -> RingPrep:
     )
 
 
+def nan_array(values: list[float | None] | np.ndarray) -> np.ndarray:
+    """Float array of a ring column, ``None`` → NaN (the one helper for that)."""
+    return np.array([np.nan if v is None else v for v in values], dtype=float)
+
+
 def _as_float(col: list[float | None] | np.ndarray | None, n: int) -> np.ndarray:
     if col is None:
         return np.full(n, np.nan)
-    arr = np.array([np.nan if v is None else v for v in col], dtype=float)
+    arr = nan_array(col)
     if arr.shape != (n,):
         raise ValueError(f"column has {arr.shape} values, expected ({n},)")
     return arr
@@ -305,7 +311,9 @@ def windows_from_archive(
     5-minute state, the most accurate); otherwise (lag searched since, or unknown) the hour
     mean of the emitter state recomputed from ``u_mean`` with ``(τ_h, d)``
     (:func:`rtm_core.lag.hourly_state` on the consecutive-hour grid, ``d`` as a fraction
-    of the hour; a missing hour is unknown heat and taints the next 3·τ_h). Recomputing
+    of the hour; a missing hour is unknown heat and taints the next 3·τ_h — on a gappy
+    archive a slow emitter pays for it: with τ_h 360 min every missing hour costs the 18
+    hours after it). Recomputing
     takes ``u`` constant inside the hour: on the synthetic radiator ``a`` +3–6 %.
 
     Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH``, rows with no valid minutes

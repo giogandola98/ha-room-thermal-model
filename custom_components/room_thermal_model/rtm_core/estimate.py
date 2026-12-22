@@ -102,6 +102,10 @@ MIN_WINDOWS = 48
 C_MAX = 0.5  # K/h, |c| clip (Global Constraints)
 CONTRAST_MIN_STD = 0.02  # std of the windows' mean heat signal Iq/hours
 CONTRAST_MIN_HEATING = 24  # heating windows (Iq > 0.3·hours) needed for contrast
+# Heating thresholds, four different questions: HEATING_SHARE (a fit window is a heating
+# window: mean q > 0.3), emitter.HEATING_U (a 3-hour open-loop start sees heat: some u >
+# 0.05), emitter.ON_U (a dead-time cycle starts: u >= 0.5), features.SWITCH_HOUR_U (an
+# archive hour contains a switch: 0.05 < u_mean < 0.95).
 HEATING_SHARE = 0.3  # a window is "heating" when Iq > 0.3·hours (SmartPI acceptance)
 QUANT_MAX_REL = 0.25  # ...and is dropped when quantum·sqrt(n/6)/|ΔT| exceeds this
 RISE_RANGE_K = (3.0, 80.0)
@@ -272,25 +276,10 @@ def fit_zone(
     if reason is None and n_fit < MIN_WINDOWS:
         reason = "too_few_windows"
 
-    est = dict.fromkeys(("a", "b_o", "k_n", "c", "s", "a1"), 0.0)
+    theta = np.zeros(len(D.names))
     if n_fit >= len(D.names):
         theta = _estimate(_Gram.of(D.X[ok], D.y[ok], D.w[ok]), D.names)
-        for name, v in zip(D.names, theta, strict=True):
-            est[name] = float(v)
-    p = ZoneParams(
-        a=est["a"],
-        b_o=est["b_o"],
-        k_n=est["k_n"],
-        c=est["c"],
-        s=est["s"],
-        a1=est["a1"],
-        tau_h_min=float(tau_h_min),
-        d_min=int(d_min),
-        terms=used,
-        reliable=False,
-        reason=reason,
-        n_windows=n_fit,
-    )
+    p = _theta_params(theta, D.names, used, tau_h_min, d_min)._replace(n_windows=n_fit)
     if reason is None and not plausible(p)[0]:
         reason = "implausible"
     return p._replace(reliable=reason is None, reason=reason)
@@ -362,8 +351,9 @@ def open_loop_cv(
     into the next block, whose windows stay in training). The fits are Gram
     updates (all windows minus the held-out ones). Only windows usable by every term in
     ``candidates`` are fitted, and ``data`` should require their inputs, so scores of
-    different term sets compare the same data. ``inf`` without any start, or when a fold
-    leaves fewer than 48 training windows.
+    different term sets compare the same data. A fold that would leave fewer than 48
+    training windows is skipped; ``inf`` without any start or when fewer than 2 folds are
+    scored.
     """
     D = _design(windows, terms, quantum, mask_terms=candidates)
     ok = D.fit
@@ -383,6 +373,7 @@ def open_loop_cv(
     n_ok = int(ok.sum())
     sse = 0.0
     cnt = 0
+    scored = 0
     for f in range(folds):
         sel = sfold == f
         if not sel.any():
@@ -390,13 +381,14 @@ def open_loop_cv(
         blocks = np.unique(sblock[sel])
         held = ok & (np.isin(wblock, blocks) | np.isin(wblock_end, blocks))
         if n_ok - int(held.sum()) < MIN_WINDOWS:
-            return math.inf
+            continue
         theta = _estimate(total - _Gram.of(D.X[held], D.y[held], D.w[held]), D.names)
         p = _theta_params(theta, D.names, terms, 0.0, 0)
         s_, n_ = open_loop_sse(p, q, data, data.starts[sel])
         sse += s_
         cnt += n_
-    return math.sqrt(sse / cnt) if cnt else math.inf
+        scored += 1 if n_ else 0
+    return math.sqrt(sse / cnt) if cnt and scored >= 2 else math.inf
 
 
 def missing_inputs(
@@ -426,6 +418,7 @@ def select_terms(
     *,
     candidates: Sequence[str] = TERMS,
     dropped_inputs: Sequence[str] = (),
+    incumbent_terms: Sequence[str] | None = None,
 ) -> ZoneParams:
     """Forward selection of the optional terms (spec §3.1, [Bacher & Madsen 2011]).
 
@@ -438,6 +431,13 @@ def select_terms(
     makes it implausible), but is returned only when no term is kept. Terms in
     ``dropped_inputs`` are never tried; they are reported in ``dropped_inputs``, and each
     tried term's last relative gain in ``selection`` (NaN = its fit was not usable).
+
+    Hysteresis: ``incumbent_terms`` (the structure in use) is kept unless the selected
+    set's score is ≥ 3 % lower than the incumbent's, the same margin a term needs to
+    enter. A borderline term (gain near 3 %) then does not toggle at every refit: it
+    enters at +3 % and leaves only when the set without it is 3 % better. An incumbent
+    that uses a term no longer offered (an input dropped), or whose fit is unusable, does
+    not hold: the structure change is forced.
     """
     dropped = tuple(dropped_inputs)
     pool = [t for t in TERMS if t in candidates and t not in dropped]
@@ -468,6 +468,18 @@ def select_terms(
         current = tuple(x for x in TERMS if x in (*current, t))
         pool.remove(t)
         best, best_score = p, best_score * (1.0 - gain)
+    if incumbent_terms is not None:
+        inc = tuple(t for t in TERMS if t in incumbent_terms)
+        offered = {t for t in TERMS if t in candidates and t not in dropped}
+        if inc != best.terms and set(inc) <= offered:
+            p_inc = build(inc)
+            s_inc = score(p_inc) if p_inc.reliable else math.inf
+            if math.isfinite(s_inc) and (
+                not best.reliable
+                or not math.isfinite(best_score)
+                or best_score > (1.0 - TERM_KEEP_REL) * s_inc
+            ):
+                best = p_inc
     return best._replace(
         dropped_inputs=dropped, selection=tuple((t, gains[t]) for t in TERMS if t in gains)
     )
@@ -491,6 +503,7 @@ def select_model(
     sun: np.ndarray | None = None,
     prep: RingPrep | None = None,
     old: ZoneParams | None = None,
+    incumbent_terms: Sequence[str] | None = None,
 ) -> ZoneParams:
     """Model selection at one emitter lag: candidates, score and the dead-neighbour rule.
 
@@ -501,7 +514,8 @@ def select_model(
       candidate, so every term set is scored on the same starts.
     - :func:`select_terms` with ``build`` = :func:`fit_zone` on ``windows`` and ``score``
       = :func:`open_loop_cv` (3-day blocks, 3-hour open-loop RMSE on the ring's held-out
-      heating starts; ``q`` = the ring's emitter state at this lag).
+      heating starts; ``q`` = the ring's emitter state at this lag), with
+      ``incumbent_terms`` (the structure in use) held by a 3 % hysteresis.
     - **Neighbour lost** (``"neighbor"`` dropped although some windows had a neighbour
       value: the sensor died; Review Focus 1). The exchange ``k_n·(T − T_nb)`` with
       neighbours at their usual offset to the room is then absorbed by ``c`` (it is
@@ -538,6 +552,7 @@ def select_model(
         lambda m: open_loop_cv(windows, m.terms, quantum=quantum, data=data, q=q, candidates=cands),
         candidates=cands,
         dropped_inputs=tuple(dropped),
+        incumbent_terms=incumbent_terms,
     )
     if "neighbor" in dropped and _had_input(windows, "neighbor"):
         carries_kn = (
@@ -573,7 +588,9 @@ def limit_step(
     leave it; ``a, b_o, k_n, s, a1`` stay ≥ 0). ``new`` is returned unchanged when there
     is no ``old`` set, when ``new`` is not reliable (it is not published anyway), when
     its held-out error is better by ``better_by`` ≥ 0.10, or when the terms changed (the
-    parameters mean other things and are not comparable). A change of the emitter lag
+    parameters mean other things and are not comparable; term changes are rate-limited
+    upstream by the 3 % hysteresis of :func:`select_terms`, and a forced one — an input
+    lost — must pass). A change of the emitter lag
     alone is clamped like any refit: a near-tie between two slab lags moves ``a`` by
     ~50 % and must not pass on its own. If the clamped mix fails :func:`plausible` it is
     marked ``"implausible"``. ``days`` = time since ``old`` was fitted.

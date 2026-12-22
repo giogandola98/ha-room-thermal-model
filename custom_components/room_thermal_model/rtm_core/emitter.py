@@ -21,7 +21,7 @@ from typing import Literal, NamedTuple
 
 import numpy as np
 
-from .features import COLD_REF_C, RingPrep, prepare_ring
+from .features import COLD_REF_C, RingPrep, nan_array, prepare_ring
 from .lag import lowpass
 from .ring import FineRing
 from .types import ZoneParams
@@ -37,7 +37,8 @@ LAG_GRIDS: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
 LAG_WIN_REL = 0.02  # a larger lag must lower the open-loop error by 2 %
 OPEN_LOOP_H = 3.0  # horizon of the open-loop score
 OPEN_LOOP_STRIDE_MIN = 30.0  # one open-loop run every 30 minutes
-HEATING_U = 0.05  # a 3-hour window is a heating window when some row has u above this
+HEATING_U = 0.05  # a 3-hour run sees heat when some row has u above this (see the heating
+# thresholds note in rtm_core.estimate)
 
 
 def _pick_lag(
@@ -87,10 +88,6 @@ class OpenLoopData(NamedTuple):
     step_min: float
 
 
-def _col(values: list[float | None]) -> np.ndarray:
-    return np.array([np.nan if v is None else v for v in values], dtype=float)
-
-
 def open_loop_data(
     ring: FineRing,
     *,
@@ -113,8 +110,8 @@ def open_loop_data(
     n = len(ring)
     step = ring.step_minutes
     h_rows = int(round(OPEN_LOOP_H * 60.0 / step))
-    out_a = _col(ring.outdoor) if out is None else np.asarray(out, dtype=float)
-    nb_a = _col(ring.neighbor) if nb is None else np.asarray(nb, dtype=float)
+    out_a = nan_array(ring.outdoor) if out is None else np.asarray(out, dtype=float)
+    nb_a = nan_array(ring.neighbor) if nb is None else np.asarray(nb, dtype=float)
     sun_a = None if sun is None else np.asarray(sun, dtype=float)
     if prep is None:
         prep = prepare_ring(ring)
@@ -122,7 +119,7 @@ def open_loop_data(
     empty = np.zeros(0, dtype=np.int64)
     if n <= h_rows or ring.start_ts is None:
         return OpenLoopData(t, out_a, nb_a, sun_a, empty, empty.astype(float), h_rows, step)
-    u = _col(ring.effort)
+    u = nan_array(ring.effort)
     stride = max(1, int(round(OPEN_LOOP_STRIDE_MIN / step)))
     starts = np.arange(0, n - h_rows, stride)
     idx = starts[:, None] + np.arange(h_rows)[None, :]
@@ -212,9 +209,11 @@ def search_lag(
     each is scored by the 3-hour open-loop RMSE (:func:`open_loop_sse`) from the ring's
     heating starts (:func:`open_loop_data`), the same starts for every candidate (those
     where every candidate's ``q`` is known). Candidates are walked in increasing lag and a
-    larger lag must be ≥ 2 % better than the best smaller one; an unreliable fit is never
-    chosen. ``incumbent`` (the lag in use) is kept unless the winner is ≥ 2 % better than
-    it too (hysteresis: near-ties on a slab, e.g. (120, 60) vs (240, 30) within 1–4 %,
+    larger lag must be ≥ 2 % better than the best smaller one; a fit that is unreliable
+    for a data reason (too few windows, no heating contrast) is never chosen, an
+    implausible one is scored (the term that makes it plausible is chosen afterwards).
+    ``incumbent`` (the lag in use) is kept unless the winner is ≥ 2 % better than it too
+    (hysteresis: near-ties on a slab, e.g. (120, 60) vs (240, 30) within 1–4 %,
     must not flip the lag at every refit). No usable start or no reliable fit: no
     evidence, the incumbent is returned, or ``None`` without one.
 
@@ -224,7 +223,7 @@ def search_lag(
     """
     cands = lag_candidates(emitter)
     inc = None if incumbent is None else (float(incumbent[0]), int(incumbent[1]))
-    u = _col(ring.effort)
+    u = nan_array(ring.effort)
     step = ring.step_minutes
     qs = [lowpass(u, tau, int(round(d / step)), step) for tau, d in cands]
     data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=qs)
@@ -233,7 +232,10 @@ def search_lag(
     scores: list[float] = []
     for (tau, d), q in zip(cands, qs, strict=True):
         p = fit(tau, d)
-        if not p.reliable:
+        # an implausible fit is still scored (same rule as select_terms): the base model
+        # of a room coupled to its neighbours is implausible at the true lag (the exchange
+        # sits in c, b_o alone gives a rise ~85 K) and must not lose to a wrong lag
+        if not p.reliable and p.reason != "implausible":
             scores.append(math.inf)
             continue
         sse, cnt = open_loop_sse(p, q, data)
@@ -247,7 +249,7 @@ DEAD_PRE_MIN = 30.0  # pre-start detrending window
 DEAD_CYCLES = 6  # median over the last cycles
 DEAD_MIN_CYCLES = 3
 DEAD_MAX_MIN = 480.0
-ON_U = 0.5
+ON_U = 0.5  # a dead-time cycle starts at u >= 0.5 (heating thresholds: rtm_core.estimate)
 
 
 def measured_dead_time(ring: FineRing) -> float | None:
@@ -260,6 +262,9 @@ def measured_dead_time(ring: FineRing) -> float | None:
     interpolation would anticipate the next step) indoor values of those 30 minutes and
     the start row, extrapolated. The scan stops at a missing or excluded reading, at a
     window opening or after 480 minutes; a cycle without a +0.1 K rise is not counted.
+
+    Not used by the estimator yet: a cross-check of ``d`` for diagnostics, unused until
+    the facade (spec §3.4, Phase 3) exposes it there.
     """
     n = len(ring)
     step = ring.step_minutes
