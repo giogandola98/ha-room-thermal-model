@@ -8,6 +8,8 @@ after a pure transport delay ``d`` (spec §3.1)::
 - :func:`rtm_core.lag.lowpass` (re-exported here): ``q`` on the 5-minute grid.
 - :func:`open_loop_data` / :func:`open_loop_sse`: the 3-hour open-loop score shared by the
   lag search and model selection (:func:`rtm_core.estimate.select_model`).
+- :func:`room_rollout`: the room update of that score, also the forward simulator's
+  (:mod:`rtm_core.simulate`), so that both are one implementation of the dynamics.
 - :func:`search_lag`: ``(τ_h, d)`` on a small grid per emitter type, scored by the 3-hour
   open-loop error over the ring's heating windows (spec §3.2).
 - :func:`measured_dead_time`: per-cycle time to the first +0.1 K (cross-check / prior).
@@ -135,18 +137,76 @@ def open_loop_data(
     )
 
 
+def room_terms(p: ZoneParams) -> tuple[float, float, float]:
+    """``(k_n, s, a1)`` as they drive the dynamics: a coefficient whose term is not in
+    ``p.terms`` is 0 (the :class:`ZoneParams` invariant; a retained ``k_n`` of a dead
+    neighbour never enters a prediction)."""
+    k_n = p.k_n if "neighbor" in p.terms else 0.0
+    s = p.s if "solar" in p.terms else 0.0
+    a1 = p.a1 if "cold_gain" in p.terms else 0.0
+    return k_n, s, a1
+
+
+def room_rollout(
+    p: ZoneParams,
+    T0: np.ndarray | float,
+    q: np.ndarray,
+    out: np.ndarray,
+    nb: np.ndarray | None,
+    sun: np.ndarray | None,
+    step_min: float,
+    floor_c: float | None = None,
+) -> np.ndarray:
+    """Room temperature after each row, from ``T0``: the room dynamics of the open-loop
+    score (:func:`open_loop_sse`) and of the forward simulator (:mod:`rtm_core.simulate`)
+    with the neighbour mean given (measured, or frozen).
+
+    Exact exponential update of
+    ``dT/dt = (a + a1·(T_ref − T_out))·q − b_o·(T − T_out) − k_n·(T − T_nb) + c + s·I_sun``
+    (only the terms in ``p.terms``, :func:`room_terms`) with the inputs held over each
+    row. ``q`` / ``out`` / ``nb`` / ``sun`` are ``(runs, rows)`` (or ``(rows,)`` for one
+    run, then ``T0`` is a scalar); ``nb`` / ``sun`` may be ``None`` only when their term
+    is not used. ``floor_c``: the room is held at or above it (setback floor). Returns
+    ``(runs, rows)`` (``(rows,)`` for one run).
+    """
+    q = np.asarray(q, dtype=float)
+    one = q.ndim == 1
+    q2 = q[None, :] if one else q
+    out2 = np.asarray(out, dtype=float).reshape(q2.shape)
+    k_n, s, a1 = room_terms(p)
+    zero = np.zeros_like(q2)
+    nb2 = np.asarray(nb, dtype=float).reshape(q2.shape) if k_n > 0 else zero
+    sun2 = np.asarray(sun, dtype=float).reshape(q2.shape) if s > 0 else zero
+    T = np.array(T0, dtype=float).reshape(-1).copy()
+    dt = step_min / 60.0
+    loss = p.b_o + k_n
+    decay = math.exp(-loss * dt)
+    res = np.empty_like(q2)
+    for j in range(q2.shape[1]):
+        o = out2[:, j]
+        drive = (p.a + a1 * (COLD_REF_C - o)) * q2[:, j] + p.c + s * sun2[:, j]
+        if loss > 0:
+            teq = (p.b_o * o + k_n * nb2[:, j] + drive) / loss
+            T = teq + (T - teq) * decay
+        else:
+            T = T + (drive - p.b_o * (T - o)) * dt
+        if floor_c is not None:
+            T = np.maximum(T, floor_c)
+        res[:, j] = T
+    return res[0] if one else res
+
+
 def open_loop_sse(
     p: ZoneParams, q: np.ndarray, data: OpenLoopData, starts: np.ndarray | None = None
 ) -> tuple[float, int]:
     """Open-loop simulation from the measured ``T`` at each start over ``data.h_rows`` rows.
 
-    Room state ``T`` advances row by row with the exact exponential update of
-    ``dT/dt = (a + a1·(T_ref − T_out))·q − b_o·(T − T_out) − k_n·(T − T_nb) + c + s·I_sun``
-    (only the terms in ``p.terms``), inputs held over each row (``q`` = the emitter state
-    of the row, the measured-effort :func:`lowpass`; measured outdoor, neighbour, sun).
-    Returns ``(sum of squared errors, number of points)`` against the measured ``T`` at
-    rows ``start+1 .. start+h_rows``. Runs with a non-finite needed value are skipped.
-    ``starts`` defaults to ``data.starts``.
+    Room state ``T`` advances row by row with :func:`room_rollout` (exact exponential
+    update, inputs held over each row: ``q`` = the emitter state of the row, the
+    measured-effort :func:`lowpass`; measured outdoor, neighbour, sun; only the terms in
+    ``p.terms``). Returns ``(sum of squared errors, number of points)`` against the
+    measured ``T`` at rows ``start+1 .. start+h_rows``. Runs with a non-finite needed
+    value are skipped. ``starts`` defaults to ``data.starts``.
     """
     starts = data.starts if starts is None else starts
     h_rows = data.h_rows
@@ -154,31 +214,19 @@ def open_loop_sse(
         return 0.0, 0
     t, out = data.t, data.out
     idx = starts[:, None] + np.arange(h_rows + 1)[None, :]
-    T = t[starts].copy()
-    dt = data.step_min / 60.0
-    k_n = p.k_n if "neighbor" in p.terms else 0.0
-    s = p.s if "solar" in p.terms else 0.0
-    a1 = p.a1 if "cold_gain" in p.terms else 0.0
-    loss = p.b_o + k_n
-    decay = math.exp(-loss * dt)
+    k_n, s, _ = room_terms(p)
     zero = np.zeros_like(out)
     nb_a = data.nb if (data.nb is not None and k_n > 0) else zero
     sun_a = data.sun if (data.sun is not None and s > 0) else zero
     ok = np.isfinite(t[idx]).all(axis=1)
     for arr in (q, out, nb_a, sun_a):
         ok &= np.isfinite(arr[idx[:, :-1]]).all(axis=1)
-    idx, T = idx[ok], T[ok]
+    idx = idx[ok]
+    rows = idx[:, :-1]
+    T = room_rollout(p, t[idx[:, 0]], q[rows], out[rows], nb_a[rows], sun_a[rows], data.step_min)
     sse = 0.0
     for j in range(h_rows):
-        r = idx[:, j]
-        o = out[r]
-        drive = (p.a + a1 * (COLD_REF_C - o)) * q[r] + p.c + s * sun_a[r]
-        if loss > 0:
-            teq = (p.b_o * o + k_n * nb_a[r] + drive) / loss
-            T = teq + (T - teq) * decay
-        else:
-            T = T + (drive - p.b_o * (T - o)) * dt
-        sse += float(((T - t[idx[:, j + 1]]) ** 2).sum())
+        sse += float(((T[:, j] - t[idx[:, j + 1]]) ** 2).sum())
     return sse, int(ok.sum()) * h_rows
 
 

@@ -18,10 +18,10 @@ TAINT_TAUS = 3.0  # after an unknown input the state is unknown for this many ti
 _BLOCK = 64
 
 
-def _first_order(v: np.ndarray, alpha: float) -> np.ndarray:
-    """``s_k = s_{k−1} + α·(v_k − s_{k−1})`` from ``s_{−1} = v_0``, vectorised in blocks of
-    64 rows (a small lower-triangular matrix product per block, a short loop over the
-    blocks for the carried state)."""
+def _first_order(v: np.ndarray, alpha: float, s0: float | None = None) -> np.ndarray:
+    """``s_k = s_{k−1} + α·(v_k − s_{k−1})`` from ``s_{−1} = s0`` (default ``v_0``),
+    vectorised in blocks of 64 rows (a small lower-triangular matrix product per block, a
+    short loop over the blocks for the carried state)."""
     m = len(v)
     beta = 1.0 - alpha
     nb = -(-m // _BLOCK)
@@ -34,14 +34,21 @@ def _first_order(v: np.ndarray, alpha: float) -> np.ndarray:
     C = V @ L.T  # C[b, i] = Σ_{j≤i} α β^{i−j} v_{bB+j}
     P = beta ** (i + 1.0)
     S = np.empty(nb)
-    state = float(v[0])
+    state = float(v[0]) if s0 is None else float(s0)
     for b in range(nb):
         S[b] = state
         state = P[-1] * state + C[b, -1]
     return (C + S[:, None] * P[None, :]).reshape(-1)[:m]
 
 
-def lowpass(u: np.ndarray, tau_min: float, d_rows: int, step_min: float = 5.0) -> np.ndarray:
+def lowpass(
+    u: np.ndarray,
+    tau_min: float,
+    d_rows: int,
+    step_min: float = 5.0,
+    *,
+    q0: float | None = None,
+) -> np.ndarray:
     """Emitter state ``q`` on the row grid of ``u`` (one value per row, NaN = unknown).
 
     - ``tau_min`` ≤ 0: no lag, ``q = u``. Otherwise the exact discretisation of the
@@ -53,6 +60,11 @@ def lowpass(u: np.ndarray, tau_min: float, d_rows: int, step_min: float = 5.0) -
       known input, and the first ``ceil(3·τ/step)`` rows are NaN for the same reason.
     - ``d_rows`` > 0 shifts the result by that many rows (transport delay); the first
       ``d_rows`` rows are NaN (input before the start is unknown).
+    - ``q0`` (forward simulation, :mod:`rtm_core.simulate`): the state is known at the
+      start. The filter starts from ``q0`` instead of the first input, the start is not
+      tainted, and the first ``d_rows`` rows of the delayed result are ``q0`` (the input
+      still in transit is taken as the steady input of state ``q0``). Unknown inputs are
+      handled as above.
     """
     u = np.asarray(u, dtype=float)
     if u.ndim != 1:
@@ -70,12 +82,13 @@ def lowpass(u: np.ndarray, tau_min: float, d_rows: int, step_min: float = 5.0) -
         if known.any():
             # unknown rows do not update the state: filter the known rows only, then mark
             # the first ``taint`` known rows after an unknown one (or the start) unknown
-            q[known] = _first_order(u[known], alpha)
+            q[known] = _first_order(u[known], alpha, q0)
             idx = np.arange(n)
-            last_unknown = np.maximum.accumulate(np.where(known, -1, idx))
+            start = -1 if q0 is None else -(taint + 1)  # a known start is not tainted
+            last_unknown = np.maximum.accumulate(np.where(known, start, idx))
             q[idx - last_unknown <= taint] = np.nan
     if d_rows:
-        out = np.full(n, np.nan)
+        out = np.full(n, np.nan if q0 is None else float(q0))
         if d_rows < n:
             out[d_rows:] = q[: n - d_rows]
         return out
