@@ -38,6 +38,9 @@ class Sample:
     is the climate target temperature at this instant (None when the climate has no
     ``temperature`` attribute); it lets the model detect a thermostatic valve throttling
     as "the room is close below its current setpoint" instead of "close to a run's top".
+    ``neighbor_c`` is the mean temperature of the rooms next to this one (None when no
+    neighbour sensor is configured or one of them has no value): the model learns how
+    much heat the room exchanges with them instead of only with the outdoor air.
     """
 
     ts: datetime
@@ -46,6 +49,7 @@ class Sample:
     effort: float | None
     excluded: bool = False
     setpoint_c: float | None = None
+    neighbor_c: float | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,8 @@ class ThermalParameters:
     gains_k_per_h: float  # c
     dead_time_minutes: float  # d
     reliable: bool = True  # False: implausible fit (no preheat, parameters not shown)
+    # share of the losses going to the neighbouring rooms instead of outdoors (0..1)
+    neighbor_weight: float = 0.0
 
     @property
     def time_constant_hours(self) -> float:

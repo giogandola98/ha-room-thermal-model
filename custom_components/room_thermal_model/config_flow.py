@@ -31,6 +31,8 @@ from .const import (
     CONF_HISTORY_DAYS,
     CONF_LEAD_QUANTILE,
     CONF_MAX_SENSOR_AGE_MINUTES,
+    CONF_NEIGHBOR_SENSORS,
+    CONF_OUTDOOR_MODE,
     CONF_OUTDOOR_SENSOR,
     CONF_PREHEAT_PRESET,
     CONF_ROOM_SENSOR,
@@ -45,6 +47,7 @@ from .const import (
     DEFAULT_HISTORY_DAYS,
     DEFAULT_LEAD_QUANTILE,
     DEFAULT_MAX_SENSOR_AGE_MINUTES,
+    DEFAULT_OUTDOOR_MODE,
     DEFAULT_PREHEAT_PRESET,
     DEFAULT_TARGET_MODE,
     DEFAULT_TARGET_TEMPERATURE,
@@ -58,6 +61,7 @@ from .const import (
     LEAD_QUANTILE_MIN,
     MAX_SENSOR_AGE_MAX,
     MAX_SENSOR_AGE_MIN,
+    OUTDOOR_MODES,
     PRESET_SUGGESTIONS,
     TARGET_MODE_CLIMATE,
     TARGET_MODE_CLIMATE_PRESET,
@@ -77,6 +81,7 @@ OPTIONAL_INPUTS = (
     CONF_OUTDOOR_SENSOR,
     CONF_WEATHER,
     CONF_ARRIVAL_SENSOR,
+    CONF_NEIGHBOR_SENSORS,
 )
 
 
@@ -136,12 +141,28 @@ def _input_fields(include_climate: bool) -> dict[Any, Any]:
                 EntitySelectorConfig(domain="sensor", device_class="temperature")
             ),
             vol.Optional(CONF_WEATHER): EntitySelector(EntitySelectorConfig(domain="weather")),
+            vol.Optional(CONF_OUTDOOR_MODE, default=DEFAULT_OUTDOOR_MODE): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(OUTDOOR_MODES),
+                    translation_key=CONF_OUTDOOR_MODE,
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(CONF_NEIGHBOR_SENSORS): EntitySelector(
+                EntitySelectorConfig(domain="sensor", device_class="temperature", multiple=True)
+            ),
             vol.Optional(CONF_ARRIVAL_SENSOR): EntitySelector(
                 EntitySelectorConfig(domain="sensor", device_class="timestamp")
             ),
         }
     )
     return fields
+
+
+def _outdoor_mode(user_input: dict[str, Any]) -> dict[str, Any]:
+    """The outdoor mode, stored only when it is not the default."""
+    mode = user_input.get(CONF_OUTDOOR_MODE) or DEFAULT_OUTDOOR_MODE
+    return {} if mode == DEFAULT_OUTDOOR_MODE else {CONF_OUTDOOR_MODE: mode}
 
 
 def _clean(user_input: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
@@ -168,6 +189,7 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_ZONE_NAME: name,
                     CONF_CLIMATE: user_input[CONF_CLIMATE],
                     **_clean(user_input, OPTIONAL_INPUTS),
+                    **_outdoor_mode(user_input),
                 }
                 options = {
                     CONF_TARGET_MODE: user_input.get(CONF_TARGET_MODE, DEFAULT_TARGET_MODE),
@@ -205,6 +227,7 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_ZONE_NAME: name,
                     CONF_CLIMATE: entry.data[CONF_CLIMATE],
                     **_clean(user_input, OPTIONAL_INPUTS),
+                    **_outdoor_mode(user_input),
                 }
                 return self.async_update_reload_and_abort(entry, title=name, data=data)
         schema = vol.Schema(_input_fields(include_climate=False))

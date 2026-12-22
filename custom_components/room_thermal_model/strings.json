@@ -12,6 +12,8 @@
           "heat_source_entity": "Heat source",
           "outdoor_temperature_sensor": "Outdoor temperature sensor",
           "weather_entity": "Weather entity",
+          "outdoor_mode": "Outdoor temperature source",
+          "neighbor_temperature_sensors": "Neighbouring room sensors",
           "arrival_sensor": "Arrival time sensor",
           "target_mode": "Target temperature",
           "target_temperature": "Fixed target",
@@ -26,6 +28,8 @@
           "heat_source_entity": "Optional. Entity that is on while the boiler / heat pump really produces heat (e.g. a boiler 'heating active' binary sensor, or the burner power: > 0 = on). The thermostat often reports heating while the boiler is idle; with this set, heating counts only while the heat source is on.",
           "outdoor_temperature_sensor": "Optional. Current outdoor temperature (history is used for learning).",
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
+          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. Changing it replaces the learnt data with the recorder history.",
+          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
           "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Home Return Predictor): enables the preheat start and preheat now entities.",
           "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
           "target_temperature": "Target used in fixed mode (also the fallback when the thermostat has no set temperature).",
@@ -43,6 +47,8 @@
           "heat_source_entity": "Heat source",
           "outdoor_temperature_sensor": "Outdoor temperature sensor",
           "weather_entity": "Weather entity",
+          "outdoor_mode": "Outdoor temperature source",
+          "neighbor_temperature_sensors": "Neighbouring room sensors",
           "arrival_sensor": "Arrival time sensor"
         },
         "data_description": {
@@ -52,6 +58,8 @@
           "heat_source_entity": "Optional. Entity that is on while the boiler / heat pump really produces heat (e.g. a boiler 'heating active' binary sensor, or the burner power: > 0 = on). The thermostat often reports heating while the boiler is idle; with this set, heating counts only while the heat source is on.",
           "outdoor_temperature_sensor": "Optional. Current outdoor temperature (history is used for learning).",
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
+          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. Changing it replaces the learnt data with the recorder history.",
+          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
           "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Home Return Predictor): enables the preheat start and preheat now entities."
         }
       }
@@ -102,6 +110,13 @@
         "climate": "Follow the thermostat target",
         "climate_preset": "Thermostat preset temperature (e.g. Versatile Thermostat comfort)",
         "entity": "Value of a sensor (e.g. the schedule's temperature at arrival)"
+      }
+    },
+    "outdoor_mode": {
+      "options": {
+        "sensor": "Outdoor sensor (weather as fallback)",
+        "weather": "Weather entity (sensor as fallback)",
+        "min": "Lower of sensor and weather"
       }
     }
   },

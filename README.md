@@ -24,6 +24,16 @@ it to the outside (a lumped *RC* model), on a 5-minute grid:
 | `c` (K/h) | internal and solar gains |
 | dead time (min) | lag before the radiator starts warming the room |
 
+With **neighbouring room sensors** the zone also exchanges heat with the rooms next to
+it: `T_outdoor` becomes the environment temperature `(1 − w) · T_outdoor + w · T_neighbours`
+(`w` = share of the losses that go to the neighbours, `b` = total loss rate). A room colder
+than its neighbours is warmed by them; without this term the model sees it as an
+extremely well insulated room (a time constant of hundreds of hours). `w` is chosen
+among 0, 0.1 … 0.9 by the 4-hour forecast error with the neighbours frozen at their
+temperature at the start of each forecast, which is also how the preheat, coast and hold
+cost predictions treat them (their future temperature is unknown). A larger `w` must
+lower that error by 2 %, otherwise the zone stays uncoupled.
+
 - **Learning** uses *all* history, not only preheat sessions: periods with the heater off
   teach heat loss, periods with it on teach heating power. A weighted least-squares fit
   drops sustained anomalies such as an open window (residuals far outside the usual
@@ -97,6 +107,8 @@ Settings → Devices & services → Add integration → **Room Thermal Model**.
 | Heat source | no | on while the boiler / heat pump really produces heat (binary sensor, switch, or a numeric sensor such as the burner power: > 0 = on). Recommended with a central boiler: thermostats often report `heating` while the boiler is idle. Heating counts only while it is on |
 | Outdoor temperature sensor | no | current value and history |
 | Weather entity | no | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
+| Outdoor temperature source | no | `sensor` (default: the sensor, the weather as fallback), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high in the afternoon (never too low), which makes the room look far better insulated than it is: use `min` or `weather` then. Changing it replaces the learnt data with the recorder history, so that all of it comes from one source |
+| Neighbouring room sensors | no | temperature sensors of the adjacent rooms (all of them must have a value; their mean is used). See *How it works* |
 | Arrival sensor | no | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Home Return Predictor](https://github.com/giogandola98/ha-home-return-predictor)); enables preheat start / preheat now |
 
 Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
@@ -146,7 +158,7 @@ expect larger errors.
 | `sensor.<zone>_preheat_start` | latest time to start heating to be at the target on arrival (only with an arrival sensor). The room keeps cooling until then, so it is computed from the temperature the room will have at the start time, not the current one. When the target is unreachable it aims at 0.5 K below the max reachable temperature instead |
 | `binary_sensor.<zone>_preheat_now` | on when it is time to start heating (only with an arrival sensor). It latches: once on it stays on until the arrival, also if the room reaches the target early or the arrival sensor is unknown for one or two updates. It is released when the arrival moves more than 30 min later than the arrival it latched on (attribute `arrival_at_latch`), when the arrival stays unavailable for more than two updates before its time (someone came home), or `arrival_hold_minutes` (option, default 30) after an arrival time that passed without anybody arriving. The latch survives a restart. Attributes: `arrival`, `preheat_start`, `arrival_at_latch`, `hold_until`, `lead_minutes` |
 | `sensor.<zone>_arrival_temperature` | temperature expected at the arrival without preheating, not below the setback setpoint (only with an arrival sensor; unknown while the model is unreliable) |
-| `sensor.<zone>_time_constant`, `_heating_rate`, `_dead_time` | diagnostic: learnt parameters; **unknown while the model is unreliable** (attribute `reliable`, the raw value in `raw_value`) |
+| `sensor.<zone>_time_constant`, `_heating_rate`, `_dead_time` | diagnostic: learnt parameters; **unknown while the model is unreliable** (attribute `reliable`, the raw value in `raw_value`). With neighbouring rooms the time constant is the total one (1/b) and has the attributes `neighbor_weight`, `outdoor_time_constant_hours` and `neighbor_time_constant_hours` |
 
 When the target is unreachable, `sensor.<zone>_preheat_minutes` stays unknown with reason
 `unreachable`, while preheat start and preheat now still work as described above.
@@ -154,7 +166,8 @@ When the target is unreachable, `sensor.<zone>_preheat_minutes` stays unknown wi
 The `reason` attribute of the preheat sensors explains why there is no value: for example
 `setpoint_below_current` (target followed from the climate, whose current setpoint is
 below the room temperature: no preheat; see the setback note above),
-`unreachable` (the target is above the max reachable temperature), `no_outdoor` (the
+`unreachable` (the target is above the max reachable temperature), `no_neighbor` (the
+zone is coupled to its neighbours but none of their temperatures is known), `no_outdoor` (the
 model needs outdoor data but none is available: no sensor, no forecast and no reference
 learnt yet) or `unreliable` (the learnt parameters failed the plausibility check; the
 diagnostics show `unreliable_reason`).
@@ -208,8 +221,10 @@ interface, so it can be tested alone or replaced by another backend.
 
 ## Limitations
 
-- One thermal mass per zone: adjacent rooms heating each other and strong solar gains
-  are only captured on average.
+- One thermal mass per zone: strong solar gains are only captured on average. Adjacent
+  rooms are captured through the neighbouring room sensors, held at their current
+  temperature in predictions (they usually heat and cool with the zone, so long
+  predictions while the whole house cools are somewhat optimistic).
 - The heating effort from `hvac_action` is on/off; a real valve-opening sensor gives
   more precise results.
 - Without an outdoor source, preheat estimates cannot adapt to the weather.

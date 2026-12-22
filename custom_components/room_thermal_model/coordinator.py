@@ -333,9 +333,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         stored = await self.storage.async_load()
         model_data = stored.get("model")
         stored_inputs = stored.get("inputs")
-        inputs_changed = stored_inputs is not None and stored_inputs != sorted(
-            self.inputs.sample_entities
-        )
+        inputs_changed = stored_inputs is not None and stored_inputs != self.inputs.signature
+        # a different outdoor source makes the stored outdoor column inconsistent: the data
+        # is then replaced by the recorder history (shorter, but learnt from one source)
+        replace_history = inputs_changed and self._outdoor_changed(stored_inputs)
         if isinstance(model_data, dict) and model_data:
             try:
                 self.model = await self.hass.async_add_executor_job(
@@ -371,8 +372,22 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             # one-off merge of the recorder history after an upgrade (fills the setpoint
             # column of old data) or an input change
             self.config_entry.async_create_background_task(
-                self.hass, self.async_retrain(), f"{DOMAIN}_history_merge"
+                self.hass,
+                self.async_retrain(replace=replace_history),
+                f"{DOMAIN}_history_merge",
             )
+
+    def _outdoor_changed(self, stored_inputs: Any) -> bool:
+        """True when the outdoor mode, the weather entity or the outdoor sensor changed.
+
+        (A removed outdoor sensor is not told apart from a removed neighbour sensor: the
+        stored list has no roles. Such data is merged, not replaced.)
+        """
+        if not isinstance(stored_inputs, list):
+            return False
+        changed = set(map(str, stored_inputs)) ^ set(self.inputs.signature)
+        outdoor = {e for e in (self.inputs.outdoor_sensor, self.inputs.weather) if e}
+        return any(e in outdoor or e.startswith(("@outdoor_mode", "weather.")) for e in changed)
 
     @callback
     def _async_subscribe(self) -> None:
@@ -775,7 +790,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "model": self.snapshot,
             "last_fit": self.last_fit.isoformat() if self.last_fit else None,
             "bootstrapped": self.bootstrapped,
-            "inputs": sorted(self.inputs.sample_entities),
+            "inputs": self.inputs.signature,
             "history_merged": self.history_merged,
             "latch": self.latch.to_dict() if self.latch else None,
         }

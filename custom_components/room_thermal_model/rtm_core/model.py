@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import math
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
@@ -21,12 +22,14 @@ from .base import (
 from .cooling import CoolingEstimate, cooling_tau
 from .deadtime import DeadTimeEstimate, tangent_dead_time
 from .episodes import EpisodeRate, episode_heating_rate, learning_effort, regulation_mask
-from .fit import Dataset, FitResult, build_dataset, fit_rc
+from .fit import Dataset, FitResult, build_dataset, fit_rc, outdoor_pair
 from .forecast import mean_over, outdoor_curve, solve_duration
 from .grid import Grid, ceil_ts, dt_of, floor_ts, resample, ts_of
 from .physics import coast_temperature, equilibrium, max_reachable, preheat_minutes
 from .quality import (
     HOLDOUT_FRACTION,
+    LONG_HORIZON_MIN,
+    STRIDE_MIN,
     Correction,
     EpisodeError,
     Params,
@@ -39,6 +42,7 @@ from .quality import (
     leave_one_out,
     maturity,
     merge_errors,
+    step_temperature,
 )
 
 # v2 adds the per-sample setpoint column (grid + pending rows). v1 snapshots still load:
@@ -47,8 +51,10 @@ from .quality import (
 # v3 adds ``episode_errors`` (measured vs predicted minutes of real heat-ups, the preheat
 # correction); v2 snapshots load with an empty list (no correction until it is rebuilt
 # at the next fit from the stored grid).
-STATE_VERSION = 3
-SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3})
+# v4 adds the neighbour column (grid + pending rows) and ``neighbor_weight`` /
+# ``neighbor_ref`` (coupling with the neighbouring rooms); older snapshots load without it.
+STATE_VERSION = 4
+SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3, 4})
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 MIN_QUALITY_HOURS = 12.0  # usable data needed for a holdout evaluation
 REFIT_SECONDS = 3600.0
@@ -57,10 +63,84 @@ OUTDOOR_REF_HOURS = 24.0
 EPISODE_DISAGREEMENT = 0.3  # relative gap between fitted and episode ``a`` that triggers it
 PLAUSIBLE_MAX_RISE_K = 150.0  # full-effort equilibrium above outdoor (well-insulated: >50 K)
 NO_OUTDOOR_MEAN_C = 15.0  # no outdoor data: c absorbs b·mean(Tout); allow for it
+# Neighbour coupling: the loss term b·(T − Tout) + k·(T − Tn) is written as
+# b'·(T − Tenv) with Tenv = (1 − w)·Tout + w·Tn, w = k/(b + k): the regression keeps its
+# three parameters and w is chosen by grid search (4-h forecast, neighbours frozen).
+NEIGHBOR_WEIGHTS = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+NEIGHBOR_MIN_COVERAGE = 0.5  # share of outdoor rows that need a neighbour value
+NEIGHBOR_MIN_HOURS = 24.0  # usable rows with a neighbour value needed to learn w
+NEIGHBOR_MIN_GAIN = 0.02  # relative 4-h forecast gain needed to prefer a larger w
+NEIGHBOR_MIN_WINDOWS = 24  # 4-h forecast windows needed to score a weight
+NEIGHBOR_CURRENT_MAX_AGE_S = 3 * 3600.0  # newest neighbour value still "current"
 
 
 def _r(v: float | None, nd: int = 4) -> float | None:
     return None if v is None else round(v, nd)
+
+
+def blend_grid(grid: Grid, weight: float, require_neighbor: bool = False) -> Grid:
+    """Copy of ``grid`` whose outdoor column is the environment temperature
+    ``(1 − weight)·Tout + weight·Tn`` (None when a needed value is missing).
+
+    ``require_neighbor`` drops the outdoor value of rows without a neighbour value even
+    for ``weight`` 0, so that every candidate weight is scored on the same rows.
+    """
+    if weight <= 0.0 and not require_neighbor:
+        return grid
+    out: list[float | None] = []
+    for to, tn in zip(grid.outdoor, grid.neighbor, strict=True):
+        if to is None or tn is None:
+            out.append(None)
+        else:
+            out.append((1.0 - weight) * to + weight * tn)
+    blended = grid.copy()
+    blended.outdoor = out
+    return blended
+
+
+def held_neighbor_rmse(
+    grid: Grid,
+    res: FitResult,
+    weight: float,
+    bad: list[bool],
+    effort: list[float | None],
+    horizon_min: float = LONG_HORIZON_MIN,
+) -> tuple[float | None, int]:
+    """Open-loop RMSE ``horizon_min`` ahead with the neighbours frozen at the window start.
+
+    The environment is ``(1 − weight)·Tout + weight·Tn[k0]``; windows with a bad row, an
+    unknown learning effort or a missing outdoor/neighbour value are skipped.
+    """
+    step = grid.step_minutes
+    h = int(round(horizon_min / step))
+    stride = max(1, int(round(STRIDE_MIN / step)))
+    dt_h = step / 60.0
+    ind, out, nb = grid.indoor, grid.outdoor, grid.neighbor
+    n = len(ind)
+    se = 0.0
+    cnt = 0
+    k = res.d_steps
+    while k + h < n:
+        tn = nb[k]
+        t = ind[k]
+        ok = tn is not None and t is not None and not any(bad[k : k + h + 1])
+        if ok:
+            assert t is not None and tn is not None
+            for j in range(k, k + h):
+                u = effort[j - res.d_steps]
+                to = outdoor_pair(out[j], out[j + 1])
+                if u is None or to is None:
+                    ok = False
+                    break
+                env = (1.0 - weight) * to + weight * tn
+                t = step_temperature(t, u, env, res.a, res.b, res.c, dt_h)
+            if ok:
+                obs = ind[k + h]
+                assert obs is not None
+                se += (t - obs) ** 2
+                cnt += 1
+        k += stride if ok else 1
+    return (math.sqrt(se / cnt) if cnt else None), cnt
 
 
 @dataclass
@@ -111,6 +191,7 @@ class RCThermalModel(ThermalModel):
         self._last_sample_ts: float | None = None
         self._params: dict[str, Any] | None = None
         self._outdoor_ref: float | None = None
+        self._neighbor_ref: float | None = None
         self._quality: dict[str, Any] | None = None
         self._last_fit_ts: float | None = None
         self._data_end_at_fit: float | None = None
@@ -287,8 +368,10 @@ class RCThermalModel(ThermalModel):
         now_ts = ts_of(now)
         self._last_fit_ts = now_ts
         # fit runs in an executor while samples keep arriving: work on a snapshot
-        grid = self._grid.snapshot()
-        self._data_end_at_fit = grid.end_ts
+        raw_grid = self._grid.snapshot()
+        self._data_end_at_fit = raw_grid.end_ts
+        weight, weight_search = self._neighbor_weight(raw_grid, now_ts)
+        grid = blend_grid(raw_grid, weight)
         out = self._fit_grid(grid, now_ts)
         if out is None:
             rows = len(build_dataset(grid, cfg, now_ts, skip=regulation_mask(grid)))
@@ -328,8 +411,10 @@ class RCThermalModel(ThermalModel):
             "d_minutes": res.d_steps * step,
             "use_outdoor": ds.use_outdoor,
             "reliable": reliable,
+            "neighbor_weight": weight,
         }
-        self._outdoor_ref = self._recent_outdoor()
+        self._outdoor_ref = self._recent_mean(self._grid.outdoor)
+        self._neighbor_ref = self._recent_mean(self._grid.neighbor)
         rmse = evaluation.rmse if evaluation else None
         base = evaluation.baseline_rmse if evaluation else None
         # real heat-ups: measured vs predicted (final parameters) -> preheat correction
@@ -368,6 +453,12 @@ class RCThermalModel(ThermalModel):
             "mode": "outdoor" if ds.use_outdoor else "no_outdoor",
             **self._fit_dict(res),
             "time_constant_h": round(1.0 / res.b, 3),
+            "neighbor_weight": weight,
+            "neighbor_search": weight_search,
+            "outdoor_time_constant_h": (
+                round(1.0 / (res.b * (1.0 - weight)), 3) if weight < 1.0 else None
+            ),
+            "neighbor_coupling_per_h": round(res.b * weight, 5),
             "fallbacks": fallbacks,
             "reliable": reliable,
             "unreliable_reason": unreliable_reason,
@@ -445,10 +536,71 @@ class RCThermalModel(ThermalModel):
         }
         return d
 
-    def _recent_outdoor(self) -> float | None:
+    def _neighbor_weight(self, grid: Grid, now_ts: float) -> tuple[float, dict[str, float]]:
+        """Weight of the neighbouring rooms in the environment temperature (0 = none).
+
+        Every candidate weight is fitted on the rows that have both an outdoor and a
+        neighbour value (dead time of the weight-0 fit) and scored by its open-loop
+        ``LONG_HORIZON_MIN`` forecast error on the same data, with the neighbours held at
+        their temperature at the start of each window (as the preheat and coast
+        predictions do: the future neighbour temperatures are unknown). A one-step
+        residual, or a forecast with the observed neighbours, rewards a strong coupling
+        that follows the neighbours but drifts once they change. A larger weight must
+        lower the error by ``NEIGHBOR_MIN_GAIN`` to be preferred.
+        """
+        cfg = self.config
+        both = sum(
+            1
+            for i, o, n in zip(grid.indoor, grid.outdoor, grid.neighbor, strict=True)
+            if i is not None and o is not None and n is not None
+        )
+        indoor = sum(1 for i in grid.indoor if i is not None)
+        hours = both * cfg.step_minutes / 60.0
+        # the main fit must run in outdoor mode (≥ half of the rows with an outdoor value)
+        if both < NEIGHBOR_MIN_COVERAGE * indoor or hours < NEIGHBOR_MIN_HOURS:
+            return 0.0, {}
+        regulation = regulation_mask(grid)
+        effort = learning_effort(grid, regulation)
+        bad = bad_rows(grid, cfg.max_step_delta_k)
+        scores: dict[float, float] = {}
+        d_fixed: list[int] | None = None
+        for w in NEIGHBOR_WEIGHTS:
+            blended = blend_grid(grid, w, require_neighbor=True)
+            ds = build_dataset(blended, cfg, now_ts, use_outdoor=True, skip=regulation)
+            res = fit_rc(ds, effort, cfg, d_candidates=d_fixed)
+            if res is None or "b" in res.projected:
+                continue
+            if d_fixed is None:
+                d_fixed = [res.d_steps]
+            rmse, windows = held_neighbor_rmse(grid, res, w, bad, effort)
+            if rmse is not None and windows >= NEIGHBOR_MIN_WINDOWS:
+                scores[w] = rmse
+        if 0.0 not in scores:
+            return 0.0, {}
+        lowest = min(scores.values())
+        best = min(w for w, s in scores.items() if s <= lowest * (1.0 + NEIGHBOR_MIN_GAIN))
+        if scores[best] > scores[0.0] * (1.0 - NEIGHBOR_MIN_GAIN):
+            best = 0.0
+        return best, {f"{w:.1f}": round(s, 4) for w, s in scores.items()}
+
+    def _recent_mean(self, column: list[float | None]) -> float | None:
         n = int(OUTDOOR_REF_HOURS * 60 / self.config.step_minutes)
-        vals = [v for v in self._grid.outdoor[-n:] if v is not None]
+        vals = [v for v in column[-n:] if v is not None]
         return sum(vals) / len(vals) if vals else None
+
+    def _current_neighbor(self) -> float | None:
+        """Newest neighbour temperature (pending samples, else the grid), else the 24-h mean."""
+        latest = self._last_sample_ts
+        for t, s in reversed(self._pending):
+            if s.neighbor_c is not None:
+                if latest is None or latest - t <= NEIGHBOR_CURRENT_MAX_AGE_S:
+                    return s.neighbor_c
+                break
+        n = int(NEIGHBOR_CURRENT_MAX_AGE_S / self._step_s)
+        for v in reversed(self._grid.neighbor[-n:]):
+            if v is not None:
+                return v
+        return self._neighbor_ref
 
     # -- queries ------------------------------------------------------------------------
     def parameters(self) -> ThermalParameters | None:
@@ -456,7 +608,12 @@ class RCThermalModel(ThermalModel):
         if p is None:
             return None
         return ThermalParameters(
-            p["a"], p["b"], p["c"], p["d_minutes"], bool(p.get("reliable", True))
+            p["a"],
+            p["b"],
+            p["c"],
+            p["d_minutes"],
+            bool(p.get("reliable", True)),
+            float(p.get("neighbor_weight", 0.0)),
         )
 
     def last_fit_summary(self) -> dict[str, Any]:
@@ -466,11 +623,27 @@ class RCThermalModel(ThermalModel):
     def _outdoor_function(
         self, now: datetime, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
     ) -> tuple[Any, str]:
-        """(minutes → mean outdoor, source) or (None, reason)."""
+        """(minutes → mean environment temperature, source) or (None, reason).
+
+        With a neighbour weight ``w`` the environment is ``(1 − w)·outdoor + w·Tn``, the
+        neighbouring rooms held at their current temperature.
+        """
         p = self._params
         assert p is not None
         if not p["use_outdoor"]:
             return (lambda _m: 0.0), "not_used"
+        outdoor_for, source = self._pure_outdoor_function(now, outdoor_c, forecast)
+        w = float(p.get("neighbor_weight", 0.0))
+        if outdoor_for is None or w <= 0.0:
+            return outdoor_for, source
+        tn = self._current_neighbor()
+        if tn is None:
+            return None, "no_neighbor"
+        return (lambda m: (1.0 - w) * outdoor_for(m) + w * tn), source
+
+    def _pure_outdoor_function(
+        self, now: datetime, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
+    ) -> tuple[Any, str]:
         pts = outdoor_curve(forecast, now, outdoor_c)
         if forecast and pts:
             source = "forecast"
@@ -515,8 +688,13 @@ class RCThermalModel(ThermalModel):
             reason["status"] = "unreliable"
             reason["unreliable_reason"] = self._summary.get("unreliable_reason")
             return PreheatEstimate(None, False, target_c, start_c, None, None, reason)
+        w = float(p.get("neighbor_weight", 0.0))
+        tn = self._current_neighbor() if w > 0.0 else None
+        if w > 0.0:
+            reason["neighbor_weight"] = w
+            reason["neighbor_c"] = tn
         if outdoor_for is None:
-            reason["status"] = "no_outdoor"
+            reason["status"] = source if source == "no_neighbor" else "no_outdoor"
             return PreheatEstimate(None, False, target_c, start_c, None, None, reason)
 
         def minutes_for(tout: float) -> float | None:
@@ -543,7 +721,11 @@ class RCThermalModel(ThermalModel):
             reachable=minutes is not None,
             target_c=target_c,
             start_c=start_c,
-            outdoor_used_c=tout_eff if p["use_outdoor"] else None,
+            outdoor_used_c=(
+                (tout_eff - w * tn) / (1.0 - w)
+                if p["use_outdoor"] and tn is not None and w < 1.0
+                else (tout_eff if p["use_outdoor"] else None)
+            ),
             max_reachable_c=max_reachable(t_inf, max_c),
             reason=reason,
         )
@@ -577,6 +759,12 @@ class RCThermalModel(ThermalModel):
             tout = outdoor_c if outdoor_c is not None else self._outdoor_ref
             if tout is None:
                 return None
+            w = float(p.get("neighbor_weight", 0.0))
+            if w > 0.0:
+                tn = self._current_neighbor()
+                if tn is None:
+                    return None
+                tout = (1.0 - w) * tout + w * tn
         else:
             tout = 0.0
         loss = max(0.0, p["b"] * (target_c - tout) - p["c"])
@@ -610,12 +798,13 @@ class RCThermalModel(ThermalModel):
             "config": asdict(self.config),
             "grid": self._grid.to_dict(),
             "pending": [
-                [t, s.indoor_c, s.outdoor_c, s.effort, int(s.excluded), s.setpoint_c]
+                [t, s.indoor_c, s.outdoor_c, s.effort, int(s.excluded), s.setpoint_c, s.neighbor_c]
                 for t, s in self._pending
             ],
             "last_sample_ts": self._last_sample_ts,
             "params": dict(self._params) if self._params else None,
             "outdoor_ref": self._outdoor_ref,
+            "neighbor_ref": self._neighbor_ref,
             "quality": dict(self._quality) if self._quality else None,
             "last_fit_ts": self._last_fit_ts,
             "data_end_at_fit": self._data_end_at_fit,
@@ -637,8 +826,10 @@ class RCThermalModel(ThermalModel):
                 "d_minutes": float(params["d_minutes"]),
                 "use_outdoor": bool(params["use_outdoor"]),
                 "reliable": bool(params.get("reliable", True)),
+                "neighbor_weight": float(params.get("neighbor_weight", 0.0)),
             }
         model._outdoor_ref = data.get("outdoor_ref")
+        model._neighbor_ref = data.get("neighbor_ref")
         model._quality = data.get("quality")
         model._last_fit_ts = data.get("last_fit_ts")
         model._data_end_at_fit = data.get("data_end_at_fit")
@@ -660,9 +851,11 @@ class RCThermalModel(ThermalModel):
             except (KeyError, ValueError, TypeError):
                 model._grid = Grid(config.step_minutes)
             for row in data.get("pending", []):
-                # v1 rows have no setpoint (5 fields); v2 rows carry it as the 6th.
+                # v1 rows have no setpoint (5 fields); v2 rows carry it as the 6th, v4
+                # rows the neighbour temperature as the 7th.
                 t, ind, out, eff, exc = row[:5]
                 sp = row[5] if len(row) > 5 else None
-                model._pending.append((t, Sample(dt_of(t), ind, out, eff, bool(exc), sp)))
+                nb = row[6] if len(row) > 6 else None
+                model._pending.append((t, Sample(dt_of(t), ind, out, eff, bool(exc), sp, nb)))
         model._trim()
         return model

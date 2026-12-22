@@ -12,6 +12,8 @@
           "heat_source_entity": "Fonte di calore",
           "outdoor_temperature_sensor": "Sensore temperatura esterna",
           "weather_entity": "Entità meteo",
+          "outdoor_mode": "Fonte della temperatura esterna",
+          "neighbor_temperature_sensors": "Sensori delle stanze vicine",
           "arrival_sensor": "Sensore orario di arrivo",
           "target_mode": "Temperatura obiettivo",
           "target_temperature": "Obiettivo fisso",
@@ -26,6 +28,8 @@
           "heat_source_entity": "Facoltativo. Entità accesa mentre la caldaia / pompa di calore produce davvero calore (es. il sensore binario 'riscaldamento attivo' della caldaia, o la potenza del bruciatore: > 0 = acceso). Il termostato spesso segnala riscaldamento a caldaia ferma; con questa entità il riscaldamento conta solo a fonte accesa.",
           "outdoor_temperature_sensor": "Facoltativo. Temperatura esterna attuale (lo storico viene usato per l'apprendimento).",
           "weather_entity": "Facoltativo. Previsione per la finestra di preriscaldamento (oraria, altrimenti due volte al giorno, altrimenti giornaliera) e temperatura esterna quando manca il sensore esterno.",
+          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Cambiandola i dati appresi vengono sostituiti dallo storico del recorder.",
+          "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale.",
           "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Home Return Predictor): abilita le entità inizio preriscaldamento e preriscalda ora.",
           "target_mode": "Usa un obiettivo fisso o segui la temperatura impostata sul termostato.",
           "target_temperature": "Obiettivo in modalità fissa (anche il ripiego quando il termostato non ha una temperatura impostata).",
@@ -43,6 +47,8 @@
           "heat_source_entity": "Fonte di calore",
           "outdoor_temperature_sensor": "Sensore temperatura esterna",
           "weather_entity": "Entità meteo",
+          "outdoor_mode": "Fonte della temperatura esterna",
+          "neighbor_temperature_sensors": "Sensori delle stanze vicine",
           "arrival_sensor": "Sensore orario di arrivo"
         },
         "data_description": {
@@ -52,6 +58,8 @@
           "heat_source_entity": "Facoltativo. Entità accesa mentre la caldaia / pompa di calore produce davvero calore (es. il sensore binario 'riscaldamento attivo' della caldaia, o la potenza del bruciatore: > 0 = acceso). Il termostato spesso segnala riscaldamento a caldaia ferma; con questa entità il riscaldamento conta solo a fonte accesa.",
           "outdoor_temperature_sensor": "Facoltativo. Temperatura esterna attuale (lo storico viene usato per l'apprendimento).",
           "weather_entity": "Facoltativo. Previsione per la finestra di preriscaldamento (oraria, altrimenti due volte al giorno, altrimenti giornaliera) e temperatura esterna quando manca il sensore esterno.",
+          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Cambiandola i dati appresi vengono sostituiti dallo storico del recorder.",
+          "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale.",
           "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Home Return Predictor): abilita le entità inizio preriscaldamento e preriscalda ora."
         }
       }
@@ -102,6 +110,13 @@
         "climate": "Segui l'obiettivo del termostato",
         "climate_preset": "Temperatura di un preset del termostato (es. comfort di Versatile Thermostat)",
         "entity": "Valore di un sensore (es. temperatura della fascia oraria all'arrivo)"
+      }
+    },
+    "outdoor_mode": {
+      "options": {
+        "sensor": "Sensore esterno (meteo come riserva)",
+        "weather": "Entità meteo (sensore come riserva)",
+        "min": "Il più basso tra sensore e meteo"
       }
     }
   },

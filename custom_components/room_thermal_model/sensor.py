@@ -307,6 +307,23 @@ class TimeConstantSensor(RTMParameterSensor):
         assert self.zone is not None and self.zone.parameters is not None
         return self.zone.parameters.time_constant_hours
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Plus the coupling with the neighbouring rooms, when learnt."""
+        attrs = super().extra_state_attributes
+        zone = self.zone
+        if zone is None or zone.parameters is None:
+            return attrs
+        p = zone.parameters
+        if p.neighbor_weight > 0.0:
+            attrs["neighbor_weight"] = _round(p.neighbor_weight)
+            loss_out = p.loss_rate_per_h * (1.0 - p.neighbor_weight)
+            attrs["outdoor_time_constant_hours"] = _round(1.0 / loss_out) if loss_out > 0 else None
+            attrs["neighbor_time_constant_hours"] = _round(
+                1.0 / (p.loss_rate_per_h * p.neighbor_weight)
+            )
+        return attrs
+
 
 class HeatingRateSensor(RTMParameterSensor):
     """Heating gain a (K/h at full effort)."""
