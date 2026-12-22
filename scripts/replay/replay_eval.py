@@ -40,9 +40,16 @@ MODELS: dict[str, Callable[[dict[str, Any]], Any]] = {"v0.5": _v05}  # "v1" adde
 
 
 def load_state(path: str) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    return data["data"]["model"] if "data" in data else data["model"]
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        state = data["data"]["model"] if "data" in data else data["model"]
+        if not isinstance(state, dict) or "grid" not in state or "config" not in state:
+            raise KeyError("model")
+    except (OSError, ValueError, KeyError, TypeError):
+        print(f"error: {path} is not a diagnostics dump with a stored model", file=sys.stderr)
+        sys.exit(2)
+    return state
 
 
 def evaluate(restore: Callable[[dict[str, Any]], Any], state: dict[str, Any]) -> dict[str, Any]:

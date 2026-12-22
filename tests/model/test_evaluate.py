@@ -51,6 +51,8 @@ def test_open_loop_rejects_fractional_horizons():
     ring = ring_from(generate(radiator_room(seed=1), days=3))
     with pytest.raises(ValueError, match="horizon"):
         open_loop_errors(lambda k, n: None, ring, horizons_h=(1.5,))
+    with pytest.raises(ValueError, match="horizon"):
+        open_loop_errors(lambda k, n: None, ring, horizons_h=(True,))
     assert ("coast", 2) in open_loop_errors(lambda k, n: None, ring, horizons_h=(2.0,))
 
 
@@ -124,3 +126,57 @@ def test_evaluate_model_protocols(protocol):
     assert res["protocol"] == protocol and res["n"] > 0 and res["mae"] < 60
     with pytest.raises(ValueError):
         evaluate_model(lambda: RCThermalModel(ModelConfig()), run, "other")  # type: ignore[arg-type]
+
+
+def test_heatup_targets_skips_runs_with_excluded_rows():
+    ring = _ring(46, [(20, 29)], 0.25, setpoint=20.0)
+    assert len(heatup_targets(ring)) == 1
+    ring.excluded[22] = True
+    assert heatup_targets(ring) == []
+
+
+class _SpyModel:
+    """Delegates to the v0.5 model and records what it was trained on / asked about."""
+
+    log: list[tuple[list[float], list[float]]] = []
+
+    def __init__(self):
+        from baseline_v05 import ModelConfig, RCThermalModel
+
+        self._m = RCThermalModel(ModelConfig())
+        self.train: list[float] = []
+        self.asked: list[float] = []
+        _SpyModel.log.append((self.train, self.asked))
+
+    def load_history(self, samples, replace=False):
+        samples = list(samples)
+        self.train += [s.ts.timestamp() for s in samples]
+        self._m.load_history(samples, replace=replace)
+
+    def fit(self, now):
+        return self._m.fit(now)
+
+    def preheat(self, now, *args, **kw):
+        self.asked.append(now.timestamp())
+        return self._m.preheat(now, *args, **kw)
+
+
+def test_block_protocol_never_trains_inside_the_predicted_block():
+    from rtm_core.evaluate import BLOCK_DAYS, evaluate_model
+
+    run = generate(radiator_room(seed=1), days=24)
+    t0 = ring_from(run).start_ts
+    length = BLOCK_DAYS * 86400.0
+    _SpyModel.log = []
+    res = evaluate_model(_SpyModel, run, "block")
+    assert res["n"] > 0 and len(_SpyModel.log) >= 3
+    for train, asked in _SpyModel.log:
+        assert asked
+        for t in asked:
+            lo = t0 + ((t - t0) // length) * length
+            assert not any(lo <= x < lo + length for x in train)
+        # data on both sides of the held-out block (except at the run's edges)
+        assert train
+    assert any(
+        min(train) < min(asked) and max(train) > max(asked) for train, asked in _SpyModel.log
+    )

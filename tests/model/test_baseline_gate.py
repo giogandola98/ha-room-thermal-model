@@ -2,7 +2,8 @@
 
 ``pytest tests/model/test_baseline_gate.py --update-baseline`` rewrites
 ``baseline_v05.json``; without the flag the numbers must match the committed file (1 %).
-Synthetic data only.
+Synthetic data only. Regenerate the baseline only with the reason stated in the commit
+message: changes to synthetic.py, grid.py or ModelConfig move the v0.5 numbers.
 """
 
 from __future__ import annotations
