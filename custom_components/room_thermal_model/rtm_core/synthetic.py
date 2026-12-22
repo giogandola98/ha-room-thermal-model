@@ -16,6 +16,13 @@ exactly minute by minute::
   ``burner_period_minutes`` while "heating" is reported;
 - sensor readings with Gaussian noise (σ≈0.05 K) and 0.1 K quantisation;
 - outdoor temperature: daily sinusoid + weather fronts (smooth level changes);
+- optional emitter lag (``emitter_tau_minutes`` > 0): the delayed effort feeds a
+  first-order emitter state ``q`` (radiator/slab afterglow) instead of acting directly;
+- optional neighbouring rooms (``neighbor_c`` set): their mean temperature follows its own
+  daily + multi-day cycle and is reported on every sample (``neighbor_c``); the room
+  exchanges ``k_n·(T − T_nb)`` with them (``k_n`` = 0: sensor only, no physical coupling);
+- optional constant heat signal (``forced_effort``): the thermostat is bypassed and the
+  reported and delivered effort stay at that value (a run without heating contrast);
 - disturbances: unflagged window openings (1–3 K drop in 10–20 min by default), missing data
   (no samples for 30–150 min), single-sample glitches, short "excluded" periods.
 
@@ -62,6 +69,11 @@ class RoomSpec:
     burner_duty: float = 1.0  # share of each burner cycle the boiler really fires
     burner_period_minutes: int = 10
     heat_source_off_days: tuple[tuple[float, float], ...] = ()
+    k_n: float = 0.0  # 1/h, exchange with the neighbouring rooms
+    neighbor_c: float | None = None  # mean neighbour temperature; None = no neighbour sensor
+    neighbor_amp: float = 1.5  # K, amplitude of the neighbour cycles
+    emitter_tau_minutes: float = 0.0  # first-order emitter lag after the dead time
+    forced_effort: float | None = None  # constant reported = delivered effort (no thermostat)
     seed: int = 1
 
     @property
@@ -160,6 +172,24 @@ class OutdoorProfile:
         return self.mean + level + self.amp * math.sin(2 * math.pi * (hour - 9.0) / 24.0)
 
 
+class NeighborProfile:
+    """Mean temperature of the neighbouring rooms: a daily cycle (their own schedule, phase
+    shifted against the outdoor one) plus a slow multi-day swing."""
+
+    def __init__(self, spec: RoomSpec) -> None:
+        rng = random.Random(spec.seed * 104729 + 3)
+        self.mean = spec.neighbor_c if spec.neighbor_c is not None else 0.0
+        self.amp = spec.neighbor_amp
+        self.phase_h = rng.uniform(0.0, 24.0)
+        self.period_min = rng.uniform(2.5, 4.5) * 1440
+        self.phase2 = rng.uniform(0.0, 2 * math.pi)
+
+    def __call__(self, t_min: float) -> float:
+        day = math.sin(2 * math.pi * (t_min / 60.0 - self.phase_h) / 24.0)
+        slow = math.sin(2 * math.pi * t_min / self.period_min + self.phase2)
+        return self.mean + self.amp * (day + 0.8 * slow)
+
+
 @dataclass
 class SyntheticRun:
     spec: RoomSpec
@@ -171,6 +201,7 @@ class SyntheticRun:
     setpoint: list[float]  # per minute (climate target used by the regulation)
     outdoor_profile: OutdoorProfile
     windows: list[tuple[datetime, float]] = field(default_factory=list)  # (start, drop K)
+    neighbor: list[float] = field(default_factory=list)  # per minute (true), [] = none
 
     def minute(self, ts: datetime) -> int:
         return int((ts - self.start).total_seconds() // 60)
@@ -251,6 +282,13 @@ def generate(
     win_left = 0
     win_rate = 0.0
     q = spec.quantum
+    neighbor = NeighborProfile(spec) if spec.neighbor_c is not None else None
+    nb_list: list[float] = []
+    emitter = 0.0
+    em_alpha = (
+        1.0 - math.exp(-1.0 / spec.emitter_tau_minutes) if spec.emitter_tau_minutes > 0 else 1.0
+    )
+    decay_n = math.exp(-(spec.b + spec.k_n) / 60.0)
     for m in range(n):
         ts = start + timedelta(minutes=m)
         tout = outdoor(m)
@@ -259,7 +297,9 @@ def generate(
             heating = True
         elif temp > sp + spec.hysteresis_k:
             heating = False
-        if spec.trv_band_k > 0:
+        if spec.forced_effort is not None:
+            reported = u = spec.forced_effort
+        elif spec.trv_band_k > 0:
             # the thermostat reports heating below the setpoint, the valve throttles
             reported = 1.0 if temp < sp else 0.0
             u = min(1.0, max(0.0, (sp - temp) / spec.trv_band_k)) if reported else 0.0
@@ -277,6 +317,9 @@ def generate(
         true_temp.append(temp)
         out_list.append(tout)
         sp_list.append(sp)
+        tnb = neighbor(m) if neighbor is not None else None
+        if tnb is not None:
+            nb_list.append(tnb)
         if m % sample_minutes == 0 and not gap[m]:
             meas = round((temp + rng.gauss(0.0, spec.noise_sigma)) / q) * q
             if m in glitch:
@@ -290,12 +333,20 @@ def generate(
                     None if excluded[m] else reported,
                     excluded[m],
                     setpoint_c=sp,
+                    neighbor_c=None if tnb is None else round(tnb + rng.gauss(0.0, 0.05), 1),
                 )
             )
         # advance one minute
         u_del = u_hist[m - d] if m >= d else 0.0
-        teq = tout + (spec.a * u_del + spec.c) / spec.b
-        temp = teq + (temp - teq) * decay
+        if spec.emitter_tau_minutes > 0:
+            emitter += em_alpha * (u_del - emitter)
+            u_del = emitter
+        if spec.k_n > 0 and tnb is not None:
+            teq = (spec.b * tout + spec.k_n * tnb + spec.a * u_del + spec.c) / (spec.b + spec.k_n)
+            temp = teq + (temp - teq) * decay_n
+        else:
+            teq = tout + (spec.a * u_del + spec.c) / spec.b
+            temp = teq + (temp - teq) * decay
         if m in window_at:
             win_left, drop = window_at[m]
             win_rate = drop / win_left
@@ -303,7 +354,7 @@ def generate(
             temp -= win_rate
             win_left -= 1
     return SyntheticRun(
-        spec, start, samples, true_temp, out_list, u_hist, sp_list, outdoor, win_list
+        spec, start, samples, true_temp, out_list, u_hist, sp_list, outdoor, win_list, nb_list
     )
 
 
@@ -381,6 +432,34 @@ def report_on_change(
             or s.ts - last_ts >= max_age
         ):
             last, last_ts = s.indoor_c, s.ts
+        out.append(replace(s, indoor_c=last))
+    return out
+
+
+def periodic_reports(
+    run: SyntheticRun | list[Sample],
+    interval_min: tuple[float, float] = (30.0, 60.0),
+    seed: int = 0,
+) -> list[Sample]:
+    """Turn a dense series into what a sensor reporting at random intervals delivers.
+
+    The sensor sends its (already quantised) reading every ``interval_min`` minutes, drawn
+    uniformly from the range for each report, whether the value moved or not; Home
+    Assistant keeps the last state, so every sample carries the last *reported* value
+    (staircase on the model grid). Samples without a reading stay without.
+    """
+    samples = run.samples if isinstance(run, SyntheticRun) else run
+    rng = random.Random(seed * 6151 + 7)
+    out: list[Sample] = []
+    last: float | None = None
+    next_ts: datetime | None = None
+    for s in samples:
+        if s.indoor_c is None:
+            out.append(s)
+            continue
+        if last is None or next_ts is None or s.ts >= next_ts:
+            last = s.indoor_c
+            next_ts = s.ts + timedelta(minutes=rng.uniform(*interval_min))
         out.append(replace(s, indoor_c=last))
     return out
 

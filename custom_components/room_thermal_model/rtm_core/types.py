@@ -30,3 +30,29 @@ class HourRow(NamedTuple):
     setpoint: float | None
     valid_min: int  # minutes of valid data inside the hour (0..60)
     flags: int
+
+
+class ZoneParams(NamedTuple):
+    """Fitted room parameters of the integral heat balance (spec §3.1), per hour.
+
+    ``a`` K/h at full settled output, ``b_o`` / ``k_n`` 1/h losses to outdoors / to the
+    neighbours, ``c`` K/h constant gains (clipped to ±0.5), ``s`` solar gain per unit of
+    the solar index, ``a1`` cold-gain coefficient (1/h per unit of ``q·(T_ref − T_out)``),
+    ``tau_h_min`` / ``d_min`` the emitter lag the windows were built with. ``terms`` are
+    the optional terms that were fitted. ``reliable`` gates publication; ``reason`` says why
+    not (``"too_few_windows"``, ``"no_heating_contrast"``, ``"implausible"``). The values
+    are returned anyway for diagnostics. ``n_windows`` = windows used by the fit.
+    """
+
+    a: float
+    b_o: float
+    k_n: float
+    c: float
+    s: float
+    a1: float
+    tau_h_min: float
+    d_min: int
+    terms: tuple[str, ...]
+    reliable: bool
+    reason: str | None
+    n_windows: int = 0

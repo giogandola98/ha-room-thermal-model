@@ -5,16 +5,27 @@
 - :func:`throttle_mask`: rows whose reported effort is not the heat delivered (valve
   throttling near the setpoint), derived from :func:`rtm_core.episodes.learning_effort`.
 - :func:`glitch_mask`: isolated indoor jumps that revert within two rows.
+- :func:`windows_from_ring` / :func:`windows_from_archive`: integral heat-balance windows
+  (spec §3.2) for :func:`rtm_core.estimate.fit_zone`; :func:`archive_weights`.
 """
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
+import numpy as np
+
 from .episodes import learning_effort
 from .ring import FineRing
+from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
 
 GLITCH_JUMP_K = 1.5  # an isolated jump larger than this between consecutive rows is a glitch
 MAX_INTERP_HOURS = 3.0  # longest plateau bridged by the change-point interpolation
 GLITCH_MAX_ROWS = 2  # ...if the value is back within GLITCH_JUMP_K of the baseline by then
+COLD_REF_C = 20.0  # T_ref of the cold-gain term a1·q·(T_ref − T_out) (spec §3.1)
+ARCHIVE_HALF_LIFE_D = 60.0  # archive weight max(floor, 0.5^(age / half-life))
+ARCHIVE_WEIGHT_FLOOR = 0.15
+ARCHIVE_DROP_FLAGS = F_EXCLUDED | F_WINDOW | F_GLITCH | F_THROTTLE
 
 
 def interpolate_steps(
@@ -91,3 +102,180 @@ def glitch_mask(
                     mask[i] = True
                 break
     return mask
+
+
+class Windows(NamedTuple):
+    """Integral heat-balance windows, one entry per window (all arrays the same length).
+
+    For a window ``[t, t + H]`` the room equation integrates to (spec §3.2)::
+
+        y = T(t+H) − T(t) = a·Iq − b_o·Iout − k_n·Inb + c·hours + s·Isun + a1·Iq_cold
+
+    - ``Iq`` = ∫q, ``Iout`` = ∫(T − T_out), ``Inb`` = ∫(T − T_nb), ``Isun`` = ∫I_sun,
+      ``Iq_cold`` = ∫q·(T_ref − T_out) with ``T_ref`` = :data:`COLD_REF_C` (the optional
+      weather-compensation term ``a1``), all in hours × unit;
+    - ``hours`` = H, ``w`` = weight, ``ts`` = window start (UTC epoch s).
+
+    ``Inb`` / ``Isun`` are NaN where the neighbour mean / solar index is unknown: such a
+    window is only dropped when the fit uses that term.
+    """
+
+    y: np.ndarray
+    Iq: np.ndarray
+    Iout: np.ndarray
+    Inb: np.ndarray
+    Isun: np.ndarray
+    Iq_cold: np.ndarray
+    hours: np.ndarray
+    w: np.ndarray
+    ts: np.ndarray
+
+
+def _as_float(col: list[float | None] | np.ndarray | None, n: int) -> np.ndarray:
+    if col is None:
+        return np.full(n, np.nan)
+    arr = np.array([np.nan if v is None else v for v in col], dtype=float)
+    if arr.shape != (n,):
+        raise ValueError(f"column has {arr.shape} values, expected ({n},)")
+    return arr
+
+
+def _csum(x: np.ndarray) -> np.ndarray:
+    return np.concatenate(([0.0], np.cumsum(x, dtype=float)))
+
+
+def windows_from_ring(
+    ring: FineRing,
+    q: np.ndarray,
+    out: np.ndarray,
+    nb: np.ndarray | None,
+    sun: np.ndarray | None,
+    h_rows: int = 12,
+    stride: int = 3,
+) -> Windows:
+    """Windows of ``h_rows`` rows every ``stride`` rows over the fine ring (weight 1).
+
+    ``q`` is the emitter state per row (:func:`rtm_core.emitter.lowpass` of the delivered
+    heat, NaN = unknown), ``out`` the outdoor temperature to use, ``nb`` the neighbour
+    mean and ``sun`` the solar index per row (``None`` = not available → NaN columns).
+
+    Indoor values are the change-point-interpolated staircase (:func:`interpolate_steps`).
+    The window starting at row ``k`` uses the points ``k .. k+H`` (temperatures, trapezoid
+    rule) and the intervals ``k .. k+H−1`` (``q``, sun, flags; row values are interval
+    means). It is dropped when a point has no indoor/outdoor value or is excluded or a
+    glitch, or an interval is excluded, a window opening, a glitch, throttling
+    (:func:`throttle_mask`) or has an unknown ``q``.
+    """
+    n = len(ring)
+    q = np.asarray(q, dtype=float)
+    out = np.asarray(out, dtype=float)
+    if q.shape != (n,) or out.shape != (n,):
+        raise ValueError("windows_from_ring: q and out must have one value per ring row")
+    nb_a = _as_float(nb, n)
+    sun_a = _as_float(sun, n)
+    empty = np.empty(0)
+    if n <= h_rows or ring.start_ts is None:
+        return Windows(*([empty] * 9))
+    step_h = ring.step_minutes / 60.0
+    max_rows = int(round(MAX_INTERP_HOURS * 60.0 / ring.step_minutes))
+    t = _as_float(interpolate_steps(ring.indoor, ring.excluded, max_rows, GLITCH_JUMP_K), n)
+    excluded = np.array(ring.excluded, dtype=bool)
+    glitch = np.array(glitch_mask(ring.indoor), dtype=bool)
+    point_bad = np.isnan(t) | np.isnan(out) | excluded | glitch
+    interval_bad = (
+        point_bad
+        | np.array(ring.window, dtype=bool)
+        | np.array(throttle_mask(ring), dtype=bool)
+        | np.isnan(q)
+    )
+    ks = np.arange(0, n - h_rows, stride)
+    c_pt, c_iv = _csum(point_bad), _csum(interval_bad)
+    ok = (c_pt[ks + h_rows + 1] - c_pt[ks] == 0) & (c_iv[ks + h_rows] - c_iv[ks] == 0)
+    ks = ks[ok]
+    ke = ks + h_rows
+
+    def trapz(x: np.ndarray) -> np.ndarray:
+        """∫ over the points k..k+H (trapezoid), NaN where a point is NaN."""
+        c, c_nan = _csum(np.nan_to_num(x)), _csum(np.isnan(x))
+        val = (c[ke + 1] - c[ks] - 0.5 * (np.nan_to_num(x[ks]) + np.nan_to_num(x[ke]))) * step_h
+        return np.where(c_nan[ke + 1] - c_nan[ks] > 0, np.nan, val)
+
+    def left(x: np.ndarray) -> np.ndarray:
+        """∫ over the intervals k..k+H−1 (row values are interval means)."""
+        c, c_nan = _csum(np.nan_to_num(x)), _csum(np.isnan(x))
+        return np.where(c_nan[ke] - c_nan[ks] > 0, np.nan, (c[ke] - c[ks]) * step_h)
+
+    hours = np.full(len(ks), h_rows * step_h)
+    return Windows(
+        y=t[ke] - t[ks],
+        Iq=left(q),
+        Iout=trapz(t - out),
+        Inb=trapz(t - nb_a),
+        Isun=left(sun_a),
+        Iq_cold=left(q * (COLD_REF_C - out)),
+        hours=hours,
+        w=np.ones(len(ks)),
+        ts=ring.start_ts + ks * ring.step_s,
+    )
+
+
+def archive_weights(ts: np.ndarray, valid_min: np.ndarray) -> np.ndarray:
+    """Weight of each archive row: ``max(0.15, 0.5^(age / 60 d)) · valid_min / 60``.
+
+    ``age`` is measured from the newest row (``ts`` in UTC epoch seconds).
+    """
+    ts = np.asarray(ts, dtype=float)
+    if ts.size == 0:
+        return np.empty(0)
+    age_d = (ts.max() - ts) / 86400.0
+    decay = np.maximum(ARCHIVE_WEIGHT_FLOOR, 0.5 ** (age_d / ARCHIVE_HALF_LIFE_D))
+    return decay * np.clip(np.asarray(valid_min, dtype=float) / 60.0, 0.0, 1.0)
+
+
+def windows_from_archive(
+    cols: dict[str, np.ndarray],
+    out: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
+) -> Windows:
+    """One window per archive hour (``H`` = 1 h, ``y = t_end − t_start``).
+
+    ``cols`` is :meth:`HourlyArchive.columns`; ``out`` the outdoor column to use (default:
+    ``out_sensor``, falling back to ``out_weather`` where the sensor is missing);
+    ``weights`` per row (default: :func:`archive_weights`, computed over all rows before
+    filtering). Hour means stand in for the integrals (``Iout = t_mean − out``,
+    ``Iq = q_mean``, ``Iq_cold = q_mean·(T_ref − out)``, …).
+
+    Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH`` / ``F_THROTTLE``, rows with no
+    valid minutes and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor /
+    ``q_mean`` are dropped; a missing neighbour mean or sun index stays NaN.
+    """
+    ts = np.asarray(cols["ts"])
+    if out is None:
+        out = np.where(np.isfinite(cols["out_sensor"]), cols["out_sensor"], cols["out_weather"])
+    out = np.asarray(out, dtype=float)
+    if weights is None:
+        weights = archive_weights(ts, cols["valid_min"])
+    weights = np.asarray(weights, dtype=float)
+    t0, t1, tm, qm = cols["t_start"], cols["t_end"], cols["t_mean"], cols["q_mean"]
+    keep = (
+        ((cols["flags"] & ARCHIVE_DROP_FLAGS) == 0)
+        & (cols["valid_min"] > 0)
+        & np.isfinite(t0)
+        & np.isfinite(t1)
+        & np.isfinite(tm)
+        & np.isfinite(out)
+        & np.isfinite(qm)
+        & (weights > 0)
+    )
+    tm_k, out_k, q_k = tm[keep], out[keep], qm[keep]
+    return Windows(
+        y=t1[keep] - t0[keep],
+        Iq=q_k.copy(),
+        Iout=tm_k - out_k,
+        Inb=tm_k - cols["nb_mean"][keep],
+        Isun=cols["sun"][keep].astype(float),
+        Iq_cold=q_k * (COLD_REF_C - out_k),
+        hours=np.ones(len(q_k)),
+        w=weights[keep],
+        ts=ts[keep].astype(float),
+    )
