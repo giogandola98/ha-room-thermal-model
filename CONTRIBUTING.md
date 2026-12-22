@@ -81,7 +81,7 @@ Test fixtures must be synthetic; no real personal data.
 
 ## AI-assisted contributions
 
-AI tools are welcome, with disclosure and the same quality bar: see the [AI policy](AI_POLICY.md).
+AI tools are allowed for small, non-invasive changes that are tested on a real setup with logs attached to the pull request: see the [AI policy](AI_POLICY.md).
 
 ## Licence
 
