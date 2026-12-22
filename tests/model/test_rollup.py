@@ -199,3 +199,29 @@ def test_ring_from_dict_rejects_out_of_range_window_rows():
     for bad in (6, -1):
         with pytest.raises(ValueError):
             FineRing.from_dict({**d, "window_rows": [bad]})
+
+
+def test_ring_to_dict_omits_empty_optional_columns() -> None:
+    ring = make_ring(EPOCH, 12)
+    ring.weather = [None] * 12
+    ring.window = [False] * 12
+    data = ring.to_dict()
+    assert "weather_c100" not in data
+    assert "window_rows" not in data
+    back = FineRing.from_dict(data)
+    assert back.weather == [None] * 12
+    assert back.window == [False] * 12
+    assert back.indoor == pytest.approx(ring.indoor, abs=0.01)
+
+
+def test_ring_to_dict_keeps_populated_optional_columns() -> None:
+    ring = make_ring(EPOCH, 12)
+    ring.weather = [None] * 12
+    ring.weather[3] = 7.25
+    ring.window[5] = True
+    data = ring.to_dict()
+    assert data["weather_c100"][3] == 725
+    assert data["window_rows"] == [5]
+    back = FineRing.from_dict(data)
+    assert back.weather[3] == pytest.approx(7.25)
+    assert back.window[5] is True

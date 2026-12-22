@@ -261,7 +261,7 @@ class FineRing:
     # -- compact JSON form ------------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
         """Integer-scaled columns: °C × 100, effort × 1000, excluded as row indices."""
-        return {
+        out: dict[str, Any] = {
             "step_minutes": self.step_minutes,
             "start_ts": self.start_ts,
             "indoor_c100": [None if v is None else round(v * 100) for v in self.indoor],
@@ -270,9 +270,13 @@ class FineRing:
             "excluded_rows": [i for i, ex in enumerate(self.excluded) if ex],
             "setpoint_c100": [None if v is None else round(v * 100) for v in self.setpoint],
             "neighbor_c100": [None if v is None else round(v * 100) for v in self.neighbor],
-            "weather_c100": [None if v is None else round(v * 100) for v in self.weather],
-            "window_rows": [i for i, w in enumerate(self.window) if w],
         }
+        # Optional columns are omitted when empty so existing stores do not grow with all-null data.
+        if any(v is not None for v in self.weather):
+            out["weather_c100"] = [None if v is None else round(v * 100) for v in self.weather]
+        if any(self.window):
+            out["window_rows"] = [i for i, w in enumerate(self.window) if w]
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FineRing:

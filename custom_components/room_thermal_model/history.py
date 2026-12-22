@@ -253,7 +253,12 @@ async def _async_statistics(
             types,
         )
     except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
-        _LOGGER.warning("Could not read %s statistics for %s: %s", what, inputs.climate, err)
+        _LOGGER.warning(
+            "Could not read %s statistics for %s: %s",
+            what,
+            inputs.room_sensor or inputs.climate,
+            err,
+        )
         return {}
 
 

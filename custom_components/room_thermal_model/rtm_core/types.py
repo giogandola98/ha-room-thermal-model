@@ -8,7 +8,7 @@ from typing import NamedTuple
 F_THROTTLE = 1  # valve/burner throttling suspected during the hour
 F_WINDOW = 2  # window-open episode inside the hour
 F_EXCLUDED = 4  # user-excluded period inside the hour
-F_GLITCH = 8  # sensor glitch removed inside the hour
+F_GLITCH = 8  # suspected sensor glitch inside the hour (rows kept in the means)
 F_BACKFILL = 16  # row rebuilt from recorder history, not observed live
 F_LEGACY = 32  # row migrated from a pre-v1 store
 
