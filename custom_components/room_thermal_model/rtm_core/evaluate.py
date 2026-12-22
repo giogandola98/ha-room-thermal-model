@@ -10,13 +10,24 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from .base import ModelConfig, Sample, ThermalModel
+from .episodes import (  # noqa: F401  (re-exported: the one heat-up rule)
+    EFFORT_ON,
+    MAX_PAUSE_ROWS,
+    MIN_IDLE_ROWS,
+    MIN_RISE_K,
+    TARGET_MARGIN_K,
+    TOP_LOOKAHEAD_ROWS,
+    HeatUp,
+    _heat_runs,
+    _heating,
+    detect_heatups,
+)
 from .ring import Grid, dt_of, resample
 from .simulate import crossing
 from .types import Plan, ZoneParams
@@ -24,81 +35,13 @@ from .types import Plan, ZoneParams
 if TYPE_CHECKING:
     from .synthetic import SyntheticRun
 
-EFFORT_ON = 0.5  # effort above this counts as heating
-MIN_IDLE_ROWS = 12  # idle rows needed before a heat-up (1 h at 5 min)
-MAX_PAUSE_ROWS = 3  # heating pauses up to this long are merged into one heat-up
-MIN_RISE_K = 0.8  # the heat-up must lift the room at least this much
-TARGET_MARGIN_K = 0.3  # target = min(setpoint max, top) - margin
-TOP_LOOKAHEAD_ROWS = 6  # indoor keeps rising a little after the effort stops
 WARMUP_DAYS = 8.0  # rolling protocol: data the model has before the first scored heat-up
 BLOCK_DAYS = 3.0  # block protocol: length of the held-out block
 REFIT_DAYS = 4.0  # rolling protocol: refit interval (fits dominate the test runtime)
 LATE_MIN = 30.0  # "late" = predicted this many minutes too early/late (actual - pred > this)
 
 
-@dataclass(frozen=True)
-class HeatUp:
-    k0: int  # first heating row
-    target_c: float
-    actual_min: float  # minutes from the start of row k0 until indoor reaches target_c
-    t0_c: float  # indoor temperature at row k0
-
-
-def _heating(ring: Grid, k: int) -> bool:
-    e = ring.effort[k]
-    return e is not None and e > EFFORT_ON
-
-
-def _heat_runs(ring: Grid) -> list[tuple[int, int]]:
-    """(first, last) heating rows of each run, pauses of <= MAX_PAUSE_ROWS merged."""
-    runs: list[list[int]] = []
-    for k in range(len(ring)):
-        if not _heating(ring, k):
-            continue
-        if runs and k - runs[-1][1] - 1 <= MAX_PAUSE_ROWS:
-            runs[-1][1] = k
-        else:
-            runs.append([k, k])
-    return [(a, b) for a, b in runs]
-
-
-def heatup_targets(ring: Grid) -> list[HeatUp]:
-    """Heat-ups with their reference target and the real time taken to reach it.
-
-    A heat-up starts at effort > 0.5 after at least ``MIN_IDLE_ROWS`` idle rows, rises the
-    room by >= 0.8 K, and the target is ``min(setpoint_max, top) - 0.3`` (``top`` = highest
-    indoor value during and shortly after the heating run). Heat-ups whose target is never
-    reached, or with gaps in the indoor data, are skipped.
-    """
-    out: list[HeatUp] = []
-    n = len(ring)
-    prev_end = -1  # rows before the ring count as idle only as far as they exist
-    for first, last in _heat_runs(ring):
-        idle_before = first - prev_end - 1
-        prev_end = last
-        if idle_before < MIN_IDLE_ROWS or first == 0:
-            continue
-        end = min(n - 1, last + TOP_LOOKAHEAD_ROWS)
-        window = ring.indoor[first : end + 1]
-        if any(v is None for v in window) or any(ring.excluded[first : end + 1]):
-            continue
-        vals: list[float] = [v for v in window if v is not None]
-        t0, top = vals[0], max(vals)
-        if top - t0 < MIN_RISE_K:
-            continue
-        sps = [s for s in ring.setpoint[first : end + 1] if s is not None]
-        ref = min(max(sps), top) if sps else top
-        target = ref - TARGET_MARGIN_K
-        if target <= t0:
-            continue
-        for j in range(1, len(vals)):
-            if vals[j] >= target:
-                frac = (target - vals[j - 1]) / (vals[j] - vals[j - 1])
-                minutes = (j - 1 + frac) * ring.step_minutes
-                if minutes > 0:
-                    out.append(HeatUp(first, target, minutes, t0))
-                break
-    return out
+heatup_targets = detect_heatups  # the metrics use the episode log's heat-up rule
 
 
 def summarize(pred_min: Sequence[float | None], actual_min: Sequence[float]) -> dict[str, Any]:

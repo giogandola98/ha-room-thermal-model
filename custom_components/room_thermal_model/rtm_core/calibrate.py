@@ -21,12 +21,13 @@ import math
 from dataclasses import dataclass
 
 from .episodes import EpisodeLog
+from .features import ARCHIVE_HALF_LIFE_D, ARCHIVE_WEIGHT_FLOOR
 
 LAST_EPISODES = 60
 PRIOR_RATIOS = (0.85, 0.95, 1.0, 1.1, 1.25)
 PRIOR_WEIGHT = 5.0  # the prior sample counts as this many fresh episodes
-HALF_LIFE_DAYS = 60.0
-MIN_RECENCY_WEIGHT = 0.15
+HALF_LIFE_DAYS = ARCHIVE_HALF_LIFE_D  # recency weight of the archive (spec §3)
+MIN_RECENCY_WEIGHT = ARCHIVE_WEIGHT_FLOOR
 MIN_MULT = 0.7
 MAX_MULT = 2.0
 _DAY_S = 86400.0

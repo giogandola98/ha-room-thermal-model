@@ -34,11 +34,11 @@ looks like "heating with no effect".
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-from .ring import Grid
+from .ring import FineRing, Grid
 
 ON_EFFORT = 0.5
 PLATEAU_TOLERANCE_K = 0.1
@@ -316,8 +316,8 @@ class Episode(NamedTuple):
     def to_list(self) -> list[Any]:
         return [
             self.ts,
-            _round(self.actual_min, 1),
-            _round(self.predicted_min, 1),
+            _round(self.actual_min, 2),
+            _round(self.predicted_min, 2),
             _round(self.t0_c, 2),
             _round(self.target_c, 2),
             _round(self.out_c, 2),
@@ -336,6 +336,12 @@ class Episode(NamedTuple):
             raise ValueError("episode ts")
         if scen is not None and not isinstance(scen, str):
             raise ValueError("episode scenario")
+        if isinstance(legacy, bool):
+            flag = legacy
+        elif isinstance(legacy, int) and legacy in (0, 1):
+            flag = bool(legacy)
+        else:  # "0" would be truthy: a broken row, never a guess
+            raise ValueError("episode legacy flag")
         return cls(
             int(ts),
             float(act),
@@ -345,7 +351,7 @@ class Episode(NamedTuple):
             _opt_float(out),
             scen,
             _opt_float(duty),
-            bool(legacy),
+            flag,
         )
 
 
@@ -409,3 +415,119 @@ class EpisodeLog:
             except (ValueError, TypeError, OverflowError):
                 continue
         return log
+
+
+# ----- heat-up detector (spec §3.6) ---------------------------------------------------
+EFFORT_ON = 0.5  # effort above this counts as heating
+MIN_IDLE_ROWS = 12  # idle rows needed before a heat-up (1 h at 5 min)
+MAX_PAUSE_ROWS = 3  # heating pauses up to this long are merged into one heat-up
+MIN_RISE_K = 0.8  # the heat-up must lift the room at least this much
+TARGET_MARGIN_K = 0.3  # target = min(setpoint max, top) - margin
+TOP_LOOKAHEAD_ROWS = 6  # indoor keeps rising a little after the effort stops
+
+
+@dataclass(frozen=True)
+class HeatUp:
+    k0: int  # first heating row
+    target_c: float
+    actual_min: float  # minutes from the start of row k0 until indoor reaches target_c
+    t0_c: float  # indoor temperature at row k0
+
+
+def _heating(ring: FineRing, k: int) -> bool:
+    e = ring.effort[k]
+    return e is not None and e > EFFORT_ON
+
+
+def _heat_runs(ring: FineRing) -> list[tuple[int, int]]:
+    """(first, last) heating rows of each run, pauses of <= MAX_PAUSE_ROWS merged."""
+    runs: list[list[int]] = []
+    for k in range(len(ring)):
+        if not _heating(ring, k):
+            continue
+        if runs and k - runs[-1][1] - 1 <= MAX_PAUSE_ROWS:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    return [(a, b) for a, b in runs]
+
+
+def detect_heatups(ring: FineRing) -> list[HeatUp]:
+    """Real heat-ups with their reference target and the time taken to reach it (spec
+    §3.6: off ≥ 1 h, rise ≥ 0.8 K, pauses ≤ 15 min merged; the episode log and the
+    metrics, :func:`rtm_core.evaluate.heatup_targets`, use this one rule).
+
+
+    A heat-up starts at effort > 0.5 after at least ``MIN_IDLE_ROWS`` idle rows, rises the
+    room by >= 0.8 K, and the target is ``min(setpoint_max, top) - 0.3`` (``top`` = highest
+    indoor value during and shortly after the heating run). Heat-ups whose target is never
+    reached, or with gaps in the indoor data, are skipped.
+    """
+    out: list[HeatUp] = []
+    n = len(ring)
+    prev_end = -1  # rows before the ring count as idle only as far as they exist
+    for first, last in _heat_runs(ring):
+        idle_before = first - prev_end - 1
+        prev_end = last
+        if idle_before < MIN_IDLE_ROWS or first == 0:
+            continue
+        end = min(n - 1, last + TOP_LOOKAHEAD_ROWS)
+        window = ring.indoor[first : end + 1]
+        if any(v is None for v in window) or any(ring.excluded[first : end + 1]):
+            continue
+        vals: list[float] = [v for v in window if v is not None]
+        t0, top = vals[0], max(vals)
+        if top - t0 < MIN_RISE_K:
+            continue
+        sps = [s for s in ring.setpoint[first : end + 1] if s is not None]
+        ref = min(max(sps), top) if sps else top
+        target = ref - TARGET_MARGIN_K
+        if target <= t0:
+            continue
+        for j in range(1, len(vals)):
+            if vals[j] >= target:
+                frac = (target - vals[j - 1]) / (vals[j] - vals[j - 1])
+                minutes = (j - 1 + frac) * ring.step_minutes
+                if minutes > 0:
+                    out.append(HeatUp(first, target, minutes, t0))
+                break
+    return out
+
+
+def heatup_episodes(
+    ring: FineRing,
+    predict: Callable[[HeatUp], tuple[float, str | None] | None],
+    since_ts: float | None = None,
+) -> list[Episode]:
+    """Episode-log entries of the heat-ups in ``ring`` (:func:`detect_heatups`).
+
+    ``predict(heat_up)`` returns ``(minutes, scenario)``: the model's prediction for it,
+    which the caller makes with parameters fitted on data before the heat-up started
+    (spec §3.6), or ``None`` when it has none (the heat-up is skipped). Heat-ups that
+    started before ``since_ts`` are skipped (already logged). ``duty`` = mean reported
+    effort over the climb, ``out_c`` = outdoor at the start.
+    """
+    out: list[Episode] = []
+    step = ring.step_minutes
+    for up in detect_heatups(ring):
+        ts = ring.ts(up.k0)
+        if since_ts is not None and ts < since_ts:
+            continue
+        pred = predict(up)
+        if pred is None:
+            continue
+        rows = max(1, math.ceil(up.actual_min / step - 1e-9))
+        eff = [e for e in ring.effort[up.k0 : up.k0 + rows] if e is not None]
+        out.append(
+            Episode(
+                int(ts),
+                float(up.actual_min),
+                float(pred[0]),
+                up.t0_c,
+                up.target_c,
+                ring.outdoor[up.k0],
+                pred[1],
+                sum(eff) / len(eff) if eff else None,
+            )
+        )
+    return out
