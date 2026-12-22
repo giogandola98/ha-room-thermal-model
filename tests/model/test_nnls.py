@@ -93,3 +93,35 @@ def test_non_finite_raises(which, bad):
     {"X": X, "y": y, "w": w}[which][2] = bad
     with pytest.raises(ValueError):
         nnls_small(X, y, w)
+
+
+def test_seven_column_solve_on_two_years_of_hours_is_fast():
+    import time
+
+    rng = np.random.default_rng(4)
+    X = rng.normal(size=(17_520, 7))
+    theta = np.array([0.5, 0.0, 0.2, 1.0, 0.0, 0.3, -0.1])
+    y = X @ theta + rng.normal(scale=0.05, size=17_520)
+    w = rng.uniform(0.15, 1.0, size=17_520)
+    nnls_small(X, y, w, free=(6,))  # warm-up
+    best = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        est = nnls_small(X, y, w, free=(6,))
+        best = min(best, time.perf_counter() - t0)
+    assert best < 0.030
+    np.testing.assert_allclose(est, theta, atol=0.01)
+
+
+def test_gram_solution_matches_lstsq_reference():
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(500, 5)) * np.array([1.0, 10.0, 0.1, 3.0, 1.0])
+    y = X @ np.array([0.3, -0.02, 2.0, 0.0, 0.5]) + rng.normal(scale=0.1, size=500)
+    w = rng.uniform(0.1, 1.0, size=500)
+    est = nnls_small(X, y, w, free=(4,))
+    # reference: lstsq on the selected support of the weighted system
+    s = np.sqrt(w)
+    cols = np.flatnonzero(est != 0.0)
+    ref = np.linalg.lstsq(X[:, cols] * s[:, None], y * s, rcond=None)[0]
+    np.testing.assert_allclose(est[cols], ref, rtol=1e-9, atol=1e-12)
+    assert est[1] == 0.0

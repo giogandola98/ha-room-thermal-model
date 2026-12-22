@@ -23,6 +23,15 @@ def nnls_small(
     always included; infeasible (negative component) and rank-deficient subsets are skipped
     and the feasible one with the lowest weighted SSE wins. Excluded columns are exactly 0.
 
+    The weighted system is reduced once to its Gram matrix ``G = AᵀA`` and ``b = Aᵀy``
+    (``A``, ``y`` scaled by ``sqrt(w)``); each subset ``S`` is solved on ``G[S, S]`` and
+    scored by ``SSE = yᵀy − 2xᵀb + xᵀGx``, so the cost per subset does not depend on the
+    number of rows. The rank check runs on ``G[S, S]``, whose condition number is the
+    square of the columns': **callers should standardise the columns** (comparable scales)
+    or a badly scaled but full-rank subset may be skipped as rank-deficient. When every
+    subset is rank-deficient or infeasible (and no free column exists) the result is all
+    zeros.
+
     Rows must be finite: callers filter, non-finite input raises ``ValueError``.
     """
     X = np.asarray(X, dtype=float)
@@ -47,28 +56,27 @@ def nnls_small(
         raise ValueError("X or y contains non-finite values")
 
     if w is None:
-        Xw, yw = X, y
+        G, b, yy = X.T @ X, X.T @ y, float(y @ y)
     else:
-        s = np.sqrt(w)
-        Xw, yw = X * s[:, None], y * s
+        Xw = X * w[:, None]
+        G, b, yy = Xw.T @ X, Xw.T @ y, float((y * w) @ y)
 
     fixed = sorted(free_set)
     optional = [i for i in range(p) if i not in free_set]
     best = np.zeros(p)
-    best_sse = float(yw @ yw) if not fixed else np.inf
+    best_sse = yy if not fixed else np.inf
     for k in range(len(optional) + 1):
         for extra in combinations(optional, k):
             cols = sorted(fixed + list(extra))
             if not cols:
                 continue
-            A = Xw[:, cols]
-            if np.linalg.matrix_rank(A) < len(cols):
+            Gs = G[np.ix_(cols, cols)]
+            if np.linalg.matrix_rank(Gs, hermitian=True) < len(cols):
                 continue
-            sol = np.linalg.lstsq(A, yw, rcond=None)[0]
+            sol = np.linalg.solve(Gs, b[cols])
             if any(sol[j] < 0 for j, c in enumerate(cols) if c not in free_set):
                 continue
-            r = yw - A @ sol
-            sse = float(r @ r)
+            sse = yy - 2.0 * float(sol @ b[cols]) + float(sol @ Gs @ sol)
             if sse < best_sse:
                 best_sse = sse
                 best = np.zeros(p)

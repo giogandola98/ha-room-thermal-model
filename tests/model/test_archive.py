@@ -173,17 +173,15 @@ def test_from_dict_rejects_missing_or_short_columns(col):
         HourlyArchive.from_dict({k: v for k, v in d.items() if k != "ts"})
 
 
-def test_columns_cache_is_fast_and_invalidated_on_mutation():
-    import time
-
+def test_columns_are_cached_and_invalidated_on_mutation():
     a = HourlyArchive()
     a.extend(synthetic_hours(730))
     first = a.columns()
-    t0 = time.perf_counter()
     second = a.columns()
-    assert time.perf_counter() - t0 < 0.005
-    np.testing.assert_array_equal(first["ts"], second["ts"])
-    # returned arrays are read-only views of the cache: mutating them is impossible
+    # the second call returns the very same cached arrays (no rebuild)
+    assert all(second[k] is first[k] for k in first)
+    assert second is not first  # the dict itself is a fresh copy
+    # returned arrays are the cached arrays themselves, read-only: mutating them is impossible
     assert not second["t_mean"].flags.writeable
     with pytest.raises(ValueError):
         second["t_mean"][0] = 99.0
