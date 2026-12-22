@@ -30,8 +30,8 @@ import math
 from dataclasses import dataclass
 
 from .fit import outdoor_pair
-from .grid import Grid
 from .physics import preheat_minutes
+from .ring import Grid
 
 HORIZON_MIN = 60.0
 LONG_HORIZON_MIN = 240.0

@@ -134,6 +134,9 @@ def test_archive_roundtrip_and_size():
     a.extend(synthetic_hours(days=730))
     blob = json.dumps(a.to_dict())
     assert len(blob) < 1_000_000
+    compact = json.dumps(a.to_dict(), separators=(",", ":"))
+    assert len(compact) < len(blob)
+    print(f"730-day archive: {len(blob)} B default JSON, {len(compact)} B compact")
     b = HourlyArchive.from_dict(json.loads(blob))
     ca, cb = a.columns(), b.columns()
     np.testing.assert_allclose(ca["t_mean"], cb["t_mean"], atol=0.006)
@@ -153,3 +156,18 @@ def test_roundtrip_preserves_none_and_flags():
         math.isnan(c["nb_mean"][0]) and math.isnan(c["setpoint"][0]) and math.isnan(c["u_mean"][0])
     )
     assert c["flags"][0] == 5
+
+
+@pytest.mark.parametrize("col", ["t_mean", "flags", "valid_min", "sun"])
+def test_from_dict_rejects_missing_or_short_columns(col):
+    a = HourlyArchive()
+    a.extend([row(ts=3600), row(ts=7200)])
+    d = json.loads(json.dumps(a.to_dict()))
+    short = {**d, col: d[col][:1]}
+    with pytest.raises(ValueError, match=col):
+        HourlyArchive.from_dict(short)
+    missing = {k: v for k, v in d.items() if k != col}
+    with pytest.raises(ValueError, match=col):
+        HourlyArchive.from_dict(missing)
+    with pytest.raises(ValueError, match="ts"):
+        HourlyArchive.from_dict({k: v for k, v in d.items() if k != "ts"})

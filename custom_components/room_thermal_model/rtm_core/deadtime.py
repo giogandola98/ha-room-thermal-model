@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .grid import Grid
+from .ring import Grid
 
 MIN_POINTS_AFTER_EDGE = 15
 SLOPE_WINDOW = 10

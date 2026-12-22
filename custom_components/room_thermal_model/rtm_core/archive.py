@@ -17,6 +17,7 @@ Serialisation (``to_dict`` / ``from_dict``) is columnar and compact:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -55,7 +56,7 @@ class HourlyArchive:
         if old is None or row.valid_min >= old.valid_min:
             self._rows[row.ts] = row
 
-    def extend(self, rows: Any) -> None:
+    def extend(self, rows: Iterable[HourRow]) -> None:
         for r in rows:
             self.append(r)
 
@@ -114,8 +115,15 @@ class HourlyArchive:
     def from_dict(cls, d: dict[str, Any]) -> HourlyArchive:
         if d.get("version") != FORMAT_VERSION:
             raise ValueError(f"unsupported hourly archive version: {d.get('version')!r}")
-        a = cls()
+        if "ts" not in d:
+            raise ValueError("hourly archive: missing column 'ts'")
         n = len(d["ts"])
+        for c in (*_FLOAT_COLS, *_INT_COLS):
+            if c not in d:
+                raise ValueError(f"hourly archive: missing column {c!r}")
+            if len(d[c]) != n:
+                raise ValueError(f"hourly archive: column {c!r} has {len(d[c])} values, not {n}")
+        a = cls()
         ts: list[int] = []
         acc = 0
         for i, x in enumerate(d["ts"]):
@@ -134,6 +142,7 @@ class HourlyArchive:
                     vals.append(prev / k)
             cols[c] = vals
         for i in range(n):
+            # direct fill: columns validated above, ts unique by dict key; rows() sorts on read
             a._rows[ts[i]] = HourRow(
                 ts=ts[i],
                 valid_min=int(d["valid_min"][i]),

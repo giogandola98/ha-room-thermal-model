@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .grid import Grid
+from .ring import Grid
 
 MIN_SEGMENT_MINUTES = 60.0
 MIN_POINTS = 8

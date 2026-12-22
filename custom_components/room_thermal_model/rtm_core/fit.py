@@ -39,7 +39,8 @@ from operator import mul
 from typing import Any
 
 from .base import ModelConfig
-from .grid import Grid
+from .features import interpolate_steps
+from .ring import Grid
 
 A_MIN = 0.05
 B_MIN, B_MAX = 0.002, 2.0
@@ -118,40 +119,6 @@ def outdoor_pair(o0: float | None, o1: float | None) -> float | None:
     if o1 is None:
         return o0
     return 0.5 * (o0 + o1)
-
-
-def interpolate_steps(
-    indoor: list[float | None],
-    excluded: list[bool],
-    max_rows: int,
-    max_jump: float,
-) -> list[float | None]:
-    """Linear interpolation of the indoor staircase between consecutive change points.
-
-    A change point is a row whose value differs from the previous row. Between two change
-    points ``p < q`` the rows are replaced by the straight line from ``indoor[p]`` to
-    ``indoor[q]`` when the stretch has no missing/excluded row, ``q − p ≤ max_rows`` and
-    the jump is at most ``max_jump`` (a larger jump is a glitch: leaving it as a single
-    step keeps it visible to the glitch guard). Longer plateaus stay flat.
-    """
-    out = list(indoor)
-    p: int | None = None
-    prev: float | None = None
-    for k, v in enumerate(indoor):
-        if v is None or excluded[k]:
-            p = prev = None
-            continue
-        if prev is None or v != prev:
-            if p is not None and k - p <= max_rows:
-                v0 = indoor[p]
-                assert v0 is not None
-                if abs(v - v0) <= max_jump:
-                    span = k - p
-                    for i in range(p + 1, k):
-                        out[i] = v0 + (v - v0) * (i - p) / span
-            p = k
-        prev = v
-    return out
 
 
 def build_dataset(
