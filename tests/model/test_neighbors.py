@@ -167,3 +167,31 @@ def test_blend_grid():
     assert blend_grid(grid, 0.0, require_neighbor=True).outdoor == [0.0, None, None]
     assert blend_grid(grid, 0.5).outdoor == [10.0, None, None]
     assert grid.outdoor == [0.0, 10.0, None]  # the source grid is untouched
+
+
+def test_drop_outdoor_and_fill_neighbor():
+    model = _model(0.0)
+    grid = model._grid
+    cut = grid.ts(100)
+    before = sum(1 for v in grid.outdoor[:100] if v is not None)
+    cleared = model.drop_outdoor(cut, lambda ts: int(ts / 3600) % 2 == 0)
+    assert 0 < cleared < before
+    assert all(grid.outdoor[k] is None for k in range(100) if int(grid.ts(k) / 3600) % 2 == 1)
+    assert grid.outdoor[100] is not None  # rows from the cut on are untouched
+    grid.neighbor = [None] * len(grid)
+    t0 = grid.ts(0)
+    points = [(t0 - 1800.0, 18.0), (t0 + 1800.0, 20.0), (t0 + 3 * 3600.0, 21.0)]
+    filled = model.fill_neighbor(points, grid.ts(30))
+    assert filled == 6  # only the first gap (≤ 2 h) is bridged: rows 0-5
+    assert grid.neighbor[0] == pytest.approx(19.0)
+    assert grid.neighbor[6] is None
+    assert grid.neighbor[30] is None
+
+
+def test_sun_elevation():
+    from rtm_core.sun import elevation_deg
+
+    noon = datetime(2026, 6, 21, 11, 22, tzinfo=UTC).timestamp()  # solar noon at 10° E
+    assert elevation_deg(noon, 45.0, 10.0) == pytest.approx(68.4, abs=1.0)
+    midnight = datetime(2026, 12, 21, 23, 0, tzinfo=UTC).timestamp()
+    assert elevation_deg(midnight, 45.0, 10.0) < -60.0

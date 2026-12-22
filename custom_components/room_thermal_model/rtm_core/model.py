@@ -5,7 +5,7 @@ from __future__ import annotations
 import bisect
 import math
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
@@ -279,6 +279,58 @@ class RCThermalModel(ThermalModel):
     def _trim(self) -> None:
         if self._last_sample_ts is not None:
             self._grid.trim_before(self._last_sample_ts - self._history_s)
+
+    # -- input changes ------------------------------------------------------------------
+    def drop_outdoor(self, before_ts: float, keep: Callable[[float], bool]) -> int:
+        """Forget the outdoor value of rows before ``before_ts`` where ``keep(ts)`` is False.
+
+        After a change of outdoor source the rows older than the recorder history still
+        carry the old source: the integration keeps them only where both sources agree
+        (at night, a sun-warmed sensor reads like the weather). Returns the rows cleared.
+        """
+        grid = self._grid
+        if grid.start_ts is None:
+            return 0
+        cleared = 0
+        for k in range(len(grid)):
+            ts = grid.ts(k)
+            if ts >= before_ts:
+                break
+            if grid.outdoor[k] is not None and not keep(ts):
+                grid.outdoor[k] = None
+                cleared += 1
+        return cleared
+
+    def fill_neighbor(
+        self, points: Sequence[tuple[float, float]], before_ts: float, max_gap_s: float = 7200.0
+    ) -> int:
+        """Fill missing neighbour values of rows before ``before_ts`` from coarse points.
+
+        ``points`` are (epoch s, °C), e.g. hourly means of the long-term statistics, linearly
+        interpolated when at most ``max_gap_s`` apart. Rows with a value keep it. Returns
+        the rows filled.
+        """
+        grid = self._grid
+        pts = sorted(points)
+        if grid.start_ts is None or len(pts) < 2:
+            return 0
+        times = [p[0] for p in pts]
+        filled = 0
+        for k in range(len(grid)):
+            ts = grid.ts(k)
+            if ts >= before_ts:
+                break
+            if grid.neighbor[k] is not None:
+                continue
+            i = bisect.bisect_right(times, ts)
+            if i == 0 or i == len(pts):
+                continue
+            (t0, v0), (t1, v1) = pts[i - 1], pts[i]
+            if t1 - t0 > max_gap_s or t1 <= t0:
+                continue
+            grid.neighbor[k] = v0 + (v1 - v0) * (ts - t0) / (t1 - t0)
+            filled += 1
+        return filled
 
     # -- fitting ------------------------------------------------------------------------
     def fit_due(self, now: datetime) -> bool:
