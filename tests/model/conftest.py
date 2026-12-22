@@ -11,6 +11,10 @@ import pytest
 INTEGRATION_DIR = Path(__file__).resolve().parents[2] / "custom_components" / "room_thermal_model"
 if str(INTEGRATION_DIR) not in sys.path:
     sys.path.insert(0, str(INTEGRATION_DIR))
+# helpers next to the tests, and ``baseline_v05`` (frozen v0.5.0 rtm_core) as a package
+for _p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from rtm_core import ModelConfig, RCThermalModel  # noqa: E402
 from rtm_core import synthetic as syn  # noqa: E402
