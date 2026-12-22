@@ -178,7 +178,7 @@ def trajectory(
     return np.r_[float(t0_c), T]
 
 
-def _crossing(traj: np.ndarray, target_c: float) -> float | None:
+def crossing(traj: np.ndarray, target_c: float) -> float | None:
     """Minutes (linear between steps) of the first value ≥ ``target_c``."""
     hit = np.flatnonzero(traj >= target_c)
     if len(hit) == 0:
@@ -210,7 +210,7 @@ def time_to_target(
     if not all(math.isfinite(float(v)) for v in (t0_c, target_c, max_minutes)):
         return None
     traj = trajectory(p, house, t0_c, inp, plan or Plan(0.0), max_minutes, scenario)
-    hit = _crossing(traj, target_c)
+    hit = crossing(traj, target_c)
     return None if hit is None or hit > max_minutes else hit
 
 

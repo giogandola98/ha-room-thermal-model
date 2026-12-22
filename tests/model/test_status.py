@@ -84,9 +84,10 @@ def test_skill_ignores_what_was_not_scored_and_is_zero_maturity_when_nothing_was
     only_rmse = {**GOOD, "heatup_mae": None, "heatup_mean_min": None}
     assert skill(only_rmse) == 1.0
     assert skill(NOTHING) is None
-    assert maturity(8, 60.0, 3, NOTHING) == (0.0, "skill")  # data enough, nothing held out
-    assert maturity(1, 100.0, 5, NOTHING) == (0.0, "heating")  # the data comes first
-    assert maturity(8, 10.0, 5, NOTHING) == (0.0, "cooling")
+    # an unscored skill is left out of the minimum (ready gates on held-out evidence)
+    assert maturity(8, 60.0, 3, NOTHING) == (1.0, "heating")
+    assert maturity(1, 100.0, 5, NOTHING) == (0.125, "heating")
+    assert maturity(8, 30.0, 5, NOTHING) == (0.5, "cooling")
 
 
 def test_maturity_is_monotone_in_each_input():
@@ -110,6 +111,7 @@ def test_maturity_is_monotone_in_each_input():
         ({}, _p(reliable=False, reason="too_few_windows"), Status.LEARNING),
         ({}, _p(reliable=False, reason="no_heating_contrast"), Status.LEARNING),
         ({}, _p(reliable=False, reason="implausible"), Status.UNRELIABLE),
+        ({}, _p(reliable=False, reason="neighbor_lost"), Status.UNRELIABLE),
         ({"heatups": 4}, _p(), Status.PROVISIONAL),
         ({"heatups": 9, "rolling": NOTHING}, _p(), Status.PROVISIONAL),
         ({"heatups": 9, "rolling": {**GOOD, "rmse_3h": 1.0}}, _p(), Status.PROVISIONAL),
@@ -208,7 +210,8 @@ def test_rolling_origin_never_lets_the_fit_see_the_block_it_scores():
     assert seen and res["blocks"] >= 1
     cut = ring.start_ts + 2 * 86400.0
     for last_archive_ts, ring_end in seen:
-        assert last_archive_ts < ring_end  # archive rows before the block start only
+        # archive hours that ended before the block start only (ts is the hour start)
+        assert last_archive_ts + 3600.0 <= ring_end
         assert ring_end >= cut and ring_end <= ring.start_ts + len(ring) * 300.0
 
 
@@ -219,11 +222,54 @@ def test_rolling_origin_with_a_perfect_predictor_scores_zero_and_persistence_doe
         n = round(minutes / 5) + 1
         return np.array([ring_.indoor[min(k + j, len(ring_) - 1)] for j in range(n)], float)
 
-    res = rolling_origin({"ts": np.array([])}, ring, lambda c, r: _fit_for(spec)(c, r), perfect)
+    ts = ring.start_ts + np.arange(14 * 24) * 3600.0
+    inner = _fit_for(spec)
+    used = []
+
+    def fit(cols, before):
+        used.append(len(cols["ts"]))
+        assert len(cols["u_mean"]) == len(cols["ts"])
+        return inner(cols, before)
+
+    cols = {"ts": ts, "u_mean": np.zeros(len(ts))}
+    res = rolling_origin(cols, ring, fit, perfect)
+    assert used and all(n >= 48 - 1 for n in used)  # the archive columns reach the fit
     assert res["n_3h"] > 0 and res["n_heatups"] > 0
     assert res["rmse_3h"] == pytest.approx(0.0, abs=1e-9)
     assert res["persistence_rmse_3h"] > 0.5
     assert res["heatup_mae"] <= 5.0  # sampling of the crossing only
+
+
+def test_never_reached_heatups_are_counted_as_censored():
+    spec, ring = _cold_room(3, 14)
+
+    def cold(params, ring_, k, minutes, plan):
+        return np.full(round(minutes / 5) + 1, -50.0)  # never reaches any target
+
+    res = rolling_origin({"ts": np.array([])}, ring, _fit_for(spec), cold)
+    assert res["n_heatups"] == 0 and res["heatup_mae"] is None
+    assert res["censored_heatups"] > 0
+    ok = rolling_origin({"ts": np.array([])}, ring, _fit_for(spec), _simulate)
+    assert ok["n_heatups"] + ok["censored_heatups"] == res["censored_heatups"]
+
+
+def test_excluded_and_window_rows_are_not_scored_as_origins():
+    _, ring = _cold_room(3, 14)
+    fixed = lambda cols, before: _p()  # noqa: E731  (a fit that ignores the data)
+    base = rolling_origin({"ts": np.array([])}, ring, fixed, _simulate)
+    assert base["n_3h"] > 0
+    bad = ring.copy()
+    bad.excluded = [True] * len(bad)
+    assert rolling_origin({"ts": np.array([])}, bad, fixed, _simulate)["n_3h"] == 0
+    bad = ring.copy()
+    bad.window = [True] * len(bad)
+    assert rolling_origin({"ts": np.array([])}, bad, fixed, _simulate)["n_3h"] == 0
+    # an excluded row spoils only the origins whose 3 h contain it
+    some = ring.copy()
+    for k in range(len(some) - 1500, len(some), 40):
+        some.excluded[k] = True
+    part = rolling_origin({"ts": np.array([])}, some, fixed, _simulate)
+    assert 0 < part["n_3h"] < base["n_3h"]
 
 
 def test_rolling_origin_blocks_are_capped_and_skip_unfittable_blocks():
@@ -314,4 +360,4 @@ def test_a_single_heatup_limits_maturity_by_heating():
     assert (value, name) == (0.125, "heating")
     rolling = rolling_origin({"ts": np.array([])}, tail, _fit_for(spec), _simulate)
     value, name = maturity(1, hours, nights, rolling)
-    assert name == "heating" and value <= 0.125
+    assert (value, name) == (0.125, "heating")

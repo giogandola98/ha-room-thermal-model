@@ -18,7 +18,7 @@ import numpy as np
 
 from .base import ModelConfig, Sample, ThermalModel
 from .ring import Grid, dt_of, resample
-from .simulate import _crossing
+from .simulate import crossing
 from .types import Plan, ZoneParams
 
 if TYPE_CHECKING:
@@ -309,6 +309,7 @@ def _empty_rolling() -> dict[str, Any]:
         "heatup_mae": None,
         "heatup_mean_min": None,
         "n_heatups": 0,
+        "censored_heatups": 0,
         "blocks": 0,
     }
 
@@ -340,7 +341,11 @@ def rolling_origin(
 
     Keys: ``rmse_3h``, ``persistence_rmse_3h``, ``n_3h``, ``heatup_mae`` (minutes),
     ``heatup_mean_min`` (mean real duration of the scored heat-ups), ``n_heatups``,
-    ``blocks`` (blocks fitted); ``None`` where nothing was scored.
+    ``censored_heatups`` (simulated heat-ups that never reached the target within 360
+    min: left out of the MAE, which is therefore optimistic when this is not 0, so
+    callers should show it), ``blocks`` (blocks fitted); ``None`` where nothing was
+    scored. Origins with an excluded or window-open row in their 3 h are skipped. Archive
+    rows enter a block's fit only when their hour ended before the block started.
     """
     res = _empty_rolling()
     n = len(ring)
@@ -366,7 +371,7 @@ def rolling_origin(
         lo = max(t_first, t_end - (i + 1) * block_s)
         k_cut = math.ceil((lo - ring.start_ts) / step_s - 1e-9)
         k_hi = n if i == 0 else math.ceil((hi - ring.start_ts) / step_s - 1e-9)
-        mask = ts_col < lo
+        mask = ts_col + 3600.0 <= lo  # hours that ended before the block
         cols = {
             name: np.asarray(col)[mask]
             for name, col in archive_cols.items()
@@ -379,6 +384,8 @@ def rolling_origin(
         for k in range(-(-k_cut // per_h) * per_h, min(k_hi, n - steps), per_h):
             now, then = ring.indoor[k], ring.indoor[k + steps]
             if now is None or then is None:
+                continue
+            if any(ring.excluded[k : k + steps + 1]) or any(ring.window[k : k + steps + 1]):
                 continue
             hot = [_heating(ring, j) for j in range(k, k + steps + 1)]
             if all(hot[:steps]):
@@ -395,8 +402,10 @@ def rolling_origin(
             if not lo <= ring.ts(u.k0) < hi:
                 continue
             traj = simulate(params, ring, u.k0, ROLLING_MAX_HEATUP_MIN, Plan(0.0, 1.0))
-            minutes = _crossing(np.asarray(traj, dtype=float), u.target_c)
-            if minutes is not None:
+            minutes = crossing(np.asarray(traj, dtype=float), u.target_c)
+            if minutes is None:
+                res["censored_heatups"] += 1
+            else:
                 pred.append(minutes)
                 actual.append(u.actual_min)
     if se:
@@ -438,30 +447,28 @@ def maturity(
     The minimum of three plain questions: ``"heating"`` = ``heatups / 8``; ``"cooling"``
     = ``min(off_hours / 60, nights / 3)``; ``"skill"`` = :func:`skill` of the rolling
     result, each capped at 1; a tie names the first of heating, cooling, skill. When
-    nothing was held out yet (:func:`skill` is ``None``) the value is 0 and the name is
-    the first of heating / cooling still below 1 (``"skill"`` when both are full).
+    nothing was held out yet (:func:`skill` is ``None``) the skill factor is left out of
+    the minimum: ``READY`` is what gates on held-out evidence (:func:`derive_status`).
     """
     s = skill(rolling)
-    heating = min(1.0, max(0.0, heatups / HEATUPS_FOR_FULL))
-    cooling = min(1.0, max(0.0, min(off_hours / OFF_HOURS_FOR_FULL, nights / NIGHTS_FOR_FULL)))
-    if s is None:
-        # nothing held out yet: unproven, so 0; but what is still missing first is the
-        # data (heating, cooling), and that is the limit worth showing
-        name = next(
-            (n for n, v in (("heating", heating), ("cooling", cooling)) if v < 1.0), "skill"
-        )
-        return 0.0, name
-    capped = (("heating", heating), ("cooling", cooling), ("skill", min(1.0, max(0.0, s))))
-    return min(capped, key=lambda f: f[1])[::-1]
+    factors = [
+        ("heating", heatups / HEATUPS_FOR_FULL),
+        ("cooling", min(off_hours / OFF_HOURS_FOR_FULL, nights / NIGHTS_FOR_FULL)),
+    ]
+    if s is not None:  # nothing held out yet: no skill factor (``ready`` gates on it)
+        factors.append(("skill", s))
+    name, value = min(((n, min(1.0, max(0.0, v))) for n, v in factors), key=lambda f: f[1])
+    return value, name
 
 
 def cooling_exposure(ring: Grid) -> tuple[float, int]:
     """(hours of clean cooling, nights) seen in the ring, for :func:`maturity`.
 
     A cooling row has indoor data, effort known and ≤ 0.5, and is neither excluded nor a
-    window opening. A night is a 24-hour span (cut at 12:00 UTC) holding a run of at
-    least 4 h of cooling rows: the core has no time zone, so this is the nearest
-    timezone-free reading of "a night".
+    window opening. A night is a 24-hour span cut at 12:00 UTC holding a run of at
+    least 4 h of cooling rows. The core has no time zone, so this is an approximation:
+    the cut is noon UTC, not local noon (a zone far from UTC can split one night in two
+    or merge two) and a run counts at its middle, whatever the hour of day.
     """
     n = len(ring)
     if ring.start_ts is None or n == 0:
@@ -523,9 +530,13 @@ def derive_status(
 
     ``no_temperature`` (no room sensor value) → ``stale`` (no usable data for 7 days) →
     ``window_open`` → ``no_outdoor`` (neither outdoor sensor nor weather) →
-    ``unreliable`` (the plausibility check failed) → ``learning`` (no reliable
+    ``unreliable`` (the plausibility check failed: reason ``implausible``, or
+    ``neighbor_lost`` = implausible after the neighbour sensor died) → ``learning`` (no reliable
     parameters yet) → ``provisional`` (fewer than 5 heat-ups, or the held-out 3-h error
     not better than persistence, or too few held-out origins (10) to tell) → ``ready``.
+
+    The 10-origin minimum (``READY_MIN_SCORED``) is a deliberate addition to the spec: one
+    or two held-out origins cannot show "better than persistence".
     """
     if not has_temperature:
         return Status.NO_TEMPERATURE
@@ -535,7 +546,11 @@ def derive_status(
         return Status.WINDOW_OPEN
     if not has_outdoor:
         return Status.NO_OUTDOOR
-    if params is not None and not params.reliable and params.reason == "implausible":
+    if (
+        params is not None
+        and not params.reliable
+        and params.reason in ("implausible", "neighbor_lost")
+    ):
         return Status.UNRELIABLE
     if params is None or not params.reliable:
         return Status.LEARNING
