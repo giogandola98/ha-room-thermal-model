@@ -25,8 +25,53 @@ class HourRow(NamedTuple):
     out_weather: float | None
     nb_mean: float | None
     u_mean: float | None  # mean heating effort 0..1
-    q_mean: float | None  # mean extra/auxiliary heat input
+    q_mean: float | None  # mean emitter state (low-passed effort, 0..1): Iq of the hour
     sun: float | None  # mean solar gain index
     setpoint: float | None
     valid_min: int  # minutes of valid data inside the hour (0..60)
     flags: int
+    # emitter lag (minutes) ``q_mean`` was computed with; None = unknown (older rows):
+    # archive windows recompute q from ``u_mean`` when the searched lag differs
+    q_tau_min: float | None = None
+    q_d_min: float | None = None
+
+
+class ZoneParams(NamedTuple):
+    """Fitted room parameters of the integral heat balance (spec §3.1), per hour.
+
+    ``a`` K/h at full settled output, ``b_o`` / ``k_n`` 1/h losses to outdoors / to the
+    neighbours, ``c`` K/h constant gains (clipped to ±0.5), ``s`` solar gain per unit of
+    the solar index, ``a1`` cold-gain coefficient (1/h per unit of ``q·(T_ref − T_out)``),
+    ``tau_h_min`` / ``d_min`` the emitter lag the windows were built with. ``terms`` are
+    the optional terms that were fitted.
+
+    Invariant: a coefficient drives the dynamics only when its term is in ``terms``
+    (``k_n`` ↔ ``"neighbor"``, ``s`` ↔ ``"solar"``, ``a1`` ↔ ``"cold_gain"``). The one
+    exception is ``k_n`` with ``"neighbor"`` in ``dropped_inputs`` (sensor lost): it is
+    the retained conductance of the last good set, used for the plausibility check
+    (``b_o + k_n``) and carried to the next refit, never in a prediction (its mean effect
+    ``k_n·⟨T − T_nb⟩`` is in ``c``). ``reliable`` gates publication; ``reason`` says why
+    not (``"too_few_windows"``, ``"no_heating_contrast"``, ``"implausible"``). The values
+    are returned anyway for diagnostics. ``n_windows`` = windows used by the fit.
+
+    Model selection (:func:`rtm_core.estimate.select_terms`) fills two diagnostics:
+    ``dropped_inputs`` = optional inputs that were not offered as candidate terms because
+    their data is missing (e.g. ``"neighbor"`` after the neighbour sensor died), and
+    ``selection`` = ``(term, gain)`` per candidate term, the relative blocked-CV error
+    improvement it brought the last time it was tried (kept when ≥ 3 %).
+    """
+
+    a: float
+    b_o: float
+    k_n: float
+    c: float
+    s: float
+    a1: float
+    tau_h_min: float
+    d_min: int
+    terms: tuple[str, ...]
+    reliable: bool
+    reason: str | None
+    n_windows: int = 0
+    dropped_inputs: tuple[str, ...] = ()
+    selection: tuple[tuple[str, float], ...] = ()

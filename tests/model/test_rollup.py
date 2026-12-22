@@ -47,8 +47,8 @@ def test_shim_and_alias():
 def test_rollup_twice_gives_same_archive():
     ring = make_ring(EPOCH + 1200, 3 * 288)
     q = q_of(ring)
-    a = rollup(ring, q, None, EPOCH + 10 * 86400)
-    b = rollup(ring, q, None, EPOCH + 10 * 86400)
+    a = rollup(ring, q, None, EPOCH + 10 * 86400, u=q)
+    b = rollup(ring, q, None, EPOCH + 10 * 86400, u=q)
     assert a == b
     assert [r.ts for r in a] == [EPOCH + h * HOUR for h in range(1, 3 * 24)]
     arch = HourlyArchive()
@@ -60,8 +60,21 @@ def test_rollup_twice_gives_same_archive():
     assert r.nb_mean == pytest.approx(18.0) and r.setpoint == pytest.approx(20.0)
     assert r.u_mean == pytest.approx(r.q_mean) and r.sun is None
     # only complete hours below upto_ts
-    short = rollup(ring, q, None, EPOCH + 5 * HOUR + 1)
+    short = rollup(ring, q, None, EPOCH + 5 * HOUR + 1, u=q)
     assert [r.ts for r in short] == [EPOCH + h * HOUR for h in range(1, 5)]
+
+
+def test_rollup_keeps_the_heat_signal_before_the_lag_in_u_mean():
+    ring = make_ring(EPOCH, 2 * 24 * PER_H)
+    u = q_of(ring)
+    q = np.full(len(ring), 0.25)  # whatever the lagged state is
+    rows = rollup(ring, q, None, EPOCH + 2 * 86400, u=u)
+    for r in rows:
+        k0 = (r.ts - EPOCH) // STEP
+        assert r.q_mean == pytest.approx(0.25)
+        assert r.u_mean == pytest.approx(float(np.mean(u[k0 : k0 + PER_H])))
+    with pytest.raises(ValueError):
+        rollup(ring, q, None, EPOCH + 86400, u=u[:-1])
 
 
 def test_hole_emits_no_rows():
@@ -70,7 +83,7 @@ def test_hole_emits_no_rows():
     for k in range(10 * PER_H, 15 * PER_H):  # 10:00-15:00 empty
         ring.indoor[k] = None
         ring.effort[k] = None
-    rows = rollup(ring, q_of(ring), None, EPOCH + 86400)
+    rows = rollup(ring, q_of(ring), None, EPOCH + 86400, u=q_of(ring))
     hours = {(r.ts - EPOCH) // HOUR for r in rows}
     assert hours == set(range(24)) - {10, 11, 12, 13, 14}
     # hour 9: boundary row missing -> t_end falls back to its last valid row
@@ -80,10 +93,10 @@ def test_hole_emits_no_rows():
     ring2 = make_ring(start, 3 * PER_H)
     for k in range(PER_H + 6, 2 * PER_H):
         ring2.indoor[k] = None
-    rows2 = rollup(ring2, q_of(ring2), None, EPOCH + 3 * HOUR)
+    rows2 = rollup(ring2, q_of(ring2), None, EPOCH + 3 * HOUR, u=q_of(ring2))
     assert [r.ts for r in rows2] == [EPOCH, EPOCH + HOUR, EPOCH + 2 * HOUR]  # 30 min: kept
     ring2.indoor[PER_H + 5] = None
-    rows3 = rollup(ring2, q_of(ring2), None, EPOCH + 3 * HOUR)
+    rows3 = rollup(ring2, q_of(ring2), None, EPOCH + 3 * HOUR, u=q_of(ring2))
     assert [r.ts for r in rows3] == [EPOCH, EPOCH + 2 * HOUR]  # 25 min: dropped
 
 
@@ -95,14 +108,14 @@ def test_out_of_order_and_clock_jump_never_duplicate():
     samples = [Sample(t0 + timedelta(minutes=m), 19.0 + 0.001 * m, 5.0, 0.0) for m in stamps]
     samples.reverse()
     ring = resample(samples, 5, 15, 180)
-    rows = rollup(ring, q_of(ring), None, EPOCH + 86400)
+    rows = rollup(ring, q_of(ring), None, EPOCH + 86400, u=q_of(ring))
     ts = [r.ts for r in rows]
     assert ts == sorted(set(ts))
     assert ts == [EPOCH + h * HOUR for h in (0, 1, 2, 3, 4)]
     # rolling a later, overlapping ring into the same archive keeps unique ordered hours
     arch = HourlyArchive()
     arch.extend(rows)
-    arch.extend(rollup(ring, q_of(ring), None, EPOCH + 86400))
+    arch.extend(rollup(ring, q_of(ring), None, EPOCH + 86400, u=q_of(ring)))
     assert list(arch.columns()["ts"]) == ts
 
 
@@ -111,7 +124,7 @@ def test_dst_days_are_24_utc_hours():
     for day in (datetime(2025, 3, 30, tzinfo=UTC), datetime(2025, 10, 26, tzinfo=UTC)):
         start = day.timestamp()
         ring = make_ring(start, 288)
-        rows = rollup(ring, q_of(ring), None, start + 86400)
+        rows = rollup(ring, q_of(ring), None, start + 86400, u=q_of(ring))
         assert [r.ts for r in rows] == [int(start) + h * HOUR for h in range(24)]
         assert all(r.ts % HOUR == 0 for r in rows)
 
@@ -126,7 +139,7 @@ def test_flags_or_over_the_hour():
     for k in range(5, 8):
         ring.indoor[k] = 19.8
     ring.indoor[9] = 25.0  # isolated spike
-    rows = rollup(ring, q_of(ring), None, EPOCH + 2 * HOUR)
+    rows = rollup(ring, q_of(ring), None, EPOCH + 2 * HOUR, u=q_of(ring))
     assert rows[0].flags & F_WINDOW and rows[0].flags & F_GLITCH and rows[0].flags & F_THROTTLE
     assert not rows[0].flags & F_EXCLUDED
     assert rows[1].flags & F_EXCLUDED and not rows[1].flags & (F_WINDOW | F_THROTTLE | F_GLITCH)
@@ -172,8 +185,8 @@ def test_reroll_longer_ring_replaces_end_of_ring_fallback_hour():
     n_a = 2 * PER_H
     short = make_ring(EPOCH, n_a, indoor=lambda k: 19.0 + 0.01 * k)
     longer = make_ring(EPOCH, n_a + PER_H, indoor=lambda k: 19.0 + 0.01 * k)
-    a = rollup(short, q_of(short), None, EPOCH + 10 * HOUR)
-    b = rollup(longer, q_of(longer), None, EPOCH + 10 * HOUR)
+    a = rollup(short, q_of(short), None, EPOCH + 10 * HOUR, u=q_of(short))
+    b = rollup(longer, q_of(longer), None, EPOCH + 10 * HOUR, u=q_of(longer))
     assert [r.ts for r in a] == [EPOCH, EPOCH + HOUR]
     assert [r.ts for r in b] == [EPOCH, EPOCH + HOUR, EPOCH + 2 * HOUR]
     assert a[0] == b[0]
@@ -191,7 +204,7 @@ def test_reroll_longer_ring_replaces_end_of_ring_fallback_hour():
 def test_rollup_rejects_start_off_the_step_grid():
     ring = make_ring(EPOCH + 100, 3 * PER_H)
     with pytest.raises(ValueError, match="step grid"):
-        rollup(ring, q_of(ring), None, EPOCH + 10 * HOUR)
+        rollup(ring, q_of(ring), None, EPOCH + 10 * HOUR, u=q_of(ring))
 
 
 def test_ring_from_dict_rejects_out_of_range_window_rows():
