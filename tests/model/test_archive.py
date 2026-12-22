@@ -171,3 +171,30 @@ def test_from_dict_rejects_missing_or_short_columns(col):
         HourlyArchive.from_dict(missing)
     with pytest.raises(ValueError, match="ts"):
         HourlyArchive.from_dict({k: v for k, v in d.items() if k != "ts"})
+
+
+def test_columns_cache_is_fast_and_invalidated_on_mutation():
+    import time
+
+    a = HourlyArchive()
+    a.extend(synthetic_hours(730))
+    first = a.columns()
+    t0 = time.perf_counter()
+    second = a.columns()
+    assert time.perf_counter() - t0 < 0.005
+    np.testing.assert_array_equal(first["ts"], second["ts"])
+    # returned arrays are read-only views of the cache: mutating them is impossible
+    assert not second["t_mean"].flags.writeable
+    with pytest.raises(ValueError):
+        second["t_mean"][0] = 99.0
+    n = len(first["ts"])
+    a.append(row(ts=int(first["ts"][-1]) + HOUR))
+    assert len(a.columns()["ts"]) == n + 1
+    a.extend([row(ts=int(first["ts"][-1]) + 2 * HOUR)])
+    assert len(a.columns()["ts"]) == n + 2
+    a.trim(30)
+    assert len(a.columns()["ts"]) < n
+    # replacement of an existing hour is visible
+    ts0 = int(a.columns()["ts"][0])
+    a.append(row(ts=ts0, t_mean=42.0))
+    assert a.columns()["t_mean"][0] == 42.0

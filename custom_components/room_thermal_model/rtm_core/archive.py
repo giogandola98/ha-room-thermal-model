@@ -47,6 +47,7 @@ class HourlyArchive:
 
     def __init__(self) -> None:
         self._rows: dict[int, HourRow] = {}
+        self._cols: dict[str, np.ndarray] | None = None
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -55,6 +56,7 @@ class HourlyArchive:
         old = self._rows.get(row.ts)
         if old is None or row.valid_min >= old.valid_min:
             self._rows[row.ts] = row
+            self._cols = None
 
     def extend(self, rows: Iterable[HourRow]) -> None:
         for r in rows:
@@ -64,6 +66,17 @@ class HourlyArchive:
         return [self._rows[k] for k in sorted(self._rows)]
 
     def columns(self) -> dict[str, np.ndarray]:
+        """Column arrays sorted by ``ts``.
+
+        Cached until the next ``append`` / ``extend`` / ``trim``. The arrays are the cached
+        ones, flagged read-only (``writeable = False``); the dict itself is a fresh copy.
+        Take ``.copy()`` of an array if you need to modify it.
+        """
+        if self._cols is None:
+            self._cols = self._build_columns()
+        return dict(self._cols)
+
+    def _build_columns(self) -> dict[str, np.ndarray]:
         rows = self.rows()
         out: dict[str, np.ndarray] = {"ts": np.array([r.ts for r in rows], dtype=np.int64)}
         for c in _FLOAT_COLS:
@@ -72,6 +85,8 @@ class HourlyArchive:
             )
         for c in _INT_COLS:
             out[c] = np.array([getattr(r, c) for r in rows], dtype=np.int64)
+        for arr in out.values():
+            arr.flags.writeable = False
         return out
 
     def trim(self, max_days: int) -> None:
@@ -80,6 +95,7 @@ class HourlyArchive:
             return
         cutoff = max(self._rows) - max_days * 86400
         self._rows = {k: v for k, v in self._rows.items() if k >= cutoff}
+        self._cols = None
 
     def coverage_by_month(self) -> dict[str, int]:
         out: dict[str, int] = {}
