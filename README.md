@@ -287,7 +287,8 @@ interface, so it can be tested alone or replaced by another backend.
 Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and
 the [Code of Conduct](CODE_OF_CONDUCT.md); questions and ideas go to
 [Discussions](https://github.com/giogandola98/ha-heatcast/discussions), and security issues
-are reported privately as described in [SECURITY.md](SECURITY.md).
+are reported privately as described in [SECURITY.md](SECURITY.md). AI-assisted
+contributions are welcome under the [AI policy](AI_POLICY.md).
 
 ## License
 

@@ -79,6 +79,10 @@ User-facing text lives in `custom_components/room_thermal_model/strings.json` (E
 Never post raw diagnostics, logs, screenshots or fixtures containing locations, addresses, device names that identify people, IP addresses or tokens. Attach only the redacted file from Settings → Devices & services → Heatcast → zone → **Download diagnostics**. Diagnostics contain room temperatures and heating history; they are redacted, but skim them before posting.
 Test fixtures must be synthetic; no real personal data.
 
+## AI-assisted contributions
+
+AI tools are welcome, with disclosure and the same quality bar: see the [AI policy](AI_POLICY.md).
+
 ## Licence
 
 By contributing you agree that your contribution is licensed under the repository's [MIT licence](LICENSE).
