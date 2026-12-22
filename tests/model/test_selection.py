@@ -30,6 +30,7 @@ from rtm_core.estimate import (
     select_terms,
 )
 from rtm_core.features import (
+    RECOMPUTE_SWITCH_WEIGHT,
     concat_windows,
     prepare_ring,
     windows_from_archive,
@@ -748,6 +749,27 @@ def test_archive_hours_with_a_switch_inside_are_down_weighted():
     np.testing.assert_allclose(win.w, [1.0, 1.0, 0.2, 1.0, 1.0])
 
 
+def test_recomputed_archive_hours_after_a_heat_change_are_down_weighted():
+    # with a sub-hour lag the recomputed q of an hour mixes the u of the hour before,
+    # taken as constant inside it: wrong where u changed (k_n ~2x on the coupled room)
+    u = np.array([0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.0, 0.0])
+    w = RECOMPUTE_SWITCH_WEIGHT
+    win = windows_from_archive(_hour_cols(u), weights=np.ones(9), tau_h_min=0.0, d_min=20)
+    assert list(win.ts // 3600) == list(range(1, 9))  # hour 0: delayed input unknown
+    np.testing.assert_allclose(win.w, [1, w, 1, 1, 0.2 * w, 0.2, w, 1])
+    # a lag looks one more hour back
+    win = windows_from_archive(_hour_cols(u), weights=np.ones(9), tau_h_min=15.0, d_min=20)
+    assert win.w[win.ts == 3 * 3600][0] == pytest.approx(w)
+    # exact recomputations are not touched: no lag, or a whole-hour delay
+    for d in (0, 60):
+        win = windows_from_archive(_hour_cols(u), weights=np.ones(9), tau_h_min=0.0, d_min=d)
+        assert set(np.round(win.w, 9)) <= {1.0, 0.2}
+    # nor rows that keep their stored q_mean (rolled up with the asked lag)
+    cols = {**_hour_cols(u), "q_tau_min": np.zeros(9), "q_d_min": np.full(9, 20.0)}
+    win = windows_from_archive(cols, weights=np.ones(9), tau_h_min=0.0, d_min=20)
+    np.testing.assert_allclose(win.w, [1, 1, 1, 1, 1, 0.2, 0.2, 1, 1])
+
+
 def test_concat_windows_keeps_every_column():
     a = _windows(np.arange(3) * 900.0, y=np.ones(3))
     b = _windows(np.arange(2) * 3600.0 + 1e6, y=np.full(2, 2.0))
@@ -839,6 +861,8 @@ def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case
     # the archive is the same room (the ring tiled back); before the review fix it was a
     # different room (b_o 0.03, k_n 0.01, sun) and the neighbour term was dropped
     assert "solar" in p.dropped_inputs and "neighbor" in p.terms
+    # recomputed archive q down-weighted after heat changes: k_n 0.023-0.025 before
+    assert p.k_n == pytest.approx(0.015, rel=0.25)
     # measured 0.3 s (radiator grid) on a 2-core dev machine, 0.9 s under heavy load;
     # the guard is loose against flaky CI (the per-fit 100 ms budget is checked on a
     # single fit_zone in test_fit_zone.py)

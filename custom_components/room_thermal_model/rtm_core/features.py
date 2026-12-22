@@ -31,6 +31,7 @@ HOUR_S = 3600
 SWITCH_DQ = 0.05  # a row-to-row change of q larger than this is a heat switch
 SWITCH_WEIGHT = 0.2  # weight of a ring window that contains a heat switch
 SWITCH_HOUR_U = (0.05, 0.95)  # archive hour with u_mean strictly inside: a switch inside
+RECOMPUTE_SWITCH_WEIGHT = 0.1  # recomputed q of an hour after a heat change (sub-hour lag)
 # (heating thresholds: see the note in rtm_core.estimate)
 
 
@@ -289,6 +290,27 @@ def archive_weights(ts: np.ndarray, valid_min: np.ndarray) -> np.ndarray:
     return decay * np.clip(np.asarray(valid_min, dtype=float) / 60.0, 0.0, 1.0)
 
 
+def _recompute_unsure(full_u: np.ndarray, tau_h_min: float, d_min: float) -> np.ndarray:
+    """Hours (consecutive grid) whose ``q`` recomputed from hourly ``u`` is unsure: with a
+    sub-hour delay (``d`` < 60 min), ``u`` changed (> 0.05) between the hour and the hour
+    before it when the delay is not 0 (the delayed hour mixes both), and once more between
+    that hour and the one before it when there is a lag (the state carries the previous
+    hour). A recomputation that is exact for hour-constant ``u`` (no lag and a delay of 0
+    or whole hours) and longer delays are not marked: the latter is the slab regime,
+    where the timing inside the hour is smoothed by ``τ_h``.
+    """
+    n = len(full_u)
+    unsure = np.zeros(n, dtype=bool)
+    if d_min >= 60.0 or n < 2:
+        return unsure
+    back = (1 if d_min > 0 else 0) + (1 if tau_h_min > 0 else 0)
+    # changed[i]: u changed between hours i and i+1 (NaN: unknown, q is NaN there anyway)
+    changed = ~(np.abs(np.diff(full_u)) <= SWITCH_DQ)
+    for j in range(1, back + 1):  # hour k looks at the change between k−j and k−j+1
+        unsure[j:] |= changed[: n - j]
+    return unsure
+
+
 def windows_from_archive(
     cols: dict[str, np.ndarray],
     out: np.ndarray | None = None,
@@ -314,7 +336,11 @@ def windows_from_archive(
     of the hour; a missing hour is unknown heat and taints the next 3·τ_h — on a gappy
     archive a slow emitter pays for it: with τ_h 360 min every missing hour costs the 18
     hours after it). Recomputing
-    takes ``u`` constant inside the hour: on the synthetic radiator ``a`` +3–6 %.
+    takes ``u`` constant inside the hour: on the synthetic radiator ``a`` +3–6 %. Where
+    ``u`` changes between the hours a recomputed hour depends on, the switch time inside
+    the hour is unknown and that error follows the heating schedule, which ``k_n`` and
+    ``c`` absorb (``k_n`` ≈ 2× on the coupled synthetic room with ``d`` = 20 min); such
+    hours get ``RECOMPUTE_SWITCH_WEIGHT`` (×0.1, :func:`_recompute_unsure`).
 
     Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH``, rows with no valid minutes
     and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor / ``q`` are dropped;
@@ -342,6 +368,8 @@ def windows_from_archive(
             full = np.full(int(pos.max()) + 1, np.nan)
             full[pos] = u
             qm = np.where(same, qm, hourly_state(full, tau_h_min, d_min)[pos])
+            unsure = _recompute_unsure(full, tau_h_min, d_min)[pos] & ~same
+            weights = np.where(unsure, weights * RECOMPUTE_SWITCH_WEIGHT, weights)
     lo, hi = SWITCH_HOUR_U
     weights = np.where((u > lo) & (u < hi), weights * switch_weight, weights)
     t0, t1, tm = cols["t_start"], cols["t_end"], cols["t_mean"]
