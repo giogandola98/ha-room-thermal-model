@@ -282,8 +282,12 @@ python scripts/simulate.py --days 30    # synthetic rooms: learning curve
 ```
 
 The model core (`rtm_core/`) is pure standard-library Python behind a `ThermalModel`
-interface, so it can be tested alone or replaced by another backend. Issues and pull
-requests are welcome at <https://github.com/giogandola98/ha-heatcast>.
+interface, so it can be tested alone or replaced by another backend.
+
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and
+the [Code of Conduct](CODE_OF_CONDUCT.md); questions and ideas go to
+[Discussions](https://github.com/giogandola98/ha-heatcast/discussions), and security issues
+are reported privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
