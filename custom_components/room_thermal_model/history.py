@@ -71,6 +71,7 @@ class HistoryReducer:
                 effort=sample.effort,
                 excluded=sample.excluded,
                 setpoint_c=sample.setpoint_c,
+                neighbor_c=sample.neighbor_c,
             )
             return
         self.samples.append(sample)

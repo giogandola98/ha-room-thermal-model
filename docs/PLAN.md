@@ -30,6 +30,12 @@ Lumped single-capacity (RC) model on a 5-minute grid:
 
     T[k+1] − T[k] = Δt · ( a·u[k−d] − b·(T[k] − Tout[k]) + c )
 
+- Neighbouring rooms (optional sensors): `Tout` is replaced by the environment temperature
+  `(1 − w)·Tout + w·Tn` (`w = k/(b + k)`, `k` = coupling with the neighbours), so the fit
+  keeps three parameters; `w ∈ {0, 0.1, …, 0.9}` is chosen by the in-sample 4-h open-loop
+  forecast error with the neighbours frozen at the window start (as in the predictions),
+  a larger `w` needing a 2 % gain. Outdoor source per zone: sensor, weather or the lower
+  of the two (a sun-warmed sensor biases `b` towards zero).
 - `u ∈ [0,1]`: heating effort (effort sensor / 100, else hvac_action heating=1, idle/off=0)
 - `a` [K/h] heating gain, `b` [1/h] loss rate (τ = 1/b), `c` [K/h] internal/solar gains,
   `d` dead time in steps (radiator + valve lag).

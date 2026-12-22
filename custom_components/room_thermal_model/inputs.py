@@ -19,8 +19,14 @@ Rules:
   ``defrosting``/``cooling`` = 0, ``None`` or an unknown action = not observed). A climate
   without the ``hvac_action`` attribute falls back to: HVAC mode not ``off`` and target >
   current + 0.2 K → 1, else 0;
-* outdoor temperature: the outdoor sensor when valid, else the weather entity's
-  ``temperature`` attribute, else unknown;
+* outdoor temperature, by ``outdoor_mode``: ``sensor`` (default) = the outdoor sensor
+  when valid, else the weather entity's ``temperature`` attribute; ``weather`` = the
+  weather attribute, else the sensor; ``min`` = the lower of the two when both are valid
+  (an outdoor sensor that the sun warms in the afternoon reads too high, never too low),
+  else whichever is valid; unknown when neither is;
+* neighbour temperature (optional): the mean of the neighbouring rooms' temperature
+  sensors, missing unless every one of them has a valid, recently reported value (a
+  partial mean would jump when one sensor drops out);
 * setpoint: the climate ``temperature`` (target) attribute, carried into
   ``Sample.setpoint_c`` (None when the climate reports no target). It is not used as a
   learning input; the model reads it to tell when a thermostatic valve is throttling (the
@@ -66,13 +72,19 @@ from .const import (
     CONF_CLIMATE,
     CONF_EFFORT_SENSOR,
     CONF_HEAT_SOURCE,
+    CONF_NEIGHBOR_SENSORS,
+    CONF_OUTDOOR_MODE,
     CONF_OUTDOOR_SENSOR,
     CONF_ROOM_SENSOR,
     CONF_WEATHER,
     COOLING_ACTIONS,
+    DEFAULT_OUTDOOR_MODE,
     FALLBACK_EFFORT_MARGIN_K,
     HEATING_ACTIONS,
     NON_HEATING_ACTIONS,
+    OUTDOOR_MODE_MIN,
+    OUTDOOR_MODE_WEATHER,
+    OUTDOOR_MODES,
 )
 from .rtm_core.base import Sample
 
@@ -92,10 +104,16 @@ class ZoneInputs:
     outdoor_sensor: str | None = None
     weather: str | None = None
     arrival_sensor: str | None = None
+    neighbor_sensors: tuple[str, ...] = ()
+    outdoor_mode: str = DEFAULT_OUTDOOR_MODE
 
     @classmethod
     def from_data(cls, data: Any) -> ZoneInputs:
         """Build from config entry data."""
+        neighbors = data.get(CONF_NEIGHBOR_SENSORS) or ()
+        if isinstance(neighbors, str):
+            neighbors = (neighbors,)
+        mode = data.get(CONF_OUTDOOR_MODE) or DEFAULT_OUTDOOR_MODE
         return cls(
             climate=data[CONF_CLIMATE],
             room_sensor=data.get(CONF_ROOM_SENSOR) or None,
@@ -104,6 +122,8 @@ class ZoneInputs:
             outdoor_sensor=data.get(CONF_OUTDOOR_SENSOR) or None,
             weather=data.get(CONF_WEATHER) or None,
             arrival_sensor=data.get(CONF_ARRIVAL_SENSOR) or None,
+            neighbor_sensors=tuple(dict.fromkeys(e for e in neighbors if e)),
+            outdoor_mode=mode if mode in OUTDOOR_MODES else DEFAULT_OUTDOOR_MODE,
         )
 
     @property
@@ -118,9 +138,24 @@ class ZoneInputs:
                 self.heat_source,
                 self.outdoor_sensor,
                 self.weather,
+                *self.neighbor_sensors,
             )
             if e
         ]
+
+    @property
+    def signature(self) -> list[str]:
+        """What the learnt data depends on: the sample entities and the outdoor mode.
+
+        The default outdoor mode adds nothing, so the signature of a zone set up before
+        the option existed does not change.
+        """
+        extra = (
+            []
+            if self.outdoor_mode == DEFAULT_OUTDOOR_MODE
+            else [f"@outdoor_mode={self.outdoor_mode}"]
+        )
+        return sorted(self.sample_entities) + extra
 
     @property
     def all_entities(self) -> list[str]:
@@ -292,13 +327,43 @@ def indoor_temperature(
 def outdoor_temperature(
     inputs: ZoneInputs, states: dict[str, State | None], system_unit: str
 ) -> float | None:
-    """Outdoor temperature in °C (sensor, else weather attribute)."""
-    value: float | None = None
-    if inputs.outdoor_sensor:
-        value = sensor_celsius(states.get(inputs.outdoor_sensor))
-    if value is None and inputs.weather:
-        value = weather_temperature(states.get(inputs.weather), system_unit)
-    return value
+    """Outdoor temperature in °C, combining the sensor and the weather by ``outdoor_mode``."""
+    sensor = sensor_celsius(states.get(inputs.outdoor_sensor)) if inputs.outdoor_sensor else None
+    weather = (
+        weather_temperature(states.get(inputs.weather), system_unit) if inputs.weather else None
+    )
+    if sensor is None:
+        return weather
+    if weather is None:
+        return sensor
+    if inputs.outdoor_mode == OUTDOOR_MODE_WEATHER:
+        return weather
+    if inputs.outdoor_mode == OUTDOOR_MODE_MIN:
+        return min(sensor, weather)
+    return sensor
+
+
+def neighbor_temperature(
+    inputs: ZoneInputs,
+    states: dict[str, State | None],
+    ts: datetime | None = None,
+    max_age: timedelta | None = None,
+) -> float | None:
+    """Mean temperature of the neighbouring rooms (None unless all of them are valid)."""
+    if not inputs.neighbor_sensors:
+        return None
+    values: list[float] = []
+    for entity in inputs.neighbor_sensors:
+        state = states.get(entity)
+        if ts is not None and max_age is not None:
+            age = state_age(state, ts)
+            if age is not None and age > max_age:
+                return None
+        value = sensor_celsius(state)
+        if value is None:
+            return None
+        values.append(value)
+    return sum(values) / len(values)
 
 
 def heat_source_on(state: State | None) -> bool | None:
@@ -352,4 +417,5 @@ def build_sample(
         effort=heating_effort(inputs, states, system_unit),
         excluded=not _valid(climate) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),
+        neighbor_c=neighbor_temperature(inputs, states, ts, max_age),
     )

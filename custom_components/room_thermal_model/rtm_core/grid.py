@@ -6,7 +6,8 @@ Row ``k`` of a :class:`Grid` describes the interval ``[t_k, t_k + step)``:
   (last-observation-carried-forward), or ``None`` when that observation is older than
   ``max_gap`` (``outdoor_max_gap`` for outdoor). Large gaps therefore break the series.
   The setpoint (climate target) changes in steps and is carried forward like the outdoor
-  value; ``None`` when the climate reports no target.
+  value; ``None`` when the climate reports no target. ``neighbor[k]`` (mean temperature
+  of the neighbouring rooms) is carried forward like the indoor value.
 - ``effort[k]``: time-weighted mean of the (piecewise constant) effort over the interval.
   Each effort observation is held until the next one, at most ``max_gap``; ``None`` when
   less than half of the interval is covered.
@@ -55,6 +56,12 @@ class Grid:
     effort: list[float | None] = field(default_factory=list)
     excluded: list[bool] = field(default_factory=list)
     setpoint: list[float | None] = field(default_factory=list)
+    neighbor: list[float | None] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # grids built without the neighbour column (older code paths, tests): all None
+        if len(self.neighbor) != len(self.indoor):
+            self.neighbor = [None] * len(self.indoor)
 
     @property
     def step_s(self) -> float:
@@ -90,6 +97,7 @@ class Grid:
             self.effort = list(other.effort)
             self.excluded = list(other.excluded)
             self.setpoint = list(other.setpoint)
+            self.neighbor = list(other.neighbor)
             return
         end = self.end_ts
         assert end is not None
@@ -102,6 +110,7 @@ class Grid:
         self.effort.extend(other.effort)
         self.excluded.extend(other.excluded)
         self.setpoint.extend(other.setpoint)
+        self.neighbor.extend(other.neighbor)
 
     def _pad(self, n: int) -> None:
         self.indoor.extend([None] * n)
@@ -109,6 +118,7 @@ class Grid:
         self.effort.extend([None] * n)
         self.excluded.extend([False] * n)
         self.setpoint.extend([None] * n)
+        self.neighbor.extend([None] * n)
 
     def trim_before(self, cutoff_ts: float) -> None:
         """Drop rows starting before ``cutoff_ts``."""
@@ -124,14 +134,15 @@ class Grid:
             self.effort[:n],
             self.excluded[:n],
             self.setpoint[:n],
+            self.neighbor[:n],
         )
         self.start_ts += n * self.step_s
 
     def merged(self, other: Grid) -> Grid:
         """Union of two grids; rows of ``self`` win unless their indoor value is missing.
 
-        A winning row that lacks the outdoor or setpoint value takes it from the other
-        grid's row (e.g. recorder history recorded the climate target the live grid did
+        A winning row that lacks the outdoor, setpoint or neighbour value takes it from the
+        other grid's row (e.g. recorder history recorded the climate target the live grid did
         not have yet, or vice versa).
         """
         if self.start_ts is None or not len(self):
@@ -161,13 +172,17 @@ class Grid:
             out.excluded[j] = win.excluded[wi]
             outdoor = win.outdoor[wi]
             setpoint = win.setpoint[wi] if wi < len(win.setpoint) else None
+            neighbor = win.neighbor[wi]
             if li is not None:
                 if outdoor is None:
                     outdoor = lose.outdoor[li]
                 if setpoint is None and li < len(lose.setpoint):
                     setpoint = lose.setpoint[li]
+                if neighbor is None:
+                    neighbor = lose.neighbor[li]
             out.outdoor[j] = outdoor
             out.setpoint[j] = setpoint
+            out.neighbor[j] = neighbor
         return out
 
     def head(self, n: int) -> Grid:
@@ -180,6 +195,7 @@ class Grid:
             self.effort[:n],
             self.excluded[:n],
             self.setpoint[:n],
+            self.neighbor[:n],
         )
 
     def copy(self) -> Grid:
@@ -191,6 +207,7 @@ class Grid:
             list(self.effort),
             list(self.excluded),
             list(self.setpoint),
+            list(self.neighbor),
         )
 
     def snapshot(self) -> Grid:
@@ -202,6 +219,7 @@ class Grid:
             list(self.effort),
             list(self.excluded),
             list(self.setpoint),
+            list(self.neighbor),
         )
         n = min(len(c) for c in cols)
         if start is not None and self.start_ts != start:  # trimmed while copying: retry
@@ -219,6 +237,7 @@ class Grid:
             "effort_e3": [None if v is None else round(v * 1000) for v in self.effort],
             "excluded_rows": [i for i, ex in enumerate(self.excluded) if ex],
             "setpoint_c100": [None if v is None else round(v * 100) for v in self.setpoint],
+            "neighbor_c100": [None if v is None else round(v * 100) for v in self.neighbor],
         }
 
     @classmethod
@@ -241,8 +260,25 @@ class Grid:
             if len(raw_sp) != n:
                 raise ValueError("inconsistent grid columns")
             setpoint = [None if v is None else v / 100.0 for v in raw_sp]
+        # Snapshots older than the neighbour column: all None.
+        raw_nb = data.get("neighbor_c100")
+        if raw_nb is None:
+            neighbor: list[float | None] = [None] * n
+        else:
+            if len(raw_nb) != n:
+                raise ValueError("inconsistent grid columns")
+            neighbor = [None if v is None else v / 100.0 for v in raw_nb]
         start = data.get("start_ts")
-        return cls(float(data["step_minutes"]), start, indoor, outdoor, effort, excluded, setpoint)
+        return cls(
+            float(data["step_minutes"]),
+            start,
+            indoor,
+            outdoor,
+            effort,
+            excluded,
+            setpoint,
+            neighbor,
+        )
 
 
 def resample(
@@ -292,6 +328,10 @@ def resample(
     grid.effort = _step_mean(effort_ev, start_ts, step_s, n, max_gap_s)
     # Setpoint changes in steps: carry it forward like the outdoor value.
     grid.setpoint = _locf(setpoint_ev, start_ts, step_s, n, out_gap_s)
+    neighbor_ev = [
+        (t, s.neighbor_c) for t, s in zip(times, rows, strict=True) if s.neighbor_c is not None
+    ]
+    grid.neighbor = _locf(neighbor_ev, start_ts, step_s, n, max_gap_s)
 
     excluded = [False] * n
     for i, s in enumerate(rows):

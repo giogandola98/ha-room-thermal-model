@@ -9,6 +9,7 @@ import pytest
 from rtm_core import ModelConfig, RCThermalModel
 from rtm_core import synthetic as syn
 from rtm_core.grid import dt_of
+from rtm_core.model import STATE_VERSION
 from rtm_core.quality import (
     FEW_EPISODES_P80,
     EpisodeError,
@@ -97,7 +98,7 @@ def test_v2_state_loads_without_episode_errors():
 def test_v3_round_trip():
     m = _model()
     again = RCThermalModel.from_dict(m.to_dict(), ModelConfig())
-    assert m.to_dict()["version"] == 3
+    assert m.to_dict()["version"] == STATE_VERSION
     assert [e.to_list() for e in again._episode_errors] == [e.to_list() for e in m._episode_errors]
 
 

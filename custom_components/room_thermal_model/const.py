@@ -16,6 +16,13 @@ CONF_HEAT_SOURCE: Final = "heat_source_entity"  # optional, boiler/heat pump rea
 CONF_OUTDOOR_SENSOR: Final = "outdoor_temperature_sensor"  # optional
 CONF_WEATHER: Final = "weather_entity"  # optional, forecast (+ outdoor fallback)
 CONF_ARRIVAL_SENSOR: Final = "arrival_sensor"  # optional timestamp sensor
+CONF_NEIGHBOR_SENSORS: Final = "neighbor_temperature_sensors"  # optional, rooms next door
+CONF_OUTDOOR_MODE: Final = "outdoor_mode"  # how the sensor and the weather are combined
+OUTDOOR_MODE_SENSOR: Final = "sensor"  # the sensor, the weather only as a fallback
+OUTDOOR_MODE_WEATHER: Final = "weather"  # the weather entity's temperature
+OUTDOOR_MODE_MIN: Final = "min"  # the lower of the two (a sensor warmed by the sun)
+OUTDOOR_MODES: Final = (OUTDOOR_MODE_SENSOR, OUTDOOR_MODE_WEATHER, OUTDOOR_MODE_MIN)
+DEFAULT_OUTDOOR_MODE: Final = OUTDOOR_MODE_SENSOR
 
 # Options
 CONF_TARGET_MODE: Final = "target_mode"
