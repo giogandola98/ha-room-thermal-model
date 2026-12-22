@@ -372,6 +372,11 @@ def windows_from_archive(
     neighbour mean or sun index stays NaN. Hour rows carry no switch timing: an hour whose
     ``u_mean`` is strictly between 0.05 and 0.95 is taken to contain a switch and gets
     ``switch_weight`` (×0.2), like a ring window with a switch.
+
+    ``archive`` is True for hours whose ``q`` is not the stored one at the asked lag
+    (recomputed, or no lag asked for): ``k_n`` is fitted without them (stage 1 of
+    :func:`rtm_core.estimate.fit_zone`). An hour rolled up with the asked lag has the
+    exact 5-minute ``q`` and joins stage 1 like a ring window.
     """
     ts = np.asarray(cols["ts"])
     if out is None:
@@ -382,11 +387,13 @@ def windows_from_archive(
     weights = np.asarray(weights, dtype=float)
     u = np.asarray(cols["u_mean"], dtype=float)
     qm = np.asarray(cols["q_mean"], dtype=float)
+    recomputed = np.ones(len(ts), dtype=bool)  # q of the hour not known at the asked lag
     if tau_h_min is not None and len(ts):
         n = len(ts)
         q_tau = np.asarray(cols.get("q_tau_min", np.full(n, np.nan)), dtype=float)
         q_d = np.asarray(cols.get("q_d_min", np.full(n, np.nan)), dtype=float)
         same = (q_tau == float(tau_h_min)) & (q_d == float(d_min))  # NaN: unknown lag
+        recomputed = ~same
         if not same.all():
             pos = ((ts - ts.min()) // HOUR_S).astype(np.int64)
             full = np.full(int(pos.max()) + 1, np.nan)
@@ -420,7 +427,7 @@ def windows_from_archive(
         w=weights[keep],
         ts=ts[keep].astype(float),
         throttled=(cols["flags"][keep] & F_THROTTLE) != 0,
-        archive=np.ones(len(q_k), dtype=bool),
+        archive=recomputed[keep],
     )
 
 

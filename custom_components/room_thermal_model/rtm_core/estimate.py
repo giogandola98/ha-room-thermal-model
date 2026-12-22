@@ -264,14 +264,28 @@ def _grams(D: _Design, ok: np.ndarray) -> tuple[_Gram, _Gram | None]:
     return g, _Gram.of(D.X[r], D.y[r], D.w[r])
 
 
-def ring_supports_neighbor(windows: Windows, *, quantum: float) -> bool:
+def ring_supports_neighbor(
+    windows: Windows,
+    *,
+    quantum: float,
+    terms: Sequence[str] = ("neighbor",),
+    mask_terms: Sequence[str] = (),
+    train: np.ndarray | None = None,
+) -> bool:
     """Whether the ring windows can identify ``k_n`` (stage 1 of :func:`fit_zone`): at
     least 48 fitted ring windows with a neighbour value, 24 of them heating. Always True
-    without archive windows (then the one fit's own checks apply)."""
-    D = _design(windows, ("neighbor",), quantum)
+    without archive windows (then the one fit's own checks apply).
+
+    The windows counted are the ones stage 1 fits: the fit mask of ``terms`` (plus
+    ``mask_terms``, as :func:`open_loop_cv` compares term sets on the same windows),
+    restricted to ``train`` (a cross-validation fold's training windows) when given.
+    """
+    D = _design(windows, tuple(dict.fromkeys(("neighbor", *terms))), quantum, mask_terms)
     if D.ring is None:
         return True
     r = D.fit & D.ring
+    if train is not None:
+        r &= np.asarray(train, dtype=bool)
     return int(r.sum()) >= MIN_WINDOWS and int(D.heating[r].sum()) >= CONTRAST_MIN_HEATING
 
 
@@ -334,7 +348,7 @@ def fit_zone(
     if (
         reason is None
         and "neighbor" in used
-        and not ring_supports_neighbor(windows, quantum=quantum)
+        and not ring_supports_neighbor(windows, quantum=quantum, terms=used)
     ):
         reason = "too_few_windows"
     theta = np.zeros(len(D.names))
@@ -413,8 +427,10 @@ def open_loop_cv(
     updates (all windows minus the held-out ones). Only windows usable by every term in
     ``candidates`` are fitted, and ``data`` should require their inputs, so scores of
     different term sets compare the same data. A fold that would leave fewer than 48
-    training windows is skipped; ``inf`` without any start or when fewer than 2 folds are
-    scored.
+    training windows is skipped, and so is one whose training ring windows cannot fit
+    ``k_n`` (:func:`ring_supports_neighbor` on the fold, the gate of stage 1; with
+    ``"neighbor"`` in ``terms`` and archive windows); ``inf`` without any start or when
+    fewer than 2 folds are scored.
     """
     D = _design(windows, terms, quantum, mask_terms=candidates)
     ok = D.fit
@@ -432,6 +448,7 @@ def open_loop_cv(
     sfold = (sblock % folds).astype(int)
     total, total_ring = _grams(D, ok)
     n_ok = int(ok.sum())
+    fold_gate = "neighbor" in terms and D.ring is not None
     sse = 0.0
     cnt = 0
     scored = 0
@@ -443,6 +460,10 @@ def open_loop_cv(
         held = ok & (np.isin(wblock, blocks) | np.isin(wblock_end, blocks))
         if n_ok - int(held.sum()) < MIN_WINDOWS:
             continue
+        if fold_gate and not ring_supports_neighbor(
+            windows, quantum=quantum, terms=terms, mask_terms=candidates, train=ok & ~held
+        ):
+            continue  # stage 1 of this fold has too few ring windows for k_n
         g_held, g_held_ring = _grams(D, held)
         g_ring = None if total_ring is None or g_held_ring is None else total_ring - g_held_ring
         theta = _estimate_kn_ring(total - g_held, g_ring, D.names)
@@ -609,7 +630,10 @@ def select_model(
         if have < INPUT_MIN_SHARE:
             dropped.append(term)
     ring_short = False
-    if "neighbor" not in dropped and not ring_supports_neighbor(windows, quantum=quantum):
+    gate_mask = tuple(t for t in TERMS if t not in dropped)  # candidates before the gate
+    if "neighbor" not in dropped and not ring_supports_neighbor(
+        windows, quantum=quantum, mask_terms=gate_mask
+    ):
         # k_n is identified on the ring windows only: a ring too short for it is handled
         # like a lost neighbour (last good k_n kept, else the term is not offered), but
         # the sensor works: ``neighbor_ring_short`` keeps it apart from a lost one
