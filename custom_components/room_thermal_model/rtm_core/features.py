@@ -328,9 +328,10 @@ class Windows(NamedTuple):
     - ``throttled``: True where the reported heat is not the delivered heat (valve
       throttling). Such windows count for the heating-contrast check (the heat *signal*
       is what the check is about) but are never fitted. ``None`` = no window throttled.
-    - ``archive``: True for archive hours (:func:`windows_from_archive`), False for ring
-      windows; ``None`` = all from the ring. The neighbour exchange ``k_n`` is fitted on
-      the ring windows only (:func:`rtm_core.estimate.fit_zone`).
+    - ``recomputed``: True for archive hours whose ``q`` was recomputed from ``u_mean``
+      (:func:`windows_from_archive`; an hour with its stored ``q_mean`` and every ring
+      window is False); ``None`` = none. The neighbour exchange ``k_n`` is fitted on the
+      windows that are not recomputed only (:func:`rtm_core.estimate.fit_zone`).
 
     ``Inb`` / ``Isun`` are NaN where the neighbour mean / solar index is unknown: such a
     window is only dropped when the fit uses that term.
@@ -346,7 +347,7 @@ class Windows(NamedTuple):
     w: np.ndarray
     ts: np.ndarray
     throttled: np.ndarray | None = None
-    archive: np.ndarray | None = None
+    recomputed: np.ndarray | None = None
 
 
 class RingPrep(NamedTuple):
@@ -621,7 +622,7 @@ def windows_from_archive(
         w=weights[keep],
         ts=ts[keep].astype(float),
         throttled=(cols["flags"][keep] & F_THROTTLE) != 0,
-        archive=recomputed[keep],
+        recomputed=recomputed[keep],
     )
 
 
@@ -631,7 +632,7 @@ def concat_windows(*parts: Windows) -> Windows:
     A part without ``throttled`` counts as not throttled, one without ``archive`` as ring
     windows.
     """
-    fields = [f for f in Windows._fields if f not in ("throttled", "archive")]
+    fields = [f for f in Windows._fields if f not in ("throttled", "recomputed")]
     cols = {
         f: np.concatenate([np.asarray(getattr(p, f), dtype=float) for p in parts]) for f in fields
     }
@@ -646,4 +647,4 @@ def concat_windows(*parts: Windows) -> Windows:
             ]
         )
 
-    return Windows(**cols, throttled=flags("throttled"), archive=flags("archive"))
+    return Windows(**cols, throttled=flags("throttled"), recomputed=flags("recomputed"))

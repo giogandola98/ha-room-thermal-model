@@ -205,8 +205,8 @@ def _design(
     with np.errstate(divide="ignore", invalid="ignore"):
         rate = iq / hours
     ring = None
-    if windows.archive is not None and np.asarray(windows.archive, dtype=bool).any():
-        ring = ~np.asarray(windows.archive, dtype=bool)
+    if windows.recomputed is not None and np.asarray(windows.recomputed, dtype=bool).any():
+        ring = ~np.asarray(windows.recomputed, dtype=bool)
     return _Design(X, y, w, names, usable, fit, heating, rate, ring)
 
 
@@ -320,9 +320,9 @@ def fit_zone(
     ``"too_few_windows"``; :func:`plausible` fails → ``"implausible"``.
     ``tau_h_min`` / ``d_min`` (the emitter lag ``Iq`` was built with) are echoed.
 
-    With archive windows (``windows.archive``) and ``"neighbor"`` in ``terms``, ``k_n``
-    comes from the ring windows only and the rest from all windows with ``k_n`` fixed
-    (:func:`_estimate_kn_ring`); when the ring cannot identify it
+    With recomputed archive windows (``windows.recomputed``) and ``"neighbor"`` in
+    ``terms``, ``k_n`` comes from the other windows only and the rest from all windows
+    with ``k_n`` fixed (:func:`_estimate_kn_ring`); when the ring cannot identify it
     (:func:`ring_supports_neighbor`) the fit is ``"too_few_windows"``
     (:func:`select_model` then treats the neighbour as lost).
     """

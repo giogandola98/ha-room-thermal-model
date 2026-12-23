@@ -38,7 +38,7 @@ def _windows(n_ring: int, n_arch: int, *, sun_nan: int = 0, seed: int = 0) -> Wi
         w=np.ones(n),
         ts=np.arange(n) * 3600.0,
         throttled=None,
-        archive=np.r_[np.ones(n_arch, bool), np.zeros(n_ring, bool)],
+        recomputed=np.r_[np.ones(n_arch, bool), np.zeros(n_ring, bool)],
     )
 
 
@@ -112,14 +112,22 @@ def _hour_cols(n: int, lag: tuple[float, float] | None) -> dict[str, np.ndarray]
 def test_archive_rows_with_the_candidate_lag_join_stage_one():
     cols = _hour_cols(96, (15.0, 10.0))
     win = windows_from_archive(cols, tau_h_min=15.0, d_min=10)
-    assert win.archive is not None
+    assert win.recomputed is not None
     # rows rolled up with (15, 10): exact q, not recomputed -> fitted like ring windows
-    assert not win.archive[win.ts >= 48 * 3600].any()
-    assert win.archive[win.ts < 48 * 3600].all()
+    assert not win.recomputed[win.ts >= 48 * 3600].any()
+    assert win.recomputed[win.ts < 48 * 3600].all()
     # another candidate lag recomputes every row: all archive
-    assert windows_from_archive(cols, tau_h_min=0.0, d_min=20).archive.all()
+    assert windows_from_archive(cols, tau_h_min=0.0, d_min=20).recomputed.all()
     # every row rolled up with the lag: none is an archive (recomputed) hour
     full = {**cols, "q_tau_min": np.full(96, 15.0), "q_d_min": np.full(96, 10.0)}
-    assert not windows_from_archive(full, tau_h_min=15.0, d_min=10).archive.any()
+    assert not windows_from_archive(full, tau_h_min=15.0, d_min=10).recomputed.any()
     # stored q without a lag asked for (lag unknown): archive
-    assert windows_from_archive(cols).archive.all()
+    assert windows_from_archive(cols).recomputed.all()
+
+
+def test_the_window_flag_names_what_it_marks():
+    """Phase 3 review M3: the flag marks archive hours whose q was recomputed (the ones
+    k_n is not fitted on), not every archive hour."""
+    from rtm_core.features import Windows
+
+    assert "recomputed" in Windows._fields and "archive" not in Windows._fields

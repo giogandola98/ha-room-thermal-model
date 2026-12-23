@@ -954,10 +954,10 @@ def test_k_n_is_fitted_on_the_ring_windows_only(case):
     p = fit_zone(both, terms, quantum=0.1)
     assert p.k_n == pytest.approx(p_ring.k_n, rel=1e-9)
     # one joint fit (archive flag dropped) is pulled by the recomputed hours
-    joint = fit_zone(both._replace(archive=None), terms, quantum=0.1)
+    joint = fit_zone(both._replace(recomputed=None), terms, quantum=0.1)
     assert joint.k_n > 1.10 * p.k_n  # 1.15 before the Task 3.4 masks (now 1.146)
     # without archive windows nothing changes: one fit
-    assert fit_zone(ring._replace(archive=np.zeros(len(ring.y), bool)), terms, quantum=0.1) == (
+    assert fit_zone(ring._replace(recomputed=np.zeros(len(ring.y), bool)), terms, quantum=0.1) == (
         p_ring
     )
 
