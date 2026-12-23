@@ -56,6 +56,20 @@ what is migrated and how to go back.
   instead of never pre-heating as `unreachable`. Predictions simulate up to 48 hours.
 - **Downgrade guard**: data written by a newer release make the setup fail with a repair
   issue instead of being overwritten.
+- **Model status sensor** `sensor.<zone>_model_status` (enum: `learning`, `provisional`,
+  `ready`, `stale`, `unreliable`, `no_temperature`, `no_outdoor`, `window_open`): the one
+  entity to gate automations on, with the reasons it is not ready (`reasons`,
+  `missing_inputs`, `preheat_reason`).
+- `sensor.<zone>_preheat_minutes` gains `minutes_p90`, `scenario`, `minutes_alone`,
+  `minutes_together` and `confidence`; the time constant and the dead time gain
+  `emitter_lag_minutes`.
+- Two diagnostics, disabled by default: `sensor.<zone>_outdoor_used` (the outdoor value
+  used, with the raw sensor and weather values) and
+  `binary_sensor.<zone>_window_suspected`.
+- **Repairs**: *input missing* (one per input entity deleted or renamed; the zone keeps
+  working with the others, nothing is reported while Home Assistant starts) and *heat
+  signal never on* (14 days with at least 12 cold days and no heating seen; never for
+  unheated zones or in summer).
 
 ### Changed
 
@@ -71,6 +85,9 @@ what is migrated and how to go back.
 - Store format 2.1 for the zone data plus a separate archive store; config entries move to
   1.2 (new settings `emitter_type` = radiator and `house_scenario` = auto by default).
   Entity ids, unique ids and the `preheat_now` latch are unchanged.
+- An `unheated` zone has only the arrival temperature, the time constant, the model
+  status and the maturity; its other entities are removed from the entity registry. No
+  entity of a heated zone is renamed or removed.
 - `numpy` is now a requirement (Home Assistant already ships it).
 
 ### Known limitations
