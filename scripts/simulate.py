@@ -9,7 +9,9 @@ previous one (hourly fits for 30 days × 3 rooms would take minutes of CPU).
 Per day it prints the learnt parameters, the held-out (rolling-origin) 3-hour RMSE vs
 the persistence baseline, the heat-up duration MAE, the maturity, the status and the
 full-power preheat error versus the simulated truth for a reference scenario
-(17 → 21 °C at the current outdoor mean).
+(17 → 21 °C at the current outdoor mean): like with like, the model's uncalibrated
+full-power minutes against the simulated full-power climb (the published minutes carry
+the episode calibration, which the truth does not have).
 
     python scripts/simulate.py [--days 30] [--fit-hours 24]
 """
@@ -48,7 +50,7 @@ def run_room(spec: syn.RoomSpec, days: int, fit_hours: float) -> dict[int, float
     )
     print(
         " day      a      b(tau h)       c     d   rmse/base    durMAE  mat   "
-        "status        preheat pred/true (err)"
+        "status        full-power pred/true (err)"
     )
     errors: dict[int, float | None] = {}
     next_hour = run.start + timedelta(hours=1)
@@ -122,7 +124,10 @@ def main() -> None:
     t0 = time.perf_counter()
     rooms = [syn.radiator_room(), syn.underfloor_room(), syn.no_outdoor_room()]
     results = {spec.name: run_room(spec, args.days, args.fit_hours) for spec in rooms}
-    print("\n=== summary: preheat error vs truth (17 -> 21 C), minutes")
+    print(
+        "\n=== summary: full-power preheat error vs truth (17 -> 21 C), minutes"
+        " (the calibrated minutes are not compared: the truth has no calibration)"
+    )
     days = [d for d in REPORT_DAYS if d <= args.days]
     print(" room            " + "".join(f"  day {d:<3d}" for d in days))
     for name, errs in results.items():
