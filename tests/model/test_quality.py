@@ -75,14 +75,16 @@ def test_status_is_unreliable_on_implausible_parameters(trained):
 
 
 def test_fit_time_30_days(run_of):
-    """30 days of 5-min data (14-day ring + 16 days of archive) fit well within 3 s."""
+    """30 days of 5-min data (14-day ring + 16 days of archive) fit within 2 s of CPU
+    time (measured 0.25 s on a 2-core dev machine; CPU time, so that a parallel run
+    (``-n 2``) or another process does not make it flaky)."""
     run = run_of("radiator", 30, True)
     m = ZoneModel(ModelConfig())
     m.load_history(run.samples, replace=True)
     assert len(m.ring) <= 14 * 288 + 12 and len(m.archive) >= 15 * 24
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     s = m.fit(run.samples[-1].ts)
-    elapsed = time.perf_counter() - t0
-    print(f"\n30-day fit: {elapsed:.3f} s ({s['ring_rows']} ring rows)")
+    elapsed = time.process_time() - t0
+    print(f"\n30-day fit: {elapsed:.3f} s CPU ({s['ring_rows']} ring rows)")
     assert s["status"] == "ok"
-    assert elapsed < 3.0
+    assert elapsed < 2.0, elapsed

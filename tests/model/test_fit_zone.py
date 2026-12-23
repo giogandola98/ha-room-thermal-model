@@ -575,9 +575,9 @@ def test_fit_zone_on_730_days_of_archive_is_fast():
     fit_zone(win, ("neighbor", "cold_gain"), quantum=0.1)  # warm-up
     best = math.inf
     for _ in range(3):
-        t0 = time.perf_counter()
+        t0 = time.process_time()  # CPU time: robust to -n 2 or load
         p = fit_zone(win, ("neighbor", "cold_gain"), quantum=0.1)
-        best = min(best, time.perf_counter() - t0)
+        best = min(best, time.process_time() - t0)
     assert best < 0.100
     assert p.a == pytest.approx(2.0, rel=0.05)
     assert p.k_n == pytest.approx(0.01, rel=0.25)

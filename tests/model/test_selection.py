@@ -875,7 +875,7 @@ def _tiled_archive(c: Case, days: int) -> dict[str, np.ndarray]:
 def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case):
     c = case("neighbor")
     cols = _tiled_archive(c, 730)
-    t0 = time.perf_counter()
+    t0 = time.process_time()  # CPU time: robust to a parallel run (-n 2) or load
     arch: dict[tuple[float, int], object] = {}
 
     def windows(tau, d):
@@ -890,16 +890,16 @@ def test_full_selection_on_60_days_of_ring_and_730_of_archive_is_affordable(case
 
     tau, d = search_lag(c.ring, fit, "radiator", prep=c.prep)
     p = c.select(tau, d, windows=windows(tau, d))
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
     assert p.reliable, p.reason
     # the archive is the same room (the ring tiled back); before the review fix it was a
     # different room (b_o 0.03, k_n 0.01, sun) and the neighbour term was dropped
     assert "solar" in p.dropped_inputs and "neighbor" in p.terms
     # k_n from the ring windows only (it was 0.023-0.025 on ring + recomputed archive)
     assert p.k_n == pytest.approx(0.015, rel=0.25)
-    # measured 0.3 s (radiator grid) on a 2-core dev machine, 0.9 s under heavy load;
-    # the guard is loose against flaky CI (the per-fit 100 ms budget is checked on a
-    # single fit_zone in test_fit_zone.py)
+    # measured 0.3 s of CPU (radiator grid) on a 2-core dev machine; wall time reached
+    # 1.45 s under -n 2, hence CPU time; the guard is loose against flaky CI (the
+    # per-fit 100 ms budget is checked on a single fit_zone in test_fit_zone.py)
     assert elapsed < 3.0, elapsed
 
 

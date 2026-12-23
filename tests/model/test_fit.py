@@ -131,11 +131,11 @@ def test_production_shaped_fit_is_fast(run_of):
     archive.trim(730)
     assert len(archive) > 17000
     m.archive = archive
-    t0 = time.perf_counter()
+    t0 = time.process_time()  # CPU time: robust to a parallel run (-n 2) or load
     s = m.fit(run.samples[-1].ts + timedelta(hours=1))
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
     assert s["status"] == "ok" and s["archive_rows"] > 17000
-    print(f"\nproduction-shaped fit: {elapsed:.2f} s")
+    print(f"\nproduction-shaped fit: {elapsed:.2f} s CPU")  # measured 0.9 s
     assert elapsed < 3.0, elapsed
 
 
