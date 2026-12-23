@@ -291,12 +291,12 @@ def open_loop_sse(
     return float((err**2).sum()), int(valid.sum())
 
 
-def window_sse(p: ZoneParams, windows: Windows) -> tuple[float, float]:
-    """Weighted squared error of the windows' temperature change predicted by the
-    integral balance of ``p`` (``a·Iq − b_o·Iout − k_n·Inb + c·hours + s·Isun +
-    a1·Iq_cold``, only the terms in ``p.terms``): ``(Σ w·e², Σ w)`` over the windows with
-    every needed value finite. Used by :func:`search_lag` to score archive hours, which
-    have no 5-minute rows for an open-loop run."""
+def window_residuals(p: ZoneParams, windows: Windows) -> tuple[np.ndarray, np.ndarray]:
+    """Residuals ``y − predicted`` of the windows' temperature change under the integral
+    balance of ``p`` (``a·Iq − b_o·Iout − k_n·Inb + c·hours + s·Isun + a1·Iq_cold``,
+    only the terms in ``p.terms``) and the windows' weights, with the weight set to 0
+    where a needed value is not finite. Shared by :func:`window_sse` and the seasonal
+    day levels of :class:`rtm_core.model.ZoneModel`."""
     k_n, s, a1 = room_terms(p)
     pred = p.a * windows.Iq - p.b_o * windows.Iout + p.c * windows.hours
     if k_n > 0:
@@ -308,7 +308,16 @@ def window_sse(p: ZoneParams, windows: Windows) -> tuple[float, float]:
     e = np.asarray(windows.y, dtype=float) - pred
     w = np.asarray(windows.w, dtype=float)
     ok = np.isfinite(e) & np.isfinite(w) & (w > 0)
-    return float((w[ok] * e[ok] ** 2).sum()), float(w[ok].sum())
+    return np.where(ok, e, 0.0), np.where(ok, w, 0.0)
+
+
+def window_sse(p: ZoneParams, windows: Windows) -> tuple[float, float]:
+    """Weighted squared error of the windows' temperature change predicted by the
+    integral balance of ``p`` (:func:`window_residuals`): ``(Σ w·e², Σ w)`` over the
+    windows with every needed value finite. Used by :func:`search_lag` to score archive
+    hours, which have no 5-minute rows for an open-loop run."""
+    e, w = window_residuals(p, windows)
+    return float((w * e**2).sum()), float(w.sum())
 
 
 def lag_candidates(emitter: EmitterKind) -> list[tuple[float, int]]:

@@ -222,3 +222,18 @@ def test_a_migrated_partial_outdoor_zone_uses_its_constant_until_the_refit():
     m.fit(now + timedelta(hours=1))
     assert m.seasonal_outdoor_c is None
     assert m.preheat(now, 17.0, 21.0, 4.0).reason["outdoor_source"] == "current"
+
+
+def test_the_day_levels_use_the_shared_window_residual(monkeypatch):
+    """Phase 3 review M4: the seasonal day levels and window_sse score the windows with
+    one residual (all the model's terms), not a copy of the balance."""
+    import rtm_core.model as model_mod
+
+    calls = []
+    real = model_mod.window_residuals
+    monkeypatch.setattr(model_mod, "window_residuals", lambda p, w: calls.append(1) or real(p, w))
+    run = _run()
+    m = ZoneModel(ModelConfig())
+    m.load_history(run.samples, replace=True)
+    m.fit(run.samples[-1].ts)
+    assert calls

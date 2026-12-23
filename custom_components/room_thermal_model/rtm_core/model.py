@@ -55,6 +55,7 @@ from .emitter import (
     open_loop_sse,
     room_terms,
     search_lag,
+    window_residuals,
     window_sse,
 )
 from .episodes import (
@@ -637,11 +638,9 @@ class ZoneModel(ThermalModel):
             p = fit_zone(w, (), quantum=quantum, tau_h_min=tau, d_min=d)
             if p.b_o <= 0 or not len(w.y):
                 break
-            pred = p.a * w.Iq - p.b_o * w.Iout + p.c * w.hours
-            e = np.asarray(w.y, dtype=float) - pred
-            wt = np.asarray(w.w, dtype=float)
+            e, wt = window_residuals(p, w)
             hrs = np.asarray(w.hours, dtype=float)
-            ok = np.isfinite(e) & np.isfinite(wt) & (wt > 0)
+            ok = wt > 0
             day = np.floor(np.asarray(w.ts, dtype=float) / 86400.0).astype(int)
             new = dict(days)
             for dd in np.unique(day[ok]):
