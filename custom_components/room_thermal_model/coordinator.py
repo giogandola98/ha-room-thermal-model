@@ -26,6 +26,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import (
     CALLBACK_TYPE,
+    CoreState,
     Event,
     EventStateChangedData,
     HomeAssistant,
@@ -33,6 +34,7 @@ from homeassistant.core import (
     callback,
 )
 from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
     async_call_later,
@@ -41,18 +43,23 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
     async_track_utc_time_change,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .adapters import Adapter, AdapterCache
 from .const import (
+    ADAPTER_MERGE_VERSION,
     ARCHIVE_SAVE_DELAY_SECONDS,
     ARCHIVE_SAVE_MARGIN_SECONDS,
     ARRIVAL_MISSING_UPDATES,
     BACKFILL_DAYS,
     BACKUP_KEEP_HOURS,
+    CONF_ARCHIVE_DAYS,
     CONF_ARRIVAL_HOLD_MINUTES,
     CONF_HALF_LIFE_DAYS,
     CONF_HISTORY_DAYS,
+    CONF_HOUSE_SCENARIO,
     CONF_LEAD_QUANTILE,
     CONF_MAX_PREHEAT_MINUTES,
     CONF_MAX_SENSOR_AGE_MINUTES,
@@ -62,9 +69,11 @@ from .const import (
     CONF_TARGET_TEMPERATURE,
     CONF_UPDATE_INTERVAL_MINUTES,
     CONF_ZONE_NAME,
+    DEFAULT_ARCHIVE_DAYS,
     DEFAULT_ARRIVAL_HOLD_MINUTES,
     DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_HISTORY_DAYS,
+    DEFAULT_HOUSE_SCENARIO,
     DEFAULT_LEAD_QUANTILE,
     DEFAULT_MAX_SENSOR_AGE_MINUTES,
     DEFAULT_PREHEAT_PRESET,
@@ -74,6 +83,8 @@ from .const import (
     DOMAIN,
     HISTORY_MERGE_VERSION,
     ISSUE_AFTER_HOURS,
+    ISSUE_HEAT_SIGNAL_NEVER_ON,
+    ISSUE_INPUT_MISSING,
     ISSUE_SETPOINT_BELOW_CURRENT,
     ISSUE_STORAGE_NEWER_VERSION,
     NIGHT_SUN_ELEVATION_DEG,
@@ -89,6 +100,7 @@ from .const import (
     STATUS_NO_TEMPERATURE,
     STATUS_OK,
     STATUS_SETPOINT_BELOW_CURRENT,
+    STATUS_UNHEATED,
     STATUS_UNREACHABLE,
     STATUS_UNRELIABLE,
     TARGET_MODE_CLIMATE,
@@ -98,19 +110,24 @@ from .const import (
 from .forecast import WeatherForecast
 from .history import (
     StatisticsReadError,
+    async_load_neighbor_offsets,
     async_load_neighbor_statistics,
     async_load_statistics_rows,
     async_load_zone_history,
 )
 from .inputs import (
     INVALID_STATES,
+    GapTracker,
     ZoneInputs,
     build_sample,
     climate_max_temp,
     climate_preset_temperature,
     climate_target,
     entity_celsius,
+    sensor_celsius,
+    weather_temperature,
 )
+from .repairs import async_update_heat_signal_issue, async_update_input_issues
 from .rtm_core import ZoneModel, create_model
 from .rtm_core.archive import HourlyArchive
 from .rtm_core.base import (
@@ -123,6 +140,7 @@ from .rtm_core.base import (
     ThermalModel,
     ThermalParameters,
 )
+from .rtm_core.evaluate import Status
 from .rtm_core.sun import elevation_deg
 from .storage import (
     ARCHIVE_SCHEMA,
@@ -137,6 +155,8 @@ _LOGGER = logging.getLogger(__name__)
 type RTMConfigEntry = ConfigEntry[RTMCoordinator]
 
 MODEL_ERRORS = (ArithmeticError, KeyError, TypeError, ValueError)
+# heat_signal_never_on check (see RTMCoordinator._heat_check_mode)
+HEAT_CHECK_RUN, HEAT_CHECK_HOLD, HEAT_CHECK_SKIP = "run", "hold", "skip"
 
 
 @dataclass
@@ -166,6 +186,16 @@ class ZoneData:
     lead_quantile: float | None = None
     hold_cost: tuple[float, float] | None = None  # (K/h lost holding the target, duty)
     last_fit: datetime | None = None
+    # v1 (spec §3.6–3.7): the model status (one of rtm_core.evaluate.Status), why the
+    # parameters are limited, the inputs gone from the entity registry, the heat-signal
+    # check of the last 14 days, the outdoor sources and the window diagnostic
+    model_status: str = "learning"
+    status_reasons: tuple[str, ...] = ()
+    missing_inputs: tuple[str, ...] = ()
+    heat_signal: dict[str, Any] | None = None
+    outdoor_sensor_c: float | None = None
+    outdoor_weather_c: float | None = None
+    window_suspected: bool | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -299,13 +329,36 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self.max_age = timedelta(
             minutes=float(options.get(CONF_MAX_SENSOR_AGE_MINUTES, DEFAULT_MAX_SENSOR_AGE_MINUTES))
         )
+        self._gap_entities = frozenset(
+            e for e in (self.inputs.indoor_entity, *self.inputs.neighbor_sensors) if e
+        )
+        # the heat-signal adapter, resolved once the climate is valid (state restored
+        # from the store in _async_setup)
+        self.adapters = AdapterCache(self.inputs)
+        self.house_scenario: str = str(
+            options.get(CONF_HOUSE_SCENARIO)
+            or entry.data.get(CONF_HOUSE_SCENARIO)
+            or DEFAULT_HOUSE_SCENARIO
+        )
+        self.gaps = GapTracker()  # learnt reporting interval of the indoor / neighbour sensors
+        # neighbour offsets (30-day mean minus the all-valid mean): persisted and rebuilt
+        # from the long-term statistics, so a restart never resets them
+        self.neighbor_offsets: dict[str, float] = {}
+        self._offsets_at: datetime | None = None
         self.lead_quantile: float = float(options.get(CONF_LEAD_QUANTILE, DEFAULT_LEAD_QUANTILE))
         self._below_since: datetime | None = None  # setpoint_below_current with arrival
+        # input_missing: inputs gone from the entity registry (checked once HA runs)
+        self.missing_inputs: tuple[str, ...] = ()
+        # heat_signal_never_on: checked once per hour (the archive changes hourly)
+        self._heat_check_hour: int | None = None
+        self.heat_signal: dict[str, Any] | None = None
         self.model_config = ModelConfig(
             step_minutes=float(SAMPLE_INTERVAL_MINUTES),
             half_life_days=float(options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)),
             history_days=self.history_days,
             max_preheat_minutes=_float_or_none(options.get(CONF_MAX_PREHEAT_MINUTES)),
+            emitter_type=self.inputs.emitter_type,
+            archive_days=float(options.get(CONF_ARCHIVE_DAYS) or DEFAULT_ARCHIVE_DAYS),
         )
         self.model: ThermalModel = create_model(self.model_config)
         self.forecast: WeatherForecast | None = (
@@ -350,10 +403,26 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     def _states(self) -> dict[str, State | None]:
         return {e: self.hass.states.get(e) for e in self.inputs.sample_entities}
 
+    def _climate_state(self) -> State | None:
+        return self.hass.states.get(self.inputs.climate) if self.inputs.climate else None
+
+    @property
+    def adapter(self) -> Adapter:
+        """The zone's heat-signal adapter (resolved from the current states if needed)."""
+        return self.adapters.get(self._states())
+
     def current_sample(self, ts: datetime | None = None) -> Sample:
         """Sample built from the current states of the inputs."""
+        states = self._states()
         return build_sample(
-            self.inputs, self._states(), ts or dt_util.utcnow(), self.system_unit, self.max_age
+            self.inputs,
+            states,
+            ts or dt_util.utcnow(),
+            self.system_unit,
+            self.max_age,
+            self.gaps,
+            self.neighbor_offsets,
+            self.adapters.get(states),
         )
 
     async def _async_model_job(self, func: Any, *args: Any) -> Any:
@@ -410,6 +479,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         self._store_extra = {k: v for k, v in stored.items() if k not in self._store_data()}
         self.backfill_end_ts = _float_or_none(stored.get("backfill_end_ts"))
+        self._restore_neighbor_offsets(stored.get("neighbor_offsets"))
+        # the learnt reporting gaps: a restart keeps the adaptive staleness (README)
+        self.gaps = GapTracker.from_dict(stored.get("gaps"), self._gap_entities)
+        self.adapters = AdapterCache(self.inputs, stored.get("adapter"))
         self.v1_backup_at = _parse_dt(stored.get("v1_backup_at"))
         ok = stored.get("backup_ok_hours")
         self.backup_ok_hours = ok if isinstance(ok, int) and not isinstance(ok, bool) else None
@@ -446,7 +519,14 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self.last_fit = _parse_dt(stored.get("last_fit"))
         self.bootstrapped = bool(stored.get("bootstrapped")) and self.snapshot is not None
         self.history_merged = int(stored.get("history_merged") or 0)
-        self.latch = Latch.from_dict(stored.get("latch")) if self.inputs.arrival_sensor else None
+        # an unheated zone never pre-heats: a stored latch is dropped
+        self.latch = (
+            Latch.from_dict(stored.get("latch"))
+            if self.inputs.arrival_sensor and not self.inputs.unheated
+            else None
+        )
+        if self.latch is None and stored.get("latch"):
+            self._dirty = True
         if inputs_changed and self.snapshot is not None:
             # the data stays (and the recorder history of the new inputs is merged over
             # it below); only the parameters learnt from the old inputs are dropped
@@ -459,6 +539,16 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.history_merged = 0
             self._dirty = True
         self._async_subscribe()
+        # a bootstrap or a history merge reads the offsets itself first: only one read
+        retrain_scheduled = not self.bootstrapped or self.history_merged < HISTORY_MERGE_VERSION
+        if (
+            len(self.inputs.neighbor_sensors) > 1
+            and not self.neighbor_offsets
+            and not retrain_scheduled
+        ):
+            self.config_entry.async_create_background_task(
+                self.hass, self._async_refresh_neighbor_offsets(), f"{DOMAIN}_nb_offsets"
+            )
         self._queue_sample(dt_util.utcnow())
         if not self.bootstrapped:
             self.bootstrapping = True
@@ -466,13 +556,24 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 self.hass, self.async_retrain(bootstrap=True), f"{DOMAIN}_bootstrap"
             )
         elif self.history_merged < HISTORY_MERGE_VERSION:
+            # data merged before the adapters learnt their signal through hvac_action
+            # (VTherm): re-merged through the adapter, then refitted once without the
+            # 20 %/day limit (rows older than the recorder keep their old effort)
+            # (after an input change the parameters are reset anyway: a normal refit)
+            free_refit = (
+                not inputs_changed
+                and self.history_merged < ADAPTER_MERGE_VERSION
+                and self.snapshot is not None
+            )
             # one-off merge of the recorder history after an upgrade (fills the setpoint
             # column of old data) or an input change; a pending statistics back-fill
             # (after the v0.5 upgrade) runs inside it
             self.config_entry.async_create_background_task(
                 self.hass,
                 self.async_retrain(
-                    rebuild_outdoor=rebuild_outdoor, backfill_neighbors=backfill_neighbors
+                    rebuild_outdoor=rebuild_outdoor,
+                    backfill_neighbors=backfill_neighbors,
+                    free_refit=free_refit,
                 ),
                 f"{DOMAIN}_history_merge",
             )
@@ -492,6 +593,41 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         changed = set(map(str, stored_inputs)) ^ set(self.inputs.signature)
         outdoor = {e for e in (self.inputs.outdoor_sensor, self.inputs.weather) if e}
         return any(e in outdoor or e.startswith(("@outdoor_mode", "weather.")) for e in changed)
+
+    def _restore_neighbor_offsets(self, raw: Any) -> None:
+        """Stored offsets of the current neighbour sensors (anything else is dropped)."""
+        self.neighbor_offsets = {}
+        if not isinstance(raw, dict):
+            return
+        for entity in self.inputs.neighbor_sensors:
+            value = _float_or_none(raw.get(entity))
+            if value is not None:
+                self.neighbor_offsets[entity] = value
+
+    async def _async_refresh_neighbor_offsets(self, max_age: timedelta | None = None) -> None:
+        """Recompute the neighbour offsets from the last 30 days of statistics (at most
+        every ``max_age``; a failed or empty read keeps the stored ones)."""
+        now = dt_util.utcnow()
+        if (
+            len(self.inputs.neighbor_sensors) < 2
+            or self._unloading
+            or (
+                max_age is not None
+                and self._offsets_at is not None
+                and now - self._offsets_at < max_age
+            )
+        ):
+            return
+        offsets = await async_load_neighbor_offsets(
+            self.hass, self.inputs, now, self.neighbor_offsets
+        )
+        if offsets is None:
+            return
+        self._offsets_at = now
+        if offsets != self.neighbor_offsets:
+            self.neighbor_offsets = offsets
+            self._dirty = True
+            self._schedule_save(now)
 
     @callback
     def _async_subscribe(self) -> None:
@@ -514,6 +650,24 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._unsub_stop = self.hass.bus.async_listen_once(
             EVENT_HOMEASSISTANT_STOP, self._async_handle_stop
         )
+        inputs = frozenset(self.inputs.all_entities)
+
+        @callback
+        def _is_input(data: er.EventEntityRegistryUpdatedData) -> bool:
+            return data["entity_id"] in inputs or data.get("old_entity_id") in inputs
+
+        # an input deleted or renamed in the entity registry: checked at once
+        self._unsubs.append(
+            self.hass.bus.async_listen(
+                er.EVENT_ENTITY_REGISTRY_UPDATED,
+                self._async_refresh_soon,
+                event_filter=_is_input,
+            )
+        )
+        if self.hass.state is not CoreState.running:
+            # input_missing is checked only once HA has started (inputs load in any
+            # order at startup): the first check right then
+            self._unsubs.append(async_at_started(self.hass, self._async_refresh_soon))
 
     @callback
     def _async_unsubscribe(self) -> None:
@@ -589,6 +743,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         await self._async_snapshot(force=True)
         if self._unloading:
             return
+        try:
+            await self._async_refresh_neighbor_offsets(timedelta(hours=24))
+        except Exception:  # noqa: BLE001 - never let the offsets stop the hourly job
+            _LOGGER.warning("Neighbour offsets of %s not refreshed", self.zone_name, exc_info=True)
         if self.backup_ok_hours is not None and self.backup_ok_hours >= BACKUP_KEEP_HOURS:
             await self.storage.async_remove_backup()
             _LOGGER.info("Removed the v1 backup of %s", self.zone_name)
@@ -598,10 +756,39 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     # ------------------------------------------------------------------ samples
 
     @callback
-    def _async_handle_state_event(self, event: Event[EventStateChangedData]) -> None:
-        if event.data["new_state"] is None or self._unloading:
+    def _async_refresh_soon(self, _event: Any = None) -> None:
+        """Check the inputs now (an input removed or renamed, HA started): the issues at
+        once, the entities at the next (debounced) refresh when the result changed."""
+        if self._unloading:
             return
+        before = self.missing_inputs
+        self._async_update_input_issues()
+        if self.missing_inputs != before:
+            self.config_entry.async_create_background_task(
+                self.hass, self.async_request_refresh(), f"{DOMAIN}_input_refresh"
+            )
+
+    @callback
+    def _async_update_input_issues(self) -> None:
+        """input_missing: one issue per input gone (only once HA runs)."""
+        self.missing_inputs = self._missing_inputs()
+        if self.hass.state is CoreState.running:
+            async_update_input_issues(
+                self.hass, self.config_entry.entry_id, self.zone_name, self.missing_inputs
+            )
+
+    @callback
+    def _async_handle_state_event(self, event: Event[EventStateChangedData]) -> None:
+        if self._unloading:
+            return
+        if event.data["new_state"] is None:
+            self._async_refresh_soon()  # an input removed: the input_missing check
+            return
+        if event.data["old_state"] is None:
+            self._async_refresh_soon()  # an input (re)added, e.g. its integration reloaded
         entity_id = event.data["entity_id"]
+        if entity_id in self._gap_entities:
+            self.gaps.update(entity_id, event.data["new_state"].last_updated)  # O(1)
         if entity_id != self.inputs.arrival_sensor:
             self._debounced_sample(entity_id, event.data["new_state"].last_updated)
         # Debounced by the coordinator (immediate first call, then 10 s cooldown).
@@ -666,12 +853,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
 
     def _target(self) -> tuple[float, str]:
         if self.target_mode == TARGET_MODE_CLIMATE:
-            target = climate_target(self.hass.states.get(self.inputs.climate), self.system_unit)
+            target = climate_target(self._climate_state(), self.system_unit)
             if target is not None:
                 return target, TARGET_MODE_CLIMATE
         if self.target_mode == TARGET_MODE_CLIMATE_PRESET:
             target = climate_preset_temperature(
-                self.hass.states.get(self.inputs.climate), self.preheat_preset, self.system_unit
+                self._climate_state(), self.preheat_preset, self.system_unit
             )
             if target is not None:
                 return target, TARGET_MODE_CLIMATE_PRESET
@@ -706,6 +893,61 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if status != STATUS_SETPOINT_BELOW_CURRENT or self.target_mode != TARGET_MODE_CLIMATE:
             self._below_since = None
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    def _missing_inputs(self) -> tuple[str, ...]:
+        """Inputs gone: no state and no entity registry entry (deleted or renamed).
+
+        An input with a registry entry but no state is not loaded (its integration starts
+        later, failed, or the entity is disabled): not reported. Nothing is checked
+        before HA has started (inputs load in any order then): the last result stays.
+        """
+        if self.hass.state is not CoreState.running:
+            return self.missing_inputs
+        registry = er.async_get(self.hass)
+        return tuple(
+            e
+            for e in dict.fromkeys(self.inputs.all_entities)
+            if self.hass.states.get(e) is None and registry.async_get(e) is None
+        )
+
+    def _heat_check_mode(self, climate_state: State | None) -> str:
+        """heat_signal_never_on is checked only where silence means a broken signal.
+
+        ``skip`` (no result, issue deleted): an unheated zone; the ``climate_fallback``
+        adapter (the effort is inferred from the target against the room, so it proves
+        nothing); a climate whose HVAC mode the user switched off (a holiday, the heating
+        off on purpose; only the current mode: the ring keeps no HVAC mode).
+        ``hold`` (the last result and its issue stay, nothing is checked): a climate
+        ``off`` by itself while the user's mode is on (Versatile Thermostat auto
+        start/stop: ``requested_state.hvac_mode`` not off, or ``hvac_off_reason``
+        ``auto_start_stop``). ``run`` otherwise."""
+        if self.inputs.unheated:
+            return HEAT_CHECK_SKIP
+        adapter = self.adapters.adapter
+        if adapter is not None and adapter.name == "climate_fallback":
+            return HEAT_CHECK_SKIP
+        if climate_state is None or climate_state.state != "off":
+            return HEAT_CHECK_RUN
+        attrs = climate_state.attributes
+        requested = attrs.get("requested_state")
+        user_mode = requested.get("hvac_mode") if isinstance(requested, dict) else None
+        if isinstance(user_mode, str) and user_mode:
+            return HEAT_CHECK_HOLD if user_mode != "off" else HEAT_CHECK_SKIP
+        if attrs.get("hvac_off_reason") == "auto_start_stop":
+            return HEAT_CHECK_HOLD
+        return HEAT_CHECK_SKIP
+
+    def _outdoor_sensor_c(self) -> float | None:
+        sensor = self.inputs.outdoor_sensor
+        return sensor_celsius(self.hass.states.get(sensor)) if sensor else None
+
+    def _outdoor_weather_c(self) -> float | None:
+        weather = self.inputs.weather
+        return (
+            weather_temperature(self.hass.states.get(weather), self.system_unit)
+            if weather
+            else None
+        )
 
     async def _async_get_forecast(self, now: datetime) -> list[ForecastPoint]:
         if self.forecast is None:
@@ -754,7 +996,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         arrival = parse_arrival(arrival_state, now)
         indoor = current.indoor_c
         outdoor = current.outdoor_c
-        climate_state = self.hass.states.get(self.inputs.climate)
+        climate_state = self._climate_state()
         # the climate's max setpoint caps the maximum reachable temperature
         max_c = climate_max_temp(climate_state, self.system_unit)
         # a setback setpoint below the room: the thermostat holds it, the room does not
@@ -768,22 +1010,41 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             else None
         )
         lead_quantile = self.lead_quantile
+        unheated = self.inputs.unheated
+        hour = int(now.timestamp() // 3600)
+        # never for an unheated zone (no heat signal by design), nor while it cannot
+        # tell anything (heating switched off on purpose, an inferred effort)
+        heat_mode = self._heat_check_mode(climate_state)
+        heat_check_on = heat_mode != HEAT_CHECK_SKIP
+        if not heat_check_on:
+            self._heat_check_hour, self.heat_signal = None, None
+        # auto-stopped (VTherm): the last result and its issue stay, nothing is checked
+        heat_check_due = heat_mode == HEAT_CHECK_RUN and hour != self._heat_check_hour
 
         def predict() -> tuple[Any, ...]:
             """The model's predictions (CPU work: run in the executor, under the lock)."""
             parameters = self.model.parameters()
             quality = self.model.quality()
+            status_info = (
+                str(self.model.status(now)),
+                tuple(self.model.status_reasons()),
+                self.model.window_suspected(),
+                self.model.heat_signal_check(now) if heat_check_due else self.heat_signal,
+            )
             hold_cost = self.model.hold_cost(target_c, outdoor)
             estimate: PreheatEstimate | None = None
             coast_c: float | None = None
             lead: float | None = None
             if indoor is not None and parameters is not None:
-                estimate = self.model.preheat(now, indoor, target_c, outdoor, forecast, max_c)
+                # an unheated zone (no heat source) only coasts: never a preheat
+                if not unheated:
+                    estimate = self.model.preheat(now, indoor, target_c, outdoor, forecast, max_c)
                 if arrival is not None:
                     minutes = (arrival - now).total_seconds() / 60.0
                     coast_c = self.model.coast(
                         now, indoor, minutes, outdoor, forecast, floor_c=floor_c
                     )
+                if arrival is not None and not unheated:
                     start = self.model.latest_start(
                         now,
                         indoor,
@@ -799,20 +1060,41 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                     # lead = the heat-up time before the arrival (v0.5 semantics: a
                     # start already past gives the full heat-up from now)
                     lead = None if start is None else minutes - start
-            return parameters, quality, hold_cost, estimate, coast_c, lead
+            return parameters, quality, hold_cost, estimate, coast_c, lead, status_info
 
         try:
-            parameters, quality, hold_cost, estimate, coast_c, lead = await self._async_model_job(
-                predict
-            )
+            (
+                parameters,
+                quality,
+                hold_cost,
+                estimate,
+                coast_c,
+                lead,
+                status_info,
+            ) = await self._async_model_job(predict)
         except MODEL_ERRORS as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="update_failed",
                 translation_placeholders={"zone": self.zone_name, "error": str(err)},
             ) from err
+        model_status, reasons, window_suspected, heat_signal = status_info
+        if heat_check_due:
+            self._heat_check_hour = hour
+            self.heat_signal = heat_signal
+        if indoor is None and model_status != Status.STALE:
+            # the room temperature is missing now (the model sees it a few samples later)
+            model_status = str(Status.NO_TEMPERATURE)
+        never_on = bool(heat_signal and heat_signal.get("never_on"))
+        if never_on:
+            reasons = (*reasons, ISSUE_HEAT_SIGNAL_NEVER_ON)
+        self._async_update_input_issues()
+        if self.missing_inputs:
+            reasons = (*reasons, ISSUE_INPUT_MISSING)
         if indoor is None:
             status = STATUS_NO_TEMPERATURE
+        elif unheated:
+            status = STATUS_UNHEATED
         elif parameters is None or estimate is None:
             status = STATUS_LEARNING
         elif estimate.reason.get("status") == "no_outdoor":
@@ -892,9 +1174,22 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             lead_quantile=self.lead_quantile,
             hold_cost=hold_cost,
             last_fit=self.last_fit,
+            model_status=model_status,
+            status_reasons=tuple(dict.fromkeys(reasons)),
+            missing_inputs=self.missing_inputs,
+            heat_signal=heat_signal,
+            outdoor_sensor_c=self._outdoor_sensor_c(),
+            outdoor_weather_c=self._outdoor_weather_c(),
+            window_suspected=window_suspected,
         )
         self._schedule_timers(data, now)
         self._update_setpoint_issue(status, now)
+        async_update_heat_signal_issue(
+            self.hass,
+            self.config_entry.entry_id,
+            self.zone_name,
+            heat_signal if heat_check_on else None,
+        )
         await self._async_snapshot(force=fitted)
         return data
 
@@ -993,6 +1288,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "backfill_end_ts": self.backfill_end_ts,
             "v1_backup_at": self.v1_backup_at.isoformat() if self.v1_backup_at else None,
             "backup_ok_hours": self.backup_ok_hours,
+            "neighbor_offsets": self.neighbor_offsets,
+            "adapter": self.adapters.state(),
+            "gaps": self.gaps.to_dict(),
         }
 
     # ------------------------------------------------------------------ actions
@@ -1004,6 +1302,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         rebuild_outdoor: bool = False,
         backfill_neighbors: bool = False,
         backfill: bool = False,
+        free_refit: bool = False,
     ) -> int:
         """Merge the recorder history into the model data (or replace the data with it).
 
@@ -1014,6 +1313,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         first setup, the retrain service) or a pending back-fill (after the v0.5 upgrade)
         the archive is back-filled from the long-term statistics before the fit
         (:meth:`async_backfill_statistics`); an input change alone does not re-import.
+        ``free_refit``: the fit after the merge runs (always) without the 20 %/day limit.
         The one-off history merge flag is set even when the recorder returns nothing.
         Returns the number of samples loaded.
         """
@@ -1021,8 +1321,14 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         async with self._retrain_lock:
             imported = 0
             try:
+                await self._async_refresh_neighbor_offsets()
                 samples = await async_load_zone_history(
-                    self.hass, self.inputs, self.history_days, self.max_age
+                    self.hass,
+                    self.inputs,
+                    self.history_days,
+                    self.max_age,
+                    self.neighbor_offsets or None,
+                    self.gaps,
                 )
                 _LOGGER.debug("History for %s: %d samples", self.zone_name, len(samples))
                 if samples:
@@ -1043,7 +1349,16 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 if backfill or self.backfill_end_ts is not None:
                     imported = (await self._async_backfill())["rows"]
                 await self._async_flush_samples()
-                await self._async_fit_if_due(dt_util.utcnow(), force=bool(samples or imported))
+                allow = getattr(self.model, "allow_free_step", None)
+                # every zone below merge version 3, whatever its adapter: at setup the
+                # adapter can still be provisional (a VTherm restores its attributes late),
+                # and a demand % differs from the binary signal too; for a zone whose u did
+                # not change the free step only lets one fit move further (benign)
+                if free_refit and allow is not None:
+                    await self._async_model_job(allow)
+                await self._async_fit_if_due(
+                    dt_util.utcnow(), force=bool(samples or imported or free_refit)
+                )
                 self.bootstrapped = True
                 self.history_merged = HISTORY_MERGE_VERSION
             finally:
@@ -1073,7 +1388,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if backfill_neighbors:
             start = history_start - timedelta(days=self.history_days)
             points = await async_load_neighbor_statistics(
-                self.hass, self.inputs, start, history_start
+                self.hass, self.inputs, start, history_start, self.neighbor_offsets or None
             )
             filled = await self._async_model_job(self.model.fill_neighbor, points, before)
             _LOGGER.info(
@@ -1114,13 +1429,16 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         the result then has ``"failed": True``. Any other error is logged with its
         traceback and handled the same way (the bootstrap goes on).
         """
+        await self._async_refresh_neighbor_offsets(timedelta(hours=24))
         if not isinstance(self.model, ZoneModel) or "recorder" not in self.hass.config.components:
             return {"rows": 0, "new": 0}
         end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         full = end - timedelta(days=BACKFILL_DAYS)
         start = full if days is None else max(full, end - timedelta(days=float(days)))
         try:
-            rows = await async_load_statistics_rows(self.hass, self.inputs, start, end, full)
+            rows = await async_load_statistics_rows(
+                self.hass, self.inputs, start, end, full, self.neighbor_offsets or None
+            )
             added = await self._async_model_job(self.model.import_backfill, rows) if rows else 0
         except StatisticsReadError as err:
             # the database could not be read: a warning, no traceback

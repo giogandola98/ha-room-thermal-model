@@ -68,12 +68,15 @@ async def test_entity_ids_without_arrival(hass: HomeAssistant, fake_model: None)
     entry = await setup_entry(hass, make_entry(hass))
     registry = er.async_get(hass)
     entities = er.async_entries_for_config_entry(registry, entry.entry_id)
-    assert {e.entity_id for e in entities} == {f"sensor.{SLUG}_{k}" for k in BASE_SENSORS}
+    # v1 (Task 5.4) adds the status and two diagnostics (disabled by default)
+    assert {e.entity_id for e in entities} == {
+        f"sensor.{SLUG}_{k}" for k in (*BASE_SENSORS, "model_status", "outdoor_used")
+    } | {f"binary_sensor.{SLUG}_window_suspected"}
     for entity in entities:
         key = entity.entity_id.split(".", 1)[1].removeprefix(f"{SLUG}_")
         assert entity.unique_id == f"{entry.entry_id}_{key}"
         assert entity.translation_key == key
-    diag = {"time_constant", "heating_rate", "dead_time"}
+    diag = {"time_constant", "heating_rate", "dead_time", "outdoor_used", "window_suspected"}
     for entity in entities:
         is_diag = entity.unique_id.removeprefix(f"{entry.entry_id}_") in diag
         assert (entity.entity_category is not None) == is_diag
@@ -228,7 +231,7 @@ async def test_store_round_trip(
     assert stored["version"] == 2
     assert stored["minor_version"] == 1
     assert stored["data"]["schema"] == 2
-    assert stored["data"]["history_merged"] == 2
+    assert stored["data"]["history_merged"] == 3
     assert stored["data"]["bootstrapped"] is True
     assert stored["data"]["model"]["fake"] is True
 
@@ -298,7 +301,7 @@ async def test_changed_inputs_keep_data_reset_parameters(
         "last_fit": None,
         "bootstrapped": True,
         "inputs": [CLIMATE],
-        "history_merged": 2,
+        "history_merged": 3,
     }
     stored = {"version": 2, "minor_version": 1, "key": key, "data": document}
 
@@ -320,7 +323,7 @@ async def test_changed_inputs_keep_data_reset_parameters(
     assert no_history.call_count == 1
     assert model.params is None
     assert model.parameter_resets == 1 and model.resets == 0  # data kept
-    assert entry.runtime_data.history_merged == 2
+    assert entry.runtime_data.history_merged == 3
 
 
 async def test_store_without_history_merge_is_merged_with_history_once(
@@ -350,11 +353,11 @@ async def test_store_without_history_merge_is_merged_with_history_once(
     assert coordinator.model.params is not None  # learning kept
     assert coordinator.model.resets == 0
     assert coordinator.model.history_calls == [False]  # merged, not replaced
-    assert coordinator.history_merged == 2
+    assert coordinator.history_merged == 3
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert hass_storage[key]["minor_version"] == 1
-    assert hass_storage[key]["data"]["history_merged"] == 2
+    assert hass_storage[key]["data"]["history_merged"] == 3
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -372,7 +375,7 @@ async def test_history_merge_flag_set_without_recorder_data(
     hass_storage[key] = {"version": 2, "minor_version": 1, "key": key, "data": document}
     await setup_entry(hass, entry)
     assert no_history.call_count == 1
-    assert entry.runtime_data.history_merged == 2
+    assert entry.runtime_data.history_merged == 3
     assert entry.runtime_data.model.params is not None
 
 
@@ -435,7 +438,7 @@ async def test_store_without_latch_loads_unlatched(
         "last_fit": None,
         "bootstrapped": True,
         "inputs": [CLIMATE],
-        "history_merged": 2,
+        "history_merged": 3,
     }
     hass_storage[key] = {"version": 2, "minor_version": 1, "key": key, "data": document}
     await setup_entry(hass, entry)

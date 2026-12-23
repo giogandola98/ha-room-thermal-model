@@ -15,6 +15,7 @@ from custom_components.room_thermal_model.const import (
     CONF_NEIGHBOR_SENSORS,
     CONF_OUTDOOR_MODE,
     CONF_OUTDOOR_SENSOR,
+    CONF_ROOM_SENSOR,
     CONF_WEATHER,
     CONF_ZONE_NAME,
     DOMAIN,
@@ -31,6 +32,7 @@ from custom_components.room_thermal_model.rtm_core.base import Sample
 from .conftest import (
     CLIMATE,
     OUTDOOR,
+    ROOM,
     WEATHER,
     FakeModel,
     climate_attrs,
@@ -99,7 +101,7 @@ def test_from_data_and_signature() -> None:
 
 
 def test_neighbor_temperature() -> None:
-    """Mean of all neighbours; missing when one is invalid or stale."""
+    """Mean of the valid, current neighbours; missing only when none is."""
     inputs = ZoneInputs(climate=CLIMATE, neighbor_sensors=(NB1, NB2))
     states = {NB1: _temp(NB1, "20.0", T0), NB2: _temp(NB2, "18.0", T0)}
     assert neighbor_temperature(inputs, states) == pytest.approx(19.0)
@@ -107,6 +109,11 @@ def test_neighbor_temperature() -> None:
     late = T0 + timedelta(hours=2)
     assert neighbor_temperature(inputs, states, late, timedelta(hours=1)) is None
     states[NB2] = State(NB2, "unavailable")
+    assert neighbor_temperature(inputs, states) == pytest.approx(20.0)  # partial mean
+    assert neighbor_temperature(inputs, states, offsets={NB1: 1.0, NB2: -1.0}) == pytest.approx(
+        19.0
+    )  # de-biased: where the mean of both sat
+    states[NB1] = State(NB1, "unknown")
     assert neighbor_temperature(inputs, states) is None
     assert neighbor_temperature(ZoneInputs(climate=CLIMATE), states) is None
     sample = build_sample(
@@ -115,7 +122,7 @@ def test_neighbor_temperature() -> None:
         T0,
         C,
     )
-    assert sample.neighbor_c is None  # NB2 missing
+    assert sample.neighbor_c == pytest.approx(20.0)  # NB2 missing: the partial mean
     assert NB1 in inputs.sample_entities and NB2 in inputs.sample_entities
 
 
@@ -128,30 +135,36 @@ def test_history_carries_neighbors() -> None:
     assert samples[-1].neighbor_c == pytest.approx(20.5)
 
 
+async def _reconfigure(hass: HomeAssistant, entry: Any, surroundings: dict[str, Any]) -> Any:
+    flow = hass.config_entries.flow
+    result = await entry.start_reconfigure_flow(hass)
+    room = {CONF_ZONE_NAME: "Lounge", CONF_CLIMATE: CLIMATE, CONF_ROOM_SENSOR: ROOM}
+    result = await flow.async_configure(result["flow_id"], room)
+    result = await flow.async_configure(result["flow_id"], {CONF_CLIMATE: CLIMATE})
+    result = await flow.async_configure(result["flow_id"], surroundings)
+    await hass.async_block_till_done()
+    return result
+
+
 async def test_reconfigure_stores_mode_and_neighbors(hass: HomeAssistant) -> None:
     """The reconfigure step stores the neighbours and a non-default outdoor mode."""
     set_inputs(hass, full=True)
     entry = await setup_entry(hass, make_entry(hass, full=True))
-    result = await entry.start_reconfigure_flow(hass)
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"],
+    # Task 5.3: three steps (room → heating → surroundings); the assertions are unchanged
+    result = await _reconfigure(
+        hass,
+        entry,
         {
-            CONF_ZONE_NAME: "Lounge",
             CONF_OUTDOOR_SENSOR: OUTDOOR,
             CONF_WEATHER: WEATHER,
             CONF_OUTDOOR_MODE: "min",
             CONF_NEIGHBOR_SENSORS: [NB1],
         },
     )
-    await hass.async_block_till_done()
     assert result["type"] is FlowResultType.ABORT
     assert entry.data[CONF_OUTDOOR_MODE] == "min"
     assert entry.data[CONF_NEIGHBOR_SENSORS] == [NB1]
-    result = await entry.start_reconfigure_flow(hass)
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_ZONE_NAME: "Lounge", CONF_OUTDOOR_MODE: "sensor"}
-    )
-    await hass.async_block_till_done()
+    await _reconfigure(hass, entry, {CONF_OUTDOOR_MODE: "sensor"})
     assert CONF_OUTDOOR_MODE not in entry.data  # the default is not stored
     assert CONF_NEIGHBOR_SENSORS not in entry.data
 
@@ -189,7 +202,7 @@ async def test_input_change_rebuilds_older_data(
             "last_fit": None,
             "bootstrapped": True,
             "inputs": stored_inputs,
-            "history_merged": 2,
+            "history_merged": 3,
         },
     }
     no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]
@@ -228,10 +241,13 @@ async def test_input_change_rebuilds_older_data(
     assert hass_storage[key]["data"]["inputs"] == signature
 
 
-def test_neighbor_points_need_every_sensor() -> None:
-    """Hourly points are the mean of all neighbours, at mid-hour."""
+def test_neighbor_points_use_the_valid_sensors_with_offsets() -> None:
+    """Hourly points are the offset-corrected mean of the valid neighbours, at mid-hour."""
     stats = {
         NB1: [{"start": 0.0, "mean": 20.0}, {"start": 3600.0, "mean": 21.0}],
         NB2: [{"start": 0.0, "mean": 18.0}, {"start": 3600.0, "mean": None}],
     }
-    assert _neighbor_points(stats, (NB1, NB2)) == [(1800.0, 19.0)]
+    # no offsets given: zeros (no window-derived offsets); with them, de-biased
+    assert _neighbor_points(stats, (NB1, NB2)) == [(1800.0, 19.0), (5400.0, 21.0)]
+    offsets = {NB1: 1.0, NB2: -1.0}
+    assert _neighbor_points(stats, (NB1, NB2), offsets) == [(1800.0, 19.0), (5400.0, 20.0)]

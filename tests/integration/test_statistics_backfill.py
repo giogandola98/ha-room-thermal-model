@@ -134,7 +134,16 @@ async def test_neighbours_average_over_available_sensors(hass: HomeAssistant, re
     recorder["stats"][NEIGHBOR_B] = series(lambda h: 20.0)[:10]  # only the first 10 hours
     rows = await load(hass, inputs(neighbor_sensors=(NEIGHBOR_A, NEIGHBOR_B)))
     assert rows[0].nb_mean == pytest.approx(18.0)
+    # no offsets given: zeros, so with only A reporting the mean follows A
     assert rows[-1].nb_mean == pytest.approx(16.0)
+    rows = await async_load_statistics_rows(
+        hass,
+        inputs(neighbor_sensors=(NEIGHBOR_A, NEIGHBOR_B)),
+        T0,
+        T0 + timedelta(hours=HOURS),
+        neighbor_offsets={NEIGHBOR_A: -2.0, NEIGHBOR_B: 2.0},
+    )
+    assert rows[0].nb_mean == pytest.approx(18.0) and rows[-1].nb_mean == pytest.approx(18.0)
 
 
 async def test_gap_drops_the_hour_after_it(hass: HomeAssistant, recorder) -> None:

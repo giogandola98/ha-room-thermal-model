@@ -3,72 +3,85 @@
     "step": {
       "user": {
         "title": "Zone hinzufügen",
-        "description": "Lernt aus dem Verlauf, wie schnell sich diese Zone aufheizt, und gibt an, wie viele Minuten Heizen nötig sind, um die Zieltemperatur zu erreichen.",
+        "description": "Schritt 1 von 3: der Raum. Heatcast lernt, wie schnell diese Zone aufheizt, und sagt, wie viele Minuten Heizen sie bis zum Ziel braucht. Ein Raumtemperatursensor oder ein Thermostat genügt; alles andere ist optional.",
         "data": {
           "zone_name": "Zonenname",
-          "climate_entity": "Thermostat (climate)",
           "room_temperature_sensor": "Raumtemperatursensor",
-          "heating_effort_sensor": "Heizleistungssensor",
-          "heat_source_entity": "Wärmequelle",
-          "outdoor_temperature_sensor": "Außentemperatursensor",
-          "weather_entity": "Wetter-Entität",
-          "outdoor_mode": "Quelle der Außentemperatur",
-          "neighbor_temperature_sensors": "Sensoren der Nachbarräume",
-          "arrival_sensor": "Ankunftszeitsensor",
-          "target_mode": "Zieltemperatur",
-          "target_temperature": "Festes Ziel",
-          "preheat_preset": "Vorheiz-Preset",
-          "target_entity": "Zielsensor"
+          "climate_entity": "Thermostat (climate)",
+          "emitter_type": "Art des Heizkörpers"
         },
         "data_description": {
           "zone_name": "Name der Zone (Raum oder Heizzone); wird auch für die Entitäts-IDs verwendet.",
-          "climate_entity": "Climate-Entität der Zone. Verwendet current_temperature, hvac_action, temperature (Ziel) und den HVAC-Modus.",
-          "room_temperature_sensor": "Optional. Ersetzt die current_temperature des Thermostats (z. B. ein Sensor fern vom Heizkörper).",
-          "heating_effort_sensor": "Optional. Heizbedarf in % (0-100), z. B. Ventilöffnung. Ohne ihn wird der Bedarf aus hvac_action abgeleitet (heating = 100 %, idle/off = 0 %).",
-          "heat_source_entity": "Optional. Entität, die an ist, solange der Kessel / die Wärmepumpe tatsächlich Wärme erzeugt (z. B. Binärsensor „Heizung aktiv“ des Kessels oder die Brennerleistung: > 0 = an). Das Thermostat meldet oft Heizen bei stehendem Kessel; damit zählt Heizen nur bei laufender Wärmequelle.",
-          "outdoor_temperature_sensor": "Optional. Aktuelle Außentemperatur (der Verlauf wird zum Lernen verwendet).",
-          "weather_entity": "Optional. Vorhersage für das Vorheizfenster (stündlich, sonst zweimal täglich, sonst täglich) und Außentemperatur, wenn kein Außensensor gesetzt ist.",
-          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen.",
-          "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur.",
-          "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Homeward): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen.",
-          "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
-          "target_temperature": "Ziel im festen Modus (auch Rückfallwert, wenn das Thermostat keine Solltemperatur hat).",
-          "preheat_preset": "Im Preset-Modus: Preset, dessen Temperatur (preset_temperatures.PRESET_temp (PRESET = this preset)) das Vorheizziel ist, z. B. comfort. Ohne diese Angabe wird das feste Ziel verwendet.",
-          "target_entity": "Im Modus Sensor-Ziel: numerischer Sensor oder input_number (°C), dessen Wert das Vorheizziel ist, z. B. ein Template mit der Zeitplan-Temperatur zur erwarteten Ankunft. Solange er nicht verfügbar ist, gilt das feste Ziel."
+          "room_temperature_sensor": "Raumtemperatursensor oder Thermostat: mindestens eins. Mit beiden liefert der Sensor die Raumtemperatur (z. B. ein Sensor fern vom Heizkörper).",
+          "climate_entity": "Thermostat der Zone (optional, wenn ein Raumsensor gesetzt ist). Verwendet current_temperature, hvac_action, temperature (Ziel) und den HVAC-Modus.",
+          "emitter_type": "Was den Raum heizt. Legt nur die Suchbereiche und die Startwerte fest (ein als Fußbodenheizung angegebener Heizkörper lernt trotzdem, nur langsamer). Unbeheizt: ein Raum ohne eigene Wärmequelle; er zeigt die Temperatur bei Ankunft und die Zeitkonstante, nie ein Vorheizen."
         }
       },
       "reconfigure": {
         "title": "Zone neu konfigurieren",
-        "description": "Thermostat: {climate}. Entferne die Zone und füge sie erneut hinzu, um ein anderes Thermostat zu verwenden. Die gespeicherten Daten bleiben erhalten; ältere Stunden behalten die bisherigen Außen- und Nachbarwerte, bis du die Aktion „Statistiken nachladen“ ausführst.",
+        "description": "Dieselben drei Schritte wie beim Hinzufügen der Zone, mit ihren aktuellen Werten. Die gespeicherten Daten bleiben erhalten; nach einer Änderung der Eingänge werden nur die Parameter neu gelernt. Ältere Stunden behalten die bisherigen Außen- und Nachbarwerte, bis du die Aktion „Statistiken nachladen“ ausführst.",
         "data": {
           "zone_name": "Zonenname",
           "room_temperature_sensor": "Raumtemperatursensor",
-          "heating_effort_sensor": "Heizleistungssensor",
+          "climate_entity": "Thermostat (climate)",
+          "emitter_type": "Art des Heizkörpers"
+        },
+        "data_description": {
+          "zone_name": "Name der Zone (Raum oder Heizzone); wird auch für die Entitäts-IDs verwendet.",
+          "room_temperature_sensor": "Raumtemperatursensor oder Thermostat: mindestens eins. Mit beiden liefert der Sensor die Raumtemperatur (z. B. ein Sensor fern vom Heizkörper).",
+          "climate_entity": "Thermostat der Zone (optional, wenn ein Raumsensor gesetzt ist). Verwendet current_temperature, hvac_action, temperature (Ziel) und den HVAC-Modus.",
+          "emitter_type": "Was den Raum heizt. Legt nur die Suchbereiche und die Startwerte fest (ein als Fußbodenheizung angegebener Heizkörper lernt trotzdem, nur langsamer). Unbeheizt: ein Raum ohne eigene Wärmequelle; er zeigt die Temperatur bei Ankunft und die Zeitkonstante, nie ein Vorheizen."
+        }
+      },
+      "heating": {
+        "title": "Heizsignal",
+        "description": "Schritt 2 von 3: woran Heatcast erkennt, dass die Zone beheizt wird. Am Thermostat erkannt: {detected} (climate_action = sein hvac_action; climate_fallback = kein hvac_action, heizt, solange das Ziel über dem Raum liegt; vtherm_power = Leistungsprozent von Versatile Thermostat; none = kein Thermostat, das Signal ist die Wärmequelle).",
+        "data": {
+          "climate_entity": "Thermostat (climate)",
           "heat_source_entity": "Wärmequelle",
+          "heating_effort_sensor": "Heizbedarfssensor (%)",
+          "heat_source_power_sensor": "Leistungssensor der Wärmequelle"
+        },
+        "data_description": {
+          "climate_entity": "Aus dem ersten Schritt übernommen. Ohne Thermostat ist die Wärmequelle das Heizsignal.",
+          "heat_source_entity": "Optional. Entität, die an ist, solange der Kessel / die Wärmepumpe tatsächlich Wärme erzeugt (z. B. Binärsensor „Heizung aktiv“ des Kessels oder die Brennerleistung: > 0 = an). Das Thermostat meldet oft Heizen bei stehendem Kessel; damit zählt Heizen nur bei laufender Wärmequelle.",
+          "heating_effort_sensor": "Optional. Heizbedarf in % (0-100), z. B. Ventilöffnung. Ohne ihn wird der Bedarf aus hvac_action abgeleitet (heating = 100 %, idle/off = 0 %).",
+          "heat_source_power_sensor": "Optional. Leistung (oder Vorlauftemperatur) eines modulierenden Kessels / einer Wärmepumpe. Die gelieferte Wärme ist der Bedarf des Thermostats mal diese Leistung, bezogen auf ihr übliches Maximum."
+        }
+      },
+      "surroundings": {
+        "title": "Umgebung",
+        "description": "Schritt 3 von 3: was den Raum sonst beeinflusst. Alles optional. Raumsensoren der anderen Zonen: {zone_sensors}.",
+        "data": {
           "outdoor_temperature_sensor": "Außentemperatursensor",
           "weather_entity": "Wetter-Entität",
           "outdoor_mode": "Quelle der Außentemperatur",
           "neighbor_temperature_sensors": "Sensoren der Nachbarräume",
+          "window_sensors": "Fenstersensoren",
+          "window_direction": "Ausrichtung des Hauptfensters",
           "arrival_sensor": "Ankunftszeitsensor"
         },
         "data_description": {
-          "zone_name": "Name der Zone (Raum oder Heizzone); wird auch für die Entitäts-IDs verwendet.",
-          "room_temperature_sensor": "Optional. Ersetzt die current_temperature des Thermostats (z. B. ein Sensor fern vom Heizkörper).",
-          "heating_effort_sensor": "Optional. Heizbedarf in % (0-100), z. B. Ventilöffnung. Ohne ihn wird der Bedarf aus hvac_action abgeleitet (heating = 100 %, idle/off = 0 %).",
-          "heat_source_entity": "Optional. Entität, die an ist, solange der Kessel / die Wärmepumpe tatsächlich Wärme erzeugt (z. B. Binärsensor „Heizung aktiv“ des Kessels oder die Brennerleistung: > 0 = an). Das Thermostat meldet oft Heizen bei stehendem Kessel; damit zählt Heizen nur bei laufender Wärmequelle.",
           "outdoor_temperature_sensor": "Optional. Aktuelle Außentemperatur (der Verlauf wird zum Lernen verwendet).",
           "weather_entity": "Optional. Vorhersage für das Vorheizfenster (stündlich, sonst zweimal täglich, sonst täglich) und Außentemperatur, wenn kein Außensensor gesetzt ist.",
           "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen.",
-          "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur.",
+          "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur. Ein Sensor, der nichts mehr meldet, wird aus dem Mittelwert ausgelassen (korrigiert um seine übliche Abweichung), die übrigen halten ihn aufrecht.",
+          "window_sensors": "Optional. Fenster- oder Türkontakte des Raums (für die Erkennung offener Fenster).",
+          "window_direction": "Optional. Himmelsrichtung des Hauptfensters (für den Sonneneintrag).",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Homeward): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen."
         }
       }
     },
     "error": {
-      "name_required": "Gib einen Zonennamen ein."
+      "name_required": "Gib einen Zonennamen ein.",
+      "need_temperature_source": "Wähle einen Raumtemperatursensor oder ein Thermostat (mindestens eins).",
+      "need_heat_signal": "Wähle ein Thermostat oder eine Wärmequelle (oder setze die Art des Heizkörpers auf unbeheizt).",
+      "sensor_in_use": "Dieser Raumsensor wird bereits von einer anderen Zone verwendet.",
+      "climate_in_use": "Dieses Thermostat wird bereits von einer anderen Zone verwendet.",
+      "needs_climate": "Benötigt ein Thermostat: der Bedarf wird über das Thermostat gelesen. Ohne Thermostat nur eine Wärmequelle wählen."
     },
     "abort": {
-      "already_configured": "Dieses Thermostat wird bereits von einer Zone verwendet.",
+      "already_configured": "Diese Zone ist bereits eingerichtet.",
       "reconfigure_successful": "Zone aktualisiert."
     }
   },
@@ -87,7 +100,10 @@
           "max_sensor_age_minutes": "Maximales Sensoralter",
           "lead_quantile": "Vorheiz-Quantil",
           "target_entity": "Zielsensor",
-          "max_preheat_minutes": "Längstes Vorheizen"
+          "max_preheat_minutes": "Längstes Vorheizen",
+          "house_scenario": "Hausszenario",
+          "archive_days": "Aufbewahrung des Archivs",
+          "outdoor_mode": "Quelle der Außentemperatur"
         },
         "data_description": {
           "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
@@ -97,10 +113,13 @@
           "update_interval_minutes": "Wie oft die Schätzung neu berechnet wird, in Minuten.",
           "arrival_hold_minutes": "Mit Ankunftssensor: wie lange „Jetzt vorheizen“ nach der erwarteten Ankunftszeit eingeschaltet bleibt, wenn es an war und noch niemand angekommen ist (eine statische, bereits vergangene Ankunftszeit). 0 = aus zur Ankunftszeit.",
           "preheat_preset": "Im Preset-Modus: Preset, dessen Temperatur (preset_temperatures.PRESET_temp (PRESET = this preset)) das Vorheizziel ist, z. B. comfort. Ohne diese Angabe wird das feste Ziel verwendet.",
-          "max_sensor_age_minutes": "Die Innentemperatur gilt als fehlend, wenn ihr Sensor so lange nichts gemeldet hat (defekter Sensor oder leere Batterie); die Zone meldet dann no_temperature.",
+          "max_sensor_age_minutes": "Die Innentemperatur gilt als fehlend, wenn ihr Sensor so lange nichts gemeldet hat (defekter Sensor oder leere Batterie); die Zone meldet dann no_temperature. Heatcast lernt, wie oft jeder Innen- und Nachbarsensor meldet (seine letzten 50 Meldeabstände), und nutzt den größeren Wert aus dem Dreifachen ihres 90. Perzentils und dem 1,5-Fachen des längsten Abstands, mindestens 30 Minuten; dieser Wert ist die Obergrenze und die Grenze, solange zu wenige Abstände bekannt sind.",
           "lead_quantile": "Wie vorsichtig der Vorheizbeginn ist: verwendet die Aufheizzeit, die reale Aufheizvorgänge der Zone so oft eingehalten haben (0,8 = etwa 4 von 5 Mal rechtzeitig; 0,5 = zentrale Schätzung).",
           "target_entity": "Im Modus Sensor-Ziel: numerischer Sensor oder input_number (°C), dessen Wert das Vorheizziel ist, z. B. ein Template mit der Zeitplan-Temperatur zur erwarteten Ankunft. Solange er nicht verfügbar ist, gilt das feste Ziel.",
-          "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten (Standard 360). Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon."
+          "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten. Auf dem Standard belassen (360, 720 bei Fußbodenheizung) folgt er der Art des Heizkörpers, wenn diese sich ändert; jeder andere Wert bleibt. Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon.",
+          "house_scenario": "Für eine Zone, deren Nachbarn ihren Ankunftssensor teilen: gemeinsam = sie heizen mit vor, allein = nur diese Zone heizt, automatisch = gemeinsam, wenn ein Nachbar den Ankunftssensor teilt.",
+          "archive_days": "Tage stündlicher Historie, die behalten werden (90-730). Ein kleinerer Wert löscht die älteren Stunden bei der nächsten stündlichen Aktualisierung; ein späteres Erhöhen holt sie nicht zurück („Statistiken nachladen“ importiert, was der Recorder noch hat).",
+          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen."
         }
       }
     }
@@ -116,9 +135,38 @@
     },
     "outdoor_mode": {
       "options": {
+        "auto": "Automatisch",
         "sensor": "Außensensor (Wetter als Ersatz)",
         "weather": "Wetter-Entität (Sensor als Ersatz)",
         "min": "Niedrigerer Wert von Sensor und Wetter"
+      }
+    },
+    "emitter_type": {
+      "options": {
+        "radiator": "Heizkörper",
+        "convector": "Konvektor oder Gebläsekonvektor",
+        "floor": "Fußbodenheizung",
+        "unheated": "Unbeheizt (keine eigene Wärmequelle)"
+      }
+    },
+    "house_scenario": {
+      "options": {
+        "auto": "Automatisch",
+        "together": "Gemeinsam mit den Nachbarräumen",
+        "alone": "Nur diese Zone"
+      }
+    },
+    "window_direction": {
+      "options": {
+        "none": "Nicht gesetzt",
+        "n": "Norden",
+        "ne": "Nordosten",
+        "e": "Osten",
+        "se": "Südosten",
+        "s": "Süden",
+        "sw": "Südwesten",
+        "w": "Westen",
+        "nw": "Nordwesten"
       }
     }
   },
@@ -126,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Jetzt vorheizen"
+      },
+      "window_suspected": {
+        "name": "Fenster vermutet offen"
       }
     },
     "sensor": {
@@ -155,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Haltekosten"
+      },
+      "model_status": {
+        "name": "Modellstatus",
+        "state": {
+          "learning": "Lernt",
+          "provisional": "Vorläufig",
+          "ready": "Bereit",
+          "stale": "Veraltet",
+          "unreliable": "Unzuverlässig",
+          "no_temperature": "Keine Temperatur",
+          "no_outdoor": "Keine Außentemperatur",
+          "window_open": "Fenster offen"
+        }
+      },
+      "outdoor_used": {
+        "name": "Verwendete Außentemperatur"
       }
     }
   },
@@ -246,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone}: gespeicherte Daten einer neueren Version",
       "description": "Die gespeicherten Daten der Zone {zone} ({file}) wurden von einer neueren Heatcast-Version geschrieben, die diese Version nicht lesen kann. Die Zone wird nicht geladen und die Datei bleibt unverändert. Installiere die neuere Version erneut oder entferne die Zone und füge sie neu hinzu, um neu zu lernen."
+    },
+    "input_missing": {
+      "title": "{zone}: Eingang {entity} fehlt",
+      "description": "Die Zone {zone} verwendet {entity}, aber diese Entität existiert nicht mehr (gelöscht oder umbenannt). Die Zone arbeitet mit ihren übrigen Eingängen weiter. Konfiguriere die Zone neu und wähle die Entität (oder ihren neuen Namen) erneut; diese Meldung verschwindet von selbst, sobald die Entität wieder da ist."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone}: Heizung nie eingeschaltet gesehen",
+      "description": "In den letzten 14 Tagen ({days} kalte Tage unter 12 °C) war das Heizsignal der Zone {zone} nie aktiv, daher kann Heatcast nicht zuverlässig lernen, wie schnell sie aufheizt. Prüfe das Heizsignal der Zone (Thermostat, Wärmequelle, Anforderungssensor): meist meldet der Thermostat nie Heizen oder die Wärmequellen-Entität ist nie an. Hat der Raum keine eigene Heizung, stelle den Heizkörpertyp auf unbeheizt. Diese Meldung verschwindet von selbst, sobald die Heizung eingeschaltet gesehen wird. Wenn du die Heizung absichtlich ausgeschaltet hast, ignoriere diese Meldung: sie verschwindet, sobald wieder geheizt wird."
     }
   }
 }

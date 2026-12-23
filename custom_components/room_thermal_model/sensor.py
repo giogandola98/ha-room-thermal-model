@@ -6,6 +6,9 @@ from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
+    DOMAIN as SENSOR_DOMAIN,
+)
+from homeassistant.components.sensor import (
     ENTITY_ID_FORMAT,
     SensorDeviceClass,
     SensorEntity,
@@ -22,12 +25,15 @@ from .const import (
     KEY_HOLD_COST,
     KEY_MAX_REACHABLE,
     KEY_MODEL_MATURITY,
+    KEY_MODEL_STATUS,
+    KEY_OUTDOOR_USED,
     KEY_PREHEAT_MINUTES,
     KEY_PREHEAT_START,
     KEY_TIME_CONSTANT,
 )
 from .coordinator import RTMConfigEntry, RTMCoordinator
-from .entity import RTMEntity
+from .entity import RTMEntity, async_drop_unheated_entities
+from .rtm_core.evaluate import Status
 
 PARALLEL_UPDATES = 0
 
@@ -43,9 +49,23 @@ async def async_setup_entry(
     entry: RTMConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up sensors."""
+    """Set up sensors (spec §3.7: an unheated zone only coasts, so it has the arrival
+    temperature, the time constant, the status and the maturity only)."""
     coordinator = entry.runtime_data
-    entities: list[SensorEntity] = [
+    arrival = bool(coordinator.inputs.arrival_sensor)
+    entities: list[SensorEntity]
+    if coordinator.inputs.unheated:
+        async_drop_unheated_entities(hass, entry, SENSOR_DOMAIN)
+        entities = [
+            ModelMaturitySensor(coordinator),
+            TimeConstantSensor(coordinator),
+            ModelStatusSensor(coordinator),
+        ]
+        if arrival:
+            entities.append(ArrivalTemperatureSensor(coordinator))
+        async_add_entities(entities)
+        return
+    entities = [
         PreheatMinutesSensor(coordinator),
         MaxReachableSensor(coordinator),
         ModelMaturitySensor(coordinator),
@@ -53,8 +73,10 @@ async def async_setup_entry(
         HeatingRateSensor(coordinator),
         DeadTimeSensor(coordinator),
         HoldCostSensor(coordinator),
+        ModelStatusSensor(coordinator),
+        OutdoorUsedSensor(coordinator),
     ]
-    if coordinator.inputs.arrival_sensor:
+    if arrival:
         entities.append(PreheatStartSensor(coordinator))
         entities.append(ArrivalTemperatureSensor(coordinator))
     async_add_entities(entities)
@@ -108,6 +130,11 @@ class PreheatMinutesSensor(RTMSensor):
             "coast_c": _round(zone.coast_c),
             "minutes_p50": _round(estimate.minutes_p50 if estimate else None, 1),
             "minutes_p80": _round(estimate.minutes_p80 if estimate else None, 1),
+            "minutes_p90": _round(estimate.minutes_p90 if estimate else None, 1),
+            "scenario": estimate.scenario if estimate else None,
+            "minutes_alone": _round(estimate.minutes_alone if estimate else None, 1),
+            "minutes_together": _round(estimate.minutes_together if estimate else None, 1),
+            "confidence": estimate.confidence if estimate else None,
             "minutes_full_power": _round(estimate.minutes_full_power if estimate else None, 1),
             "capped": bool(estimate.reason.get("capped")) if estimate else None,
             "band_correction_minutes": (
@@ -196,6 +223,71 @@ class MaxReachableSensor(RTMSensor):
         if zone is None or zone.parameters is None:
             return {}
         return {"reliable": zone.parameters.reliable}
+
+
+class ModelStatusSensor(RTMSensor):
+    """The single thing automations should gate on (spec §3.6): ``ready`` /
+    ``provisional`` / ``learning`` and the reasons it is not ready."""
+
+    _key_name = KEY_MODEL_STATUS
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [str(s) for s in Status]
+
+    @property
+    def native_value(self) -> str | None:
+        """One of the eight statuses."""
+        zone = self.zone
+        return zone.model_status if zone else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Why: limits of the parameters, inputs gone, the heat signal check, and the
+        preheat reason (``reason`` of the preheat sensors: ok, unreachable, ...)."""
+        zone = self.zone
+        if zone is None:
+            return {}
+        check = zone.heat_signal or {}
+        return {
+            "reasons": list(zone.status_reasons),
+            "missing_inputs": list(zone.missing_inputs),
+            "preheat_reason": zone.status,
+            "heat_signal_never_on": bool(check.get("never_on")),
+            "heat_signal_cold_days": check.get("cold_days"),
+            "maturity": round(zone.quality.maturity * 100, 1),
+        }
+
+
+class OutdoorUsedSensor(RTMSensor):
+    """Diagnostic: the outdoor temperature the model uses and its sources."""
+
+    _key_name = KEY_OUTDOOR_USED
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    @property
+    def native_value(self) -> float | None:
+        """Outdoor temperature used now (by the outdoor mode)."""
+        zone = self.zone
+        return _round(zone.outdoor_c) if zone else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """The raw sensor and the weather; the calibration offset and the sun excess come
+        with the outdoor calibration (spec §3.5) and are empty until then."""
+        zone = self.zone
+        if zone is None:
+            return {}
+        return {
+            "sensor_c": _round(zone.outdoor_sensor_c),
+            "weather_c": _round(zone.outdoor_weather_c),
+            "outdoor_mode": self.coordinator.inputs.outdoor_mode,
+            "offset_k": None,
+            "sun_excess_k": None,
+        }
 
 
 class ModelMaturitySensor(RTMSensor):
@@ -296,6 +388,12 @@ class RTMParameterSensor(RTMSensor):
             attrs["raw_value"] = self._raw()
         return attrs
 
+    def _emitter_lag(self) -> dict[str, Any]:
+        zone = self.zone
+        if zone is None or zone.parameters is None:
+            return {}
+        return {"emitter_lag_minutes": _round(zone.parameters.emitter_lag_minutes, 0)}
+
 
 class TimeConstantSensor(RTMParameterSensor):
     """Time constant tau = 1/b."""
@@ -316,6 +414,7 @@ class TimeConstantSensor(RTMParameterSensor):
         if zone is None or zone.parameters is None:
             return attrs
         p = zone.parameters
+        attrs |= self._emitter_lag()
         if p.neighbor_weight > 0.0:
             attrs["neighbor_weight"] = _round(p.neighbor_weight)
             loss_out = p.loss_rate_per_h * (1.0 - p.neighbor_weight)
@@ -348,3 +447,8 @@ class DeadTimeSensor(RTMParameterSensor):
     def _value(self) -> float | None:
         assert self.zone is not None and self.zone.parameters is not None
         return self.zone.parameters.dead_time_minutes
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Plus the emitter lag (the time constant of the emitter, spec §3.7)."""
+        return super().extra_state_attributes | self._emitter_lag()

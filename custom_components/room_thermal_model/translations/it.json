@@ -3,72 +3,85 @@
     "step": {
       "user": {
         "title": "Aggiungi una zona",
-        "description": "Impara dallo storico quanto velocemente si scalda questa zona e indica quanti minuti di riscaldamento servono per raggiungere l'obiettivo.",
+        "description": "Passo 1 di 3: la stanza. Heatcast impara quanto velocemente si scalda questa zona e ti dice quanti minuti di riscaldamento servono per raggiungere l'obiettivo. Basta un sensore di temperatura o un termostato; il resto è facoltativo.",
         "data": {
           "zone_name": "Nome della zona",
+          "room_temperature_sensor": "Sensore di temperatura della stanza",
           "climate_entity": "Termostato (climate)",
-          "room_temperature_sensor": "Sensore temperatura stanza",
-          "heating_effort_sensor": "Sensore sforzo di riscaldamento",
-          "heat_source_entity": "Fonte di calore",
-          "outdoor_temperature_sensor": "Sensore temperatura esterna",
-          "weather_entity": "Entità meteo",
-          "outdoor_mode": "Fonte della temperatura esterna",
-          "neighbor_temperature_sensors": "Sensori delle stanze vicine",
-          "arrival_sensor": "Sensore orario di arrivo",
-          "target_mode": "Temperatura obiettivo",
-          "target_temperature": "Obiettivo fisso",
-          "preheat_preset": "Preset di preriscaldamento",
-          "target_entity": "Sensore obiettivo"
+          "emitter_type": "Tipo di terminale"
         },
         "data_description": {
           "zone_name": "Nome della zona (stanza o zona di riscaldamento); usato anche per gli ID delle entità.",
-          "climate_entity": "Entità climate della zona. Usa current_temperature, hvac_action, temperature (obiettivo) e la modalità HVAC.",
-          "room_temperature_sensor": "Facoltativo. Sostituisce la current_temperature del termostato (es. un sensore lontano dal radiatore).",
-          "heating_effort_sensor": "Facoltativo. Richiesta di calore in % (0-100), es. apertura valvola. Senza, lo sforzo deriva da hvac_action (heating = 100 %, idle/off = 0 %).",
-          "heat_source_entity": "Facoltativo. Entità accesa mentre la caldaia / pompa di calore produce davvero calore (es. il sensore binario 'riscaldamento attivo' della caldaia, o la potenza del bruciatore: > 0 = acceso). Il termostato spesso segnala riscaldamento a caldaia ferma; con questa entità il riscaldamento conta solo a fonte accesa.",
-          "outdoor_temperature_sensor": "Facoltativo. Temperatura esterna attuale (lo storico viene usato per l'apprendimento).",
-          "weather_entity": "Facoltativo. Previsione per la finestra di preriscaldamento (oraria, altrimenti due volte al giorno, altrimenti giornaliera) e temperatura esterna quando manca il sensore esterno.",
-          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano.",
-          "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale.",
-          "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Homeward): abilita le entità inizio preriscaldamento e preriscalda ora.",
-          "target_mode": "Usa un obiettivo fisso o segui la temperatura impostata sul termostato.",
-          "target_temperature": "Obiettivo in modalità fissa (anche il ripiego quando il termostato non ha una temperatura impostata).",
-          "preheat_preset": "Con la modalità preset: preset la cui temperatura (preset_temperatures.PRESET_temp (PRESET = this preset)) è l'obiettivo del preriscaldamento, es. comfort. Se il termostato non la espone si usa l'obiettivo fisso.",
-          "target_entity": "Con la modalità obiettivo da sensore: sensore numerico o input_number (°C) il cui valore è l'obiettivo del preriscaldamento, ad es. un template con la temperatura della fascia oraria all'arrivo previsto. Se non è disponibile si usa l'obiettivo fisso."
+          "room_temperature_sensor": "Sensore di temperatura della stanza o termostato: almeno uno. Con entrambi, la temperatura viene dal sensore (es. un sensore lontano dal radiatore).",
+          "climate_entity": "Termostato della zona (facoltativo se c'è un sensore della stanza). Usa current_temperature, hvac_action, temperature (obiettivo) e la modalità HVAC.",
+          "emitter_type": "Cosa scalda la stanza. Imposta solo gli intervalli di ricerca e i valori iniziali (un radiatore dichiarato a pavimento impara comunque, più lentamente). Non riscaldata: una stanza senza fonte di calore propria; mostra la temperatura all'arrivo e la costante di tempo, mai un preriscaldamento."
         }
       },
       "reconfigure": {
         "title": "Riconfigura la zona",
-        "description": "Termostato: {climate}. Per usare un altro termostato rimuovi e aggiungi di nuovo la zona. I dati salvati restano; le ore più vecchie mantengono i valori esterni e dei vicini precedenti finché non esegui l'azione \"Recupera statistiche\".",
+        "description": "Gli stessi tre passi di quando la zona è stata aggiunta, con i valori attuali. I dati salvati restano; dopo un cambio degli ingressi vengono reimparati solo i parametri. Le ore più vecchie mantengono i valori esterni e delle stanze vicine precedenti finché non esegui l'azione \"Recupera statistiche\".",
         "data": {
           "zone_name": "Nome della zona",
-          "room_temperature_sensor": "Sensore temperatura stanza",
-          "heating_effort_sensor": "Sensore sforzo di riscaldamento",
-          "heat_source_entity": "Fonte di calore",
-          "outdoor_temperature_sensor": "Sensore temperatura esterna",
-          "weather_entity": "Entità meteo",
-          "outdoor_mode": "Fonte della temperatura esterna",
-          "neighbor_temperature_sensors": "Sensori delle stanze vicine",
-          "arrival_sensor": "Sensore orario di arrivo"
+          "room_temperature_sensor": "Sensore di temperatura della stanza",
+          "climate_entity": "Termostato (climate)",
+          "emitter_type": "Tipo di terminale"
         },
         "data_description": {
           "zone_name": "Nome della zona (stanza o zona di riscaldamento); usato anche per gli ID delle entità.",
-          "room_temperature_sensor": "Facoltativo. Sostituisce la current_temperature del termostato (es. un sensore lontano dal radiatore).",
-          "heating_effort_sensor": "Facoltativo. Richiesta di calore in % (0-100), es. apertura valvola. Senza, lo sforzo deriva da hvac_action (heating = 100 %, idle/off = 0 %).",
+          "room_temperature_sensor": "Sensore di temperatura della stanza o termostato: almeno uno. Con entrambi, la temperatura viene dal sensore (es. un sensore lontano dal radiatore).",
+          "climate_entity": "Termostato della zona (facoltativo se c'è un sensore della stanza). Usa current_temperature, hvac_action, temperature (obiettivo) e la modalità HVAC.",
+          "emitter_type": "Cosa scalda la stanza. Imposta solo gli intervalli di ricerca e i valori iniziali (un radiatore dichiarato a pavimento impara comunque, più lentamente). Non riscaldata: una stanza senza fonte di calore propria; mostra la temperatura all'arrivo e la costante di tempo, mai un preriscaldamento."
+        }
+      },
+      "heating": {
+        "title": "Segnale di riscaldamento",
+        "description": "Passo 2 di 3: come Heatcast sa che la zona viene scaldata. Rilevato dal termostato: {detected} (climate_action = il suo hvac_action; climate_fallback = niente hvac_action, riscalda quando l'obiettivo supera la stanza; vtherm_power = percentuale di potenza di Versatile Thermostat; none = nessun termostato, il segnale è la fonte di calore).",
+        "data": {
+          "climate_entity": "Termostato (climate)",
+          "heat_source_entity": "Fonte di calore",
+          "heating_effort_sensor": "Sensore di richiesta di calore (%)",
+          "heat_source_power_sensor": "Sensore di potenza della fonte di calore"
+        },
+        "data_description": {
+          "climate_entity": "Precompilato dal primo passo. Senza termostato il segnale di riscaldamento è la fonte di calore.",
           "heat_source_entity": "Facoltativo. Entità accesa mentre la caldaia / pompa di calore produce davvero calore (es. il sensore binario 'riscaldamento attivo' della caldaia, o la potenza del bruciatore: > 0 = acceso). Il termostato spesso segnala riscaldamento a caldaia ferma; con questa entità il riscaldamento conta solo a fonte accesa.",
+          "heating_effort_sensor": "Facoltativo. Richiesta di calore in % (0-100), es. apertura valvola. Senza, lo sforzo deriva da hvac_action (heating = 100 %, idle/off = 0 %).",
+          "heat_source_power_sensor": "Facoltativo. Potenza (o temperatura di mandata) di una caldaia / pompa di calore modulante. Il calore fornito è la richiesta del termostato per questa potenza, scalata sul suo massimo abituale."
+        }
+      },
+      "surroundings": {
+        "title": "Dintorni",
+        "description": "Passo 3 di 3: cos'altro influenza la stanza. Tutto facoltativo. Sensori delle stanze delle altre zone: {zone_sensors}.",
+        "data": {
+          "outdoor_temperature_sensor": "Sensore di temperatura esterna",
+          "weather_entity": "Entità meteo",
+          "outdoor_mode": "Fonte della temperatura esterna",
+          "neighbor_temperature_sensors": "Sensori delle stanze confinanti",
+          "window_sensors": "Sensori delle finestre",
+          "window_direction": "Esposizione della finestra principale",
+          "arrival_sensor": "Sensore dell'orario di arrivo"
+        },
+        "data_description": {
           "outdoor_temperature_sensor": "Facoltativo. Temperatura esterna attuale (lo storico viene usato per l'apprendimento).",
           "weather_entity": "Facoltativo. Previsione per la finestra di preriscaldamento (oraria, altrimenti due volte al giorno, altrimenti giornaliera) e temperatura esterna quando manca il sensore esterno.",
           "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano.",
-          "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale.",
+          "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale. Un sensore che smette di comunicare viene escluso dalla media (corretta per il suo scarto abituale), così gli altri la mantengono.",
+          "window_sensors": "Facoltativo. Contatti di finestre o porte della stanza (per il rilevamento della finestra aperta).",
+          "window_direction": "Facoltativo. Direzione verso cui guarda la finestra principale (per l'apporto solare).",
           "arrival_sensor": "Facoltativo. Sensore timestamp con l'arrivo previsto (es. sensor.house_next_return_eta di Homeward): abilita le entità inizio preriscaldamento e preriscalda ora."
         }
       }
     },
     "error": {
-      "name_required": "Inserisci un nome per la zona."
+      "name_required": "Inserisci un nome per la zona.",
+      "need_temperature_source": "Scegli un sensore di temperatura della stanza o un termostato (almeno uno).",
+      "need_heat_signal": "Scegli un termostato o una fonte di calore (oppure imposta il tipo di terminale su non riscaldata).",
+      "sensor_in_use": "Questo sensore della stanza è già usato da un'altra zona.",
+      "climate_in_use": "Questo termostato è già usato da un'altra zona.",
+      "needs_climate": "Richiede un termostato: la richiesta viene letta tramite il termostato. Senza termostato scegli solo una fonte di calore."
     },
     "abort": {
-      "already_configured": "Questo termostato è già usato da una zona.",
+      "already_configured": "Questa zona è già configurata.",
       "reconfigure_successful": "Zona aggiornata."
     }
   },
@@ -87,7 +100,10 @@
           "max_sensor_age_minutes": "Età massima del sensore",
           "lead_quantile": "Quantile del preriscaldamento",
           "target_entity": "Sensore obiettivo",
-          "max_preheat_minutes": "Pre-riscaldamento massimo"
+          "max_preheat_minutes": "Pre-riscaldamento massimo",
+          "house_scenario": "Scenario della casa",
+          "archive_days": "Conservazione dell'archivio",
+          "outdoor_mode": "Fonte della temperatura esterna"
         },
         "data_description": {
           "target_mode": "Usa un obiettivo fisso o segui la temperatura impostata sul termostato.",
@@ -97,10 +113,13 @@
           "update_interval_minutes": "Ogni quanti minuti viene ricalcolata la stima.",
           "arrival_hold_minutes": "Con un sensore di arrivo: per quanto tempo «preriscalda ora» resta acceso dopo l'orario di arrivo previsto se era acceso e nessuno è ancora arrivato (un orario di arrivo statico ormai passato). 0 = spento all'orario di arrivo.",
           "preheat_preset": "Con la modalità preset: preset la cui temperatura (preset_temperatures.PRESET_temp (PRESET = this preset)) è l'obiettivo del preriscaldamento, es. comfort. Se il termostato non la espone si usa l'obiettivo fisso.",
-          "max_sensor_age_minutes": "La temperatura interna è considerata mancante se il suo sensore non comunica da più di questo tempo (sensore guasto o batteria scarica); la zona riporta allora no_temperature.",
+          "max_sensor_age_minutes": "La temperatura interna è considerata mancante se il suo sensore non comunica da più di questo tempo (sensore guasto o batteria scarica); la zona riporta allora no_temperature. Heatcast impara ogni quanto comunica ciascun sensore interno e delle stanze vicine (gli ultimi 50 intervalli) e usa il maggiore tra 3 volte il loro 90° percentile e 1,5 volte l'intervallo più lungo, almeno 30 minuti; questo valore è il limite massimo, e il limite finché gli intervalli noti sono troppo pochi.",
           "lead_quantile": "Quanto è prudente l'inizio del preriscaldamento: usa il tempo di salita rispettato con questa frequenza dalle salite reali della zona (0,8 = pronto in tempo circa 4 volte su 5; 0,5 = stima centrale).",
           "target_entity": "Con la modalità obiettivo da sensore: sensore numerico o input_number (°C) il cui valore è l'obiettivo del preriscaldamento, ad es. un template con la temperatura della fascia oraria all'arrivo previsto. Se non è disponibile si usa l'obiettivo fisso.",
-          "max_preheat_minutes": "Anticipo massimo di inizio pre-riscaldamento / pre-riscalda ora, in minuti (predefinito 360). Una zona che ne richiede di più mostra comunque i suoi minuti di pre-riscaldamento (attributo capped) e parte con questo anticipo rispetto all'arrivo, con motivo beyond_horizon."
+          "max_preheat_minutes": "Anticipo massimo di inizio pre-riscaldamento / pre-riscalda ora, in minuti. Lasciato al valore predefinito (360, 720 per il pavimento radiante) segue il tipo di terminale se questo cambia; ogni altro valore resta. Una zona che ne richiede di più mostra comunque i suoi minuti di pre-riscaldamento (attributo capped) e parte con questo anticipo rispetto all'arrivo, con motivo beyond_horizon.",
+          "house_scenario": "Per una zona le cui vicine condividono il suo sensore di arrivo: insieme = preriscaldano con lei, da sola = scalda solo questa zona, automatico = insieme quando una vicina condivide il sensore di arrivo.",
+          "archive_days": "Giorni di storico orario conservati (90-730). Abbassandolo, le ore più vecchie vengono cancellate al successivo aggiornamento orario; rialzarlo non le recupera (esegui \"Recupera statistiche\" per reimportare ciò che il recorder ha ancora).",
+          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano."
         }
       }
     }
@@ -116,9 +135,38 @@
     },
     "outdoor_mode": {
       "options": {
+        "auto": "Automatica",
         "sensor": "Sensore esterno (meteo come riserva)",
         "weather": "Entità meteo (sensore come riserva)",
         "min": "Il più basso tra sensore e meteo"
+      }
+    },
+    "emitter_type": {
+      "options": {
+        "radiator": "Radiatore",
+        "convector": "Convettore o ventilconvettore",
+        "floor": "Pavimento radiante",
+        "unheated": "Non riscaldata (nessuna fonte di calore propria)"
+      }
+    },
+    "house_scenario": {
+      "options": {
+        "auto": "Automatico",
+        "together": "Insieme alle stanze vicine",
+        "alone": "Solo questa zona"
+      }
+    },
+    "window_direction": {
+      "options": {
+        "none": "Non impostata",
+        "n": "Nord",
+        "ne": "Nord-est",
+        "e": "Est",
+        "se": "Sud-est",
+        "s": "Sud",
+        "sw": "Sud-ovest",
+        "w": "Ovest",
+        "nw": "Nord-ovest"
       }
     }
   },
@@ -126,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Preriscalda ora"
+      },
+      "window_suspected": {
+        "name": "Finestra sospetta"
       }
     },
     "sensor": {
@@ -155,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Costo di mantenimento"
+      },
+      "model_status": {
+        "name": "Stato del modello",
+        "state": {
+          "learning": "In apprendimento",
+          "provisional": "Provvisorio",
+          "ready": "Pronto",
+          "stale": "Dati vecchi",
+          "unreliable": "Non affidabile",
+          "no_temperature": "Nessuna temperatura",
+          "no_outdoor": "Nessuna temperatura esterna",
+          "window_open": "Finestra aperta"
+        }
+      },
+      "outdoor_used": {
+        "name": "Temperatura esterna usata"
       }
     }
   },
@@ -246,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone}: dati salvati da una versione più recente",
       "description": "I dati salvati della zona {zone} ({file}) sono stati scritti da una versione più recente di Heatcast, che questa versione non sa leggere. La zona non viene caricata e il file resta intatto. Reinstalla la versione più recente, oppure rimuovi e aggiungi di nuovo la zona per ricominciare l'apprendimento."
+    },
+    "input_missing": {
+      "title": "{zone}: manca l'ingresso {entity}",
+      "description": "La zona {zone} usa {entity}, ma questa entità non esiste più (è stata eliminata o rinominata). La zona continua a funzionare con gli altri ingressi. Riconfigura la zona e scegli di nuovo l'entità (o il suo nuovo nome); questo messaggio sparisce da solo quando l'entità torna."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone}: il riscaldamento non risulta mai acceso",
+      "description": "Negli ultimi 14 giorni ({days} giorni freddi sotto i 12 °C) il segnale di riscaldamento della zona {zone} non è mai stato acceso, quindi Heatcast non può imparare in modo affidabile quanto velocemente si scalda. Controlla il segnale di riscaldamento della zona (termostato, fonte di calore, sensore di richiesta): la causa abituale è un termostato che non segnala mai il riscaldamento o un'entità della fonte di calore mai accesa. Se la stanza non ha un riscaldamento proprio, imposta il tipo di emettitore su non riscaldata. Questo messaggio sparisce da solo quando il riscaldamento risulta acceso. Se hai spento il riscaldamento di proposito, ignora questo messaggio: sparisce quando il riscaldamento riprende."
     }
   }
 }

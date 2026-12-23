@@ -3,72 +3,85 @@
     "step": {
       "user": {
         "title": "Ajouter une zone",
-        "description": "Apprend à partir de l'historique à quelle vitesse cette zone se réchauffe et indique combien de minutes de chauffage sont nécessaires pour atteindre la consigne.",
+        "description": "Étape 1 sur 3 : la pièce. Heatcast apprend à quelle vitesse cette zone chauffe et vous indique combien de minutes de chauffage il faut pour atteindre la consigne. Un capteur de température ou un thermostat suffit ; le reste est facultatif.",
         "data": {
           "zone_name": "Nom de la zone",
-          "climate_entity": "Thermostat (climate)",
           "room_temperature_sensor": "Capteur de température de la pièce",
-          "heating_effort_sensor": "Capteur de demande de chauffage",
-          "heat_source_entity": "Source de chaleur",
-          "outdoor_temperature_sensor": "Capteur de température extérieure",
-          "weather_entity": "Entité météo",
-          "outdoor_mode": "Source de la température extérieure",
-          "neighbor_temperature_sensors": "Capteurs des pièces voisines",
-          "arrival_sensor": "Capteur d'heure d'arrivée",
-          "target_mode": "Température de consigne",
-          "target_temperature": "Consigne fixe",
-          "preheat_preset": "Préréglage de préchauffage",
-          "target_entity": "Capteur de consigne"
+          "climate_entity": "Thermostat (climate)",
+          "emitter_type": "Type d'émetteur"
         },
         "data_description": {
           "zone_name": "Nom de la zone (pièce ou zone de chauffage) ; également utilisé pour les ID d'entité.",
-          "climate_entity": "Entité climate de la zone. Utilise current_temperature, hvac_action, temperature (consigne) et le mode HVAC.",
-          "room_temperature_sensor": "Facultatif. Remplace le current_temperature du thermostat (par ex. un capteur éloigné du radiateur).",
-          "heating_effort_sensor": "Facultatif. Demande de chauffage en % (0-100), par ex. ouverture de vanne. Sans lui, la demande provient de hvac_action (heating = 100 %, idle/off = 0 %).",
-          "heat_source_entity": "Facultatif. Entité active pendant que la chaudière / pompe à chaleur produit réellement de la chaleur (ex. capteur binaire « chauffage actif » de la chaudière, ou puissance du brûleur : > 0 = actif). Le thermostat signale souvent un chauffage alors que la chaudière est à l'arrêt ; avec cette entité, le chauffage ne compte que lorsque la source est active.",
-          "outdoor_temperature_sensor": "Facultatif. Température extérieure actuelle (l'historique sert à l'apprentissage).",
-          "weather_entity": "Facultatif. Prévisions pour la fenêtre de préchauffage (horaires, sinon biquotidiennes, sinon quotidiennes) et température extérieure en l'absence de capteur extérieur.",
-          "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent.",
-          "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions.",
-          "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Homeward) : active les entités début du préchauffage et préchauffer maintenant.",
-          "target_mode": "Utiliser une consigne fixe ou suivre la consigne du thermostat.",
-          "target_temperature": "Consigne utilisée en mode fixe (également la valeur de repli si le thermostat n'a pas de consigne).",
-          "preheat_preset": "En mode préréglage : préréglage dont la température (preset_temperatures.PRESET_temp (PRESET = this preset)) est la cible du préchauffage, ex. comfort. À défaut, la cible fixe est utilisée.",
-          "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible."
+          "room_temperature_sensor": "Capteur de température de la pièce ou thermostat : au moins un. Avec les deux, la température vient du capteur (par ex. un capteur éloigné du radiateur).",
+          "climate_entity": "Thermostat de la zone (facultatif si un capteur de pièce est choisi). Utilise current_temperature, hvac_action, temperature (consigne) et le mode HVAC.",
+          "emitter_type": "Ce qui chauffe la pièce. Ne fixe que les plages de recherche et les valeurs de départ (un radiateur déclaré plancher apprend quand même, plus lentement). Non chauffée : une pièce sans source de chaleur propre ; elle affiche la température à l'arrivée et la constante de temps, jamais de préchauffage."
         }
       },
       "reconfigure": {
         "title": "Reconfigurer la zone",
-        "description": "Thermostat : {climate}. Supprimez puis ajoutez de nouveau la zone pour utiliser un autre thermostat. Les données enregistrées sont conservées ; les heures plus anciennes gardent les anciennes valeurs extérieures et voisines jusqu'à l'exécution de l'action « Rattraper les statistiques ».",
+        "description": "Les trois mêmes étapes qu'à l'ajout de la zone, avec ses valeurs actuelles. Les données enregistrées sont conservées ; après un changement d'entrée, seuls les paramètres sont réappris. Les heures plus anciennes gardent les valeurs extérieures et voisines précédentes jusqu'à l'action « Rattraper les statistiques ».",
         "data": {
           "zone_name": "Nom de la zone",
           "room_temperature_sensor": "Capteur de température de la pièce",
-          "heating_effort_sensor": "Capteur de demande de chauffage",
+          "climate_entity": "Thermostat (climate)",
+          "emitter_type": "Type d'émetteur"
+        },
+        "data_description": {
+          "zone_name": "Nom de la zone (pièce ou zone de chauffage) ; également utilisé pour les ID d'entité.",
+          "room_temperature_sensor": "Capteur de température de la pièce ou thermostat : au moins un. Avec les deux, la température vient du capteur (par ex. un capteur éloigné du radiateur).",
+          "climate_entity": "Thermostat de la zone (facultatif si un capteur de pièce est choisi). Utilise current_temperature, hvac_action, temperature (consigne) et le mode HVAC.",
+          "emitter_type": "Ce qui chauffe la pièce. Ne fixe que les plages de recherche et les valeurs de départ (un radiateur déclaré plancher apprend quand même, plus lentement). Non chauffée : une pièce sans source de chaleur propre ; elle affiche la température à l'arrivée et la constante de temps, jamais de préchauffage."
+        }
+      },
+      "heating": {
+        "title": "Signal de chauffage",
+        "description": "Étape 2 sur 3 : comment Heatcast sait que la zone est chauffée. Détecté sur le thermostat : {detected} (climate_action = son hvac_action ; climate_fallback = pas de hvac_action, chauffe quand la consigne dépasse la pièce ; vtherm_power = pourcentage de puissance de Versatile Thermostat ; none = pas de thermostat, le signal est la source de chaleur).",
+        "data": {
+          "climate_entity": "Thermostat (climate)",
           "heat_source_entity": "Source de chaleur",
+          "heating_effort_sensor": "Capteur de demande de chauffage (%)",
+          "heat_source_power_sensor": "Capteur de puissance de la source de chaleur"
+        },
+        "data_description": {
+          "climate_entity": "Prérempli depuis la première étape. Sans thermostat, le signal de chauffage est la source de chaleur.",
+          "heat_source_entity": "Facultatif. Entité active pendant que la chaudière / pompe à chaleur produit réellement de la chaleur (ex. capteur binaire « chauffage actif » de la chaudière, ou puissance du brûleur : > 0 = actif). Le thermostat signale souvent un chauffage alors que la chaudière est à l'arrêt ; avec cette entité, le chauffage ne compte que lorsque la source est active.",
+          "heating_effort_sensor": "Facultatif. Demande de chauffage en % (0-100), par ex. ouverture de vanne. Sans lui, la demande provient de hvac_action (heating = 100 %, idle/off = 0 %).",
+          "heat_source_power_sensor": "Facultatif. Puissance (ou température de départ) d'une chaudière / pompe à chaleur modulante. La chaleur fournie est la demande du thermostat multipliée par cette puissance, rapportée à son maximum habituel."
+        }
+      },
+      "surroundings": {
+        "title": "Environnement",
+        "description": "Étape 3 sur 3 : ce qui influence aussi la pièce. Tout est facultatif. Capteurs de pièce des autres zones : {zone_sensors}.",
+        "data": {
           "outdoor_temperature_sensor": "Capteur de température extérieure",
           "weather_entity": "Entité météo",
           "outdoor_mode": "Source de la température extérieure",
           "neighbor_temperature_sensors": "Capteurs des pièces voisines",
-          "arrival_sensor": "Capteur d'heure d'arrivée"
+          "window_sensors": "Capteurs de fenêtre",
+          "window_direction": "Orientation de la fenêtre principale",
+          "arrival_sensor": "Capteur de l'heure d'arrivée"
         },
         "data_description": {
-          "zone_name": "Nom de la zone (pièce ou zone de chauffage) ; également utilisé pour les ID d'entité.",
-          "room_temperature_sensor": "Facultatif. Remplace le current_temperature du thermostat (par ex. un capteur éloigné du radiateur).",
-          "heating_effort_sensor": "Facultatif. Demande de chauffage en % (0-100), par ex. ouverture de vanne. Sans lui, la demande provient de hvac_action (heating = 100 %, idle/off = 0 %).",
-          "heat_source_entity": "Facultatif. Entité active pendant que la chaudière / pompe à chaleur produit réellement de la chaleur (ex. capteur binaire « chauffage actif » de la chaudière, ou puissance du brûleur : > 0 = actif). Le thermostat signale souvent un chauffage alors que la chaudière est à l'arrêt ; avec cette entité, le chauffage ne compte que lorsque la source est active.",
           "outdoor_temperature_sensor": "Facultatif. Température extérieure actuelle (l'historique sert à l'apprentissage).",
           "weather_entity": "Facultatif. Prévisions pour la fenêtre de préchauffage (horaires, sinon biquotidiennes, sinon quotidiennes) et température extérieure en l'absence de capteur extérieur.",
           "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent.",
-          "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions.",
+          "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions. Un capteur qui cesse de transmettre est exclu de la moyenne (corrigée de son écart habituel), les autres la maintiennent.",
+          "window_sensors": "Facultatif. Contacts de fenêtre ou de porte de la pièce (pour la détection de fenêtre ouverte).",
+          "window_direction": "Facultatif. Orientation de la fenêtre principale (pour les apports solaires).",
           "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Homeward) : active les entités début du préchauffage et préchauffer maintenant."
         }
       }
     },
     "error": {
-      "name_required": "Saisissez un nom de zone."
+      "name_required": "Saisissez un nom de zone.",
+      "need_temperature_source": "Choisissez un capteur de température de la pièce ou un thermostat (au moins un).",
+      "need_heat_signal": "Choisissez un thermostat ou une source de chaleur (ou réglez le type d'émetteur sur non chauffée).",
+      "sensor_in_use": "Ce capteur de pièce est déjà utilisé par une autre zone.",
+      "climate_in_use": "Ce thermostat est déjà utilisé par une autre zone.",
+      "needs_climate": "Nécessite un thermostat : la demande est lue via le thermostat. Sans thermostat, choisissez seulement une source de chaleur."
     },
     "abort": {
-      "already_configured": "Ce thermostat est déjà utilisé par une zone.",
+      "already_configured": "Cette zone est déjà configurée.",
       "reconfigure_successful": "Zone mise à jour."
     }
   },
@@ -87,7 +100,10 @@
           "max_sensor_age_minutes": "Âge maximal du capteur",
           "lead_quantile": "Quantile de préchauffage",
           "target_entity": "Capteur de consigne",
-          "max_preheat_minutes": "Préchauffage maximal"
+          "max_preheat_minutes": "Préchauffage maximal",
+          "house_scenario": "Scénario de la maison",
+          "archive_days": "Conservation de l'archive",
+          "outdoor_mode": "Source de la température extérieure"
         },
         "data_description": {
           "target_mode": "Utiliser une consigne fixe ou suivre la consigne du thermostat.",
@@ -97,10 +113,13 @@
           "update_interval_minutes": "Fréquence de recalcul de l'estimation, en minutes.",
           "arrival_hold_minutes": "Avec un capteur d'arrivée : durée pendant laquelle « préchauffer maintenant » reste activé après l'heure d'arrivée prévue s'il était activé et que personne n'est encore arrivé (heure d'arrivée statique déjà passée). 0 = désactivé à l'heure d'arrivée.",
           "preheat_preset": "En mode préréglage : préréglage dont la température (preset_temperatures.PRESET_temp (PRESET = this preset)) est la cible du préchauffage, ex. comfort. À défaut, la cible fixe est utilisée.",
-          "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature.",
+          "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature. Heatcast apprend à quelle fréquence chaque capteur intérieur et de pièce voisine transmet (ses 50 derniers intervalles) et utilise le plus grand de 3 fois leur 90e centile et 1,5 fois l'intervalle le plus long, au moins 30 minutes ; cette valeur est la limite maximale, et la limite tant que trop peu d'intervalles sont connus.",
           "lead_quantile": "Prudence du début de préchauffage : utilise la durée de montée respectée aussi souvent par les montées réelles de la zone (0,8 = prêt à temps environ 4 fois sur 5 ; 0,5 = estimation centrale).",
           "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible.",
-          "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes (360 par défaut). Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon."
+          "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes. Laissée à la valeur par défaut (360, 720 pour un plancher chauffant), elle suit le type d'émetteur s'il change ; toute autre valeur est conservée. Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon.",
+          "house_scenario": "Pour une zone dont les voisines partagent son capteur d'arrivée : ensemble = elles préchauffent avec elle, seule = seule cette zone chauffe, automatique = ensemble quand une voisine partage le capteur d'arrivée.",
+          "archive_days": "Jours d'historique horaire conservés (90-730). La réduire supprime les heures plus anciennes à la prochaine mise à jour horaire ; l'augmenter ensuite ne les restaure pas (lancez « Rattraper les statistiques » pour réimporter ce que l'enregistreur possède encore).",
+          "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent."
         }
       }
     }
@@ -116,9 +135,38 @@
     },
     "outdoor_mode": {
       "options": {
+        "auto": "Automatique",
         "sensor": "Capteur extérieur (météo en secours)",
         "weather": "Entité météo (capteur en secours)",
         "min": "Le plus bas entre capteur et météo"
+      }
+    },
+    "emitter_type": {
+      "options": {
+        "radiator": "Radiateur",
+        "convector": "Convecteur ou ventilo-convecteur",
+        "floor": "Plancher chauffant",
+        "unheated": "Non chauffée (pas de source de chaleur propre)"
+      }
+    },
+    "house_scenario": {
+      "options": {
+        "auto": "Automatique",
+        "together": "Avec les pièces voisines",
+        "alone": "Cette zone seule"
+      }
+    },
+    "window_direction": {
+      "options": {
+        "none": "Non définie",
+        "n": "Nord",
+        "ne": "Nord-est",
+        "e": "Est",
+        "se": "Sud-est",
+        "s": "Sud",
+        "sw": "Sud-ouest",
+        "w": "Ouest",
+        "nw": "Nord-ouest"
       }
     }
   },
@@ -126,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Préchauffer maintenant"
+      },
+      "window_suspected": {
+        "name": "Fenêtre suspectée"
       }
     },
     "sensor": {
@@ -155,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Coût de maintien"
+      },
+      "model_status": {
+        "name": "État du modèle",
+        "state": {
+          "learning": "Apprentissage",
+          "provisional": "Provisoire",
+          "ready": "Prêt",
+          "stale": "Données anciennes",
+          "unreliable": "Peu fiable",
+          "no_temperature": "Pas de température",
+          "no_outdoor": "Pas de température extérieure",
+          "window_open": "Fenêtre ouverte"
+        }
+      },
+      "outdoor_used": {
+        "name": "Température extérieure utilisée"
       }
     }
   },
@@ -246,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone} : données enregistrées par une version plus récente",
       "description": "Les données enregistrées de la zone {zone} ({file}) ont été écrites par une version plus récente de Heatcast, que cette version ne sait pas lire. La zone n'est pas chargée et le fichier reste intact. Réinstallez la version plus récente, ou supprimez puis ajoutez à nouveau la zone pour recommencer l'apprentissage."
+    },
+    "input_missing": {
+      "title": "{zone} : l'entrée {entity} est absente",
+      "description": "La zone {zone} utilise {entity}, mais cette entité n'existe plus (supprimée ou renommée). La zone continue de fonctionner avec ses autres entrées. Reconfigurez la zone et choisissez de nouveau l'entité (ou son nouveau nom) ; ce message disparaît de lui-même quand l'entité revient."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone} : le chauffage n'a jamais été vu allumé",
+      "description": "Au cours des 14 derniers jours ({days} jours froids sous 12 °C), le signal de chauffage de la zone {zone} n'a jamais été actif : Heatcast ne peut pas apprendre de façon fiable à quelle vitesse elle chauffe. Vérifiez le signal de chauffage de la zone (thermostat, source de chaleur, capteur de demande) : un thermostat qui ne signale jamais le chauffage, ou une entité de source de chaleur jamais active, en est la cause habituelle. Si la pièce n'a pas de chauffage propre, réglez son type d'émetteur sur non chauffée. Ce message disparaît de lui-même dès que le chauffage est vu allumé. Si vous avez éteint le chauffage volontairement, ignorez ce message : il disparaît dès que le chauffage reprend."
     }
   }
 }

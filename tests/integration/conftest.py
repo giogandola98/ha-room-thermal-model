@@ -23,6 +23,8 @@ from custom_components.room_thermal_model.const import (  # noqa: E402
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_EFFORT_SENSOR,
+    CONF_EMITTER_TYPE,
+    CONF_HEAT_SOURCE,
     CONF_OUTDOOR_SENSOR,
     CONF_ROOM_SENSOR,
     CONF_TARGET_MODE,
@@ -99,10 +101,19 @@ def set_inputs(hass: HomeAssistant, full: bool = False) -> None:
 
 
 def make_entry(
-    hass: HomeAssistant, full: bool = False, arrival: bool = False, **options: Any
+    hass: HomeAssistant,
+    full: bool = False,
+    arrival: bool = False,
+    emitter: str | None = None,
+    heat_source: str | None = None,
+    **options: Any,
 ) -> MockConfigEntry:
-    """Config entry of the test zone."""
+    """Config entry of the test zone (``emitter`` / ``heat_source`` go to the data)."""
     data: dict[str, Any] = {CONF_ZONE_NAME: ZONE, CONF_CLIMATE: CLIMATE}
+    if emitter is not None:
+        data[CONF_EMITTER_TYPE] = emitter
+    if heat_source is not None:
+        data[CONF_HEAT_SOURCE] = heat_source
     if full:
         data |= {
             CONF_ROOM_SENSOR: ROOM,
@@ -149,6 +160,10 @@ class FakeModel(ThermalModel):
     resets: int = 0
     parameter_resets: int = 0
     history_calls: list[bool] = field(default_factory=list)  # ``replace`` of each call
+    free_steps: int = 0  # allow_free_step calls (one fit without the 20 %/day limit)
+
+    def allow_free_step(self) -> None:
+        self.free_steps += 1
 
     def load_history(self, samples: Iterable[Sample], replace: bool = False) -> None:
         self.history_calls.append(replace)

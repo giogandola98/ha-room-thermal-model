@@ -9,8 +9,12 @@ Only standard Home Assistant attributes are used:
 
 Rules:
 
+* the climate is optional (a zone has a room sensor, a climate or both);
 * indoor temperature: the room sensor when configured (no mixing: an unavailable room
   sensor gives no indoor value), else the climate ``current_temperature``;
+* heating effort in the live and history paths: the zone's heat-signal adapter
+  (:mod:`.adapters`, passed to :func:`build_sample`); the rules below are those of
+  :func:`heating_effort`, the fallback without an adapter. An unheated zone has 0;
 * heat source (optional): the boiler / heat pump really producing heat (on/off entity,
   or a numeric sensor such as the burner power: > 0 = on). The effort counts only while
   it is on: off → 0, unknown → not observed;
@@ -25,8 +29,13 @@ Rules:
   (an outdoor sensor that the sun warms in the afternoon reads too high, never too low),
   else whichever is valid; unknown when neither is;
 * neighbour temperature (optional): the mean of the neighbouring rooms' temperature
-  sensors, missing unless every one of them has a valid, recently reported value (a
-  partial mean would jump when one sensor drops out);
+  sensors that have a valid, recently reported value, each minus its long-run offset
+  (``neighbor_mean``), so a dropped-out sensor does not make the mean jump; missing only
+  when none is valid;
+* "recently reported" for the indoor and the neighbour sensors is the learnt reporting
+  interval of that sensor (:class:`GapTracker`: the larger of 3 × the 90th percentile of
+  its last 50 gaps and 1.5 × the longest, 30 minutes at least), bounded by ``max_age``
+  (the ``max_sensor_age`` option);
 * setpoint: the climate ``temperature`` (target) attribute, carried into
   ``Sample.setpoint_c`` (None when the climate reports no target). It is not used as a
   learning input; the model reads it to tell when a thermostatic valve is throttling (the
@@ -46,9 +55,11 @@ All temperatures are converted to °C.
 from __future__ import annotations
 
 import math
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
@@ -71,14 +82,20 @@ from .const import (
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_EFFORT_SENSOR,
+    CONF_EMITTER_TYPE,
     CONF_HEAT_SOURCE,
     CONF_NEIGHBOR_SENSORS,
     CONF_OUTDOOR_MODE,
     CONF_OUTDOOR_SENSOR,
     CONF_ROOM_SENSOR,
+    CONF_SOURCE_POWER,
     CONF_WEATHER,
+    CONF_WINDOW_SENSORS,
     COOLING_ACTIONS,
+    DEFAULT_EMITTER_TYPE,
     DEFAULT_OUTDOOR_MODE,
+    EMITTER_TYPES,
+    EMITTER_UNHEATED,
     FALLBACK_EFFORT_MARGIN_K,
     HEATING_ACTIONS,
     NON_HEATING_ACTIONS,
@@ -87,17 +104,117 @@ from .const import (
     OUTDOOR_MODES,
 )
 from .rtm_core.base import Sample
+from .rtm_core.features import neighbor_mean
+
+if TYPE_CHECKING:
+    from .adapters import Adapter
 
 INVALID_STATES = frozenset({STATE_UNAVAILABLE, STATE_UNKNOWN, ""})
 ATTR_WEATHER_TEMPERATURE_UNIT = "temperature_unit"
 COOL_MODES = frozenset({"cool"})
 
 
+GAP_KEEP = 50  # gaps remembered per sensor
+GAP_PERCENTILE = 0.9
+GAP_FACTOR = 3.0
+GAP_MIN_AGE = timedelta(minutes=30)
+GAP_LONGEST_FACTOR = 1.5  # ... and at least this x the longest of the kept gaps
+GAP_MIN_SAMPLES = 3  # gaps needed before the learnt age replaces the cap
+
+
+class GapTracker:
+    """Learns each sensor's reporting interval (adaptive staleness, spec §3.5).
+
+    ``update`` is O(1) (one subtraction and a bounded append): it runs for every state
+    event on the event loop. The percentile (at most 50 numbers) is computed lazily in
+    ``max_age`` and cached until the next update of that sensor.
+    """
+
+    def __init__(self) -> None:
+        self._last: dict[str, datetime] = {}
+        self._gaps: dict[str, deque[float]] = {}
+        self._cache: dict[str, float] = {}
+
+    def update(self, entity_id: str, ts: datetime) -> None:
+        """Record a report of ``entity_id`` at ``ts`` (not later than the last one: ignored)."""
+        last = self._last.get(entity_id)
+        if last is not None and ts <= last:
+            return
+        self._last[entity_id] = ts
+        if last is None:
+            return
+        gaps = self._gaps.get(entity_id)
+        if gaps is None:
+            gaps = self._gaps[entity_id] = deque(maxlen=GAP_KEEP)
+        gaps.append((ts - last).total_seconds())
+        self._cache.pop(entity_id, None)
+
+    def merge(self, other: GapTracker) -> None:
+        """Adopt the gaps ``other`` learnt (a history replay) where it knows more than
+        this tracker. The last report times are never imported: only live events set
+        ``_last``, so the downtime across a restart is not recorded as a gap."""
+        for entity_id, gaps in other._gaps.items():
+            mine = self._gaps.get(entity_id)
+            if mine is None or len(mine) < len(gaps):
+                self._gaps[entity_id] = deque(gaps, maxlen=GAP_KEEP)
+                self._cache.pop(entity_id, None)
+
+    def to_dict(self) -> dict[str, list[float]]:
+        """The learnt gaps (at most ``GAP_KEEP`` per sensor) for the main store; the last
+        report times are not kept (the downtime across a restart is no gap)."""
+        return {e: [round(g, 1) for g in gaps] for e, gaps in self._gaps.items() if gaps}
+
+    @classmethod
+    def from_dict(cls, data: Any, entities: Iterable[str]) -> GapTracker:
+        """Restore the stored gaps of ``entities`` (the zone's current gap sensors);
+        anything malformed is skipped."""
+        tracker = cls()
+        if not isinstance(data, dict):
+            return tracker
+        for entity_id in entities:
+            raw = data.get(entity_id)
+            if not isinstance(raw, list):
+                continue
+            gaps = [
+                float(g)
+                for g in raw
+                if isinstance(g, (int, float)) and not isinstance(g, bool) and g > 0
+            ]
+            if gaps:
+                tracker._gaps[entity_id] = deque(gaps[-GAP_KEEP:], maxlen=GAP_KEEP)
+        return tracker
+
+    def max_age(self, entity_id: str, cap: timedelta) -> timedelta:
+        """``clamp(max(3 × p90, 1.5 × the longest of the last 50 gaps), 30 min, cap)``
+        (``cap`` itself while too few gaps are known).
+
+        Deviation from spec §3.5 (3 × p90 only): a sensor that reports on change goes quiet
+        for a night, which p90 never sees; the longest-gap term keeps it current then.
+        A bimodal sensor therefore goes to the cap."""
+        gaps = self._gaps.get(entity_id)
+        if not gaps or len(gaps) < GAP_MIN_SAMPLES:
+            return cap
+        seconds = self._cache.get(entity_id)
+        if seconds is None:
+            ordered = sorted(gaps)
+            p90 = ordered[min(len(ordered) - 1, math.ceil(GAP_PERCENTILE * len(ordered)) - 1)]
+            seconds = max(GAP_FACTOR * p90, GAP_LONGEST_FACTOR * ordered[-1])
+            self._cache[entity_id] = seconds
+        return min(cap, max(GAP_MIN_AGE, timedelta(seconds=seconds)))
+
+
+def _age_limit(entity_id: str, max_age: timedelta, gaps: GapTracker | None) -> timedelta:
+    return max_age if gaps is None else gaps.max_age(entity_id, max_age)
+
+
 @dataclass(frozen=True, slots=True)
 class ZoneInputs:
-    """Entity ids of one zone (from the config entry data)."""
+    """Entity ids of one zone (from the config entry data).
 
-    climate: str
+    ``climate`` is optional (spec §3.7): a zone needs a room sensor or a climate. The
+    indoor temperature comes from the room sensor, else the climate."""
+
+    climate: str | None = None
     room_sensor: str | None = None
     effort_sensor: str | None = None
     heat_source: str | None = None
@@ -106,25 +223,40 @@ class ZoneInputs:
     arrival_sensor: str | None = None
     neighbor_sensors: tuple[str, ...] = ()
     outdoor_mode: str = DEFAULT_OUTDOOR_MODE
+    heat_source_power: str | None = None  # numeric power sensor of the heat source
+    unheated: bool = False  # room without its own heat source (u ≡ 0)
+    emitter_type: str = DEFAULT_EMITTER_TYPE
+    window_sensors: tuple[str, ...] = ()  # stored for the window detection (Task 7.x)
 
     @classmethod
     def from_data(cls, data: Any) -> ZoneInputs:
         """Build from config entry data."""
-        neighbors = data.get(CONF_NEIGHBOR_SENSORS) or ()
-        if isinstance(neighbors, str):
-            neighbors = (neighbors,)
         mode = data.get(CONF_OUTDOOR_MODE) or DEFAULT_OUTDOOR_MODE
+        emitter = data.get(CONF_EMITTER_TYPE) or DEFAULT_EMITTER_TYPE
+        if emitter not in EMITTER_TYPES:
+            emitter = DEFAULT_EMITTER_TYPE
+        unheated = emitter == EMITTER_UNHEATED
         return cls(
-            climate=data[CONF_CLIMATE],
+            climate=data.get(CONF_CLIMATE) or None,
             room_sensor=data.get(CONF_ROOM_SENSOR) or None,
-            effort_sensor=data.get(CONF_EFFORT_SENSOR) or None,
-            heat_source=data.get(CONF_HEAT_SOURCE) or None,
+            # an unheated zone has no heat signal: its heating inputs are ignored
+            effort_sensor=None if unheated else data.get(CONF_EFFORT_SENSOR) or None,
+            heat_source=None if unheated else data.get(CONF_HEAT_SOURCE) or None,
             outdoor_sensor=data.get(CONF_OUTDOOR_SENSOR) or None,
             weather=data.get(CONF_WEATHER) or None,
             arrival_sensor=data.get(CONF_ARRIVAL_SENSOR) or None,
-            neighbor_sensors=tuple(dict.fromkeys(e for e in neighbors if e)),
+            neighbor_sensors=_entity_tuple(data.get(CONF_NEIGHBOR_SENSORS)),
             outdoor_mode=mode if mode in OUTDOOR_MODES else DEFAULT_OUTDOOR_MODE,
+            heat_source_power=None if unheated else data.get(CONF_SOURCE_POWER) or None,
+            unheated=unheated,
+            emitter_type=emitter,
+            window_sensors=_entity_tuple(data.get(CONF_WINDOW_SENSORS)),
         )
+
+    @property
+    def indoor_entity(self) -> str | None:
+        """The entity giving the indoor temperature."""
+        return self.room_sensor or self.climate
 
     @property
     def sample_entities(self) -> list[str]:
@@ -136,6 +268,7 @@ class ZoneInputs:
                 self.room_sensor,
                 self.effort_sensor,
                 self.heat_source,
+                self.heat_source_power,
                 self.outdoor_sensor,
                 self.weather,
                 *self.neighbor_sensors,
@@ -155,12 +288,29 @@ class ZoneInputs:
             if self.outdoor_mode == DEFAULT_OUTDOOR_MODE
             else [f"@outdoor_mode={self.outdoor_mode}"]
         )
+        if self.emitter_type != DEFAULT_EMITTER_TYPE:
+            # another emitter type has another lag grid and prior: the data stay, the
+            # parameters are refitted
+            extra.append(f"@emitter={self.emitter_type}")
         return sorted(self.sample_entities) + extra
 
     @property
     def all_entities(self) -> list[str]:
         """Every configured input entity."""
-        return [*self.sample_entities, *([self.arrival_sensor] if self.arrival_sensor else [])]
+        return [
+            *self.sample_entities,
+            *([self.arrival_sensor] if self.arrival_sensor else []),
+            *self.window_sensors,
+        ]
+
+
+def _entity_tuple(value: Any) -> tuple[str, ...]:
+    """A list of entity ids (or a single one) as a tuple without duplicates."""
+    if not value:
+        return ()
+    if isinstance(value, str):
+        value = (value,)
+    return tuple(dict.fromkeys(e for e in value if isinstance(e, str) and e))
 
 
 def to_float(value: Any) -> float | None:
@@ -184,8 +334,12 @@ def to_celsius(value: Any, unit: str | None) -> float | None:
     return number
 
 
-def _valid(state: State | None) -> bool:
+def is_valid_state(state: State | None) -> bool:
+    """True when the state exists and is neither unavailable nor unknown."""
     return state is not None and state.state not in INVALID_STATES
+
+
+_valid = is_valid_state
 
 
 def sensor_celsius(state: State | None) -> float | None:
@@ -311,13 +465,17 @@ def indoor_temperature(
     system_unit: str,
     ts: datetime | None = None,
     max_age: timedelta | None = None,
+    gaps: GapTracker | None = None,
 ) -> float | None:
-    """Indoor temperature in °C (None when its state is older than ``max_age`` at ``ts``)."""
-    entity = inputs.room_sensor or inputs.climate
+    """Indoor temperature in °C (None when its state is older than its age limit at ``ts``:
+    the learnt reporting interval when ``gaps`` knows it, never above ``max_age``)."""
+    entity = inputs.indoor_entity
+    if entity is None:
+        return None
     state = states.get(entity)
     if ts is not None and max_age is not None:
         age = state_age(state, ts)
-        if age is not None and age > max_age:
+        if age is not None and age > _age_limit(entity, max_age, gaps):
             return None
     if inputs.room_sensor:
         return sensor_celsius(state)
@@ -348,22 +506,23 @@ def neighbor_temperature(
     states: dict[str, State | None],
     ts: datetime | None = None,
     max_age: timedelta | None = None,
+    gaps: GapTracker | None = None,
+    offsets: dict[str, float] | None = None,
 ) -> float | None:
-    """Mean temperature of the neighbouring rooms (None unless all of them are valid)."""
+    """Mean temperature of the neighbouring rooms that are valid and recently reported,
+    each minus its offset (None when none is)."""
     if not inputs.neighbor_sensors:
         return None
-    values: list[float] = []
+    values: dict[str, float | None] = {}
     for entity in inputs.neighbor_sensors:
         state = states.get(entity)
-        if ts is not None and max_age is not None:
-            age = state_age(state, ts)
-            if age is not None and age > max_age:
-                return None
         value = sensor_celsius(state)
-        if value is None:
-            return None
-        values.append(value)
-    return sum(values) / len(values)
+        if value is not None and ts is not None and max_age is not None:
+            age = state_age(state, ts)
+            if age is not None and age > _age_limit(entity, max_age, gaps):
+                value = None
+        values[entity] = value
+    return neighbor_mean(values, offsets or {})
 
 
 def heat_source_on(state: State | None) -> bool | None:
@@ -398,7 +557,7 @@ def _room_effort(
         value = effort_from_sensor(states.get(inputs.effort_sensor))
         if value is not None:
             return value
-    return effort_from_climate(states.get(inputs.climate), system_unit)
+    return effort_from_climate(states.get(inputs.climate) if inputs.climate else None, system_unit)
 
 
 def build_sample(
@@ -407,15 +566,28 @@ def build_sample(
     ts: datetime,
     system_unit: str,
     max_age: timedelta | None = None,
+    gaps: GapTracker | None = None,
+    neighbor_offsets: dict[str, float] | None = None,
+    adapter: Adapter | None = None,
 ) -> Sample:
-    """Build one model sample from the current states of the zone's inputs."""
-    climate = states.get(inputs.climate)
+    """Build one model sample from the current states of the zone's inputs.
+
+    ``adapter``: the zone's heat-signal adapter (:class:`~.adapters.AdapterCache`); without
+    one the effort is :func:`heating_effort`. A sample is excluded while the climate (when
+    there is one) is invalid or cooling."""
+    climate = states.get(inputs.climate) if inputs.climate else None
+    if adapter is not None:
+        effort = adapter.read(states, system_unit, ts).u
+    elif inputs.unheated:
+        effort = 0.0
+    else:
+        effort = heating_effort(inputs, states, system_unit)
     return Sample(
         ts=ts,
-        indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age),
+        indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age, gaps),
         outdoor_c=outdoor_temperature(inputs, states, system_unit),
-        effort=heating_effort(inputs, states, system_unit),
-        excluded=not _valid(climate) or climate_cooling(climate),
+        effort=effort,
+        excluded=(inputs.climate is not None and not _valid(climate)) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),
-        neighbor_c=neighbor_temperature(inputs, states, ts, max_age),
+        neighbor_c=neighbor_temperature(inputs, states, ts, max_age, gaps, neighbor_offsets),
     )

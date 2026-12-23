@@ -12,6 +12,38 @@ what is migrated and how to go back.
 
 ### Added
 
+- **Three-step config flow** (room → heating signal → surroundings) with an **emitter
+  type** (radiator, convector, floor, unheated). The **climate entity is optional**: a
+  zone needs a room sensor or a climate, and a heated zone without a climate uses its
+  heat source as the signal. An `unheated` zone skips the heating step and never
+  predicts a preheat (status `unheated`). Two zones may not share a room sensor or a
+  thermostat. Reconfigure runs the same steps and keeps the stored data.
+- **Heat-signal adapters** in use: Versatile Thermostat power percentages (over_switch:
+  `on_percent`; over_valve: the valve opening; over_climate with valve regulation: its
+  power percentage; a plain over_climate keeps `hvac_action`), a heating
+  demand sensor, a heat-source power sensor (scaled by its running 95th percentile,
+  kept across restarts), a heat source alone. The adapter is chosen once per zone, when
+  the climate is first available, and the history import uses the same one.
+- New inputs: heat source power sensor, window sensors, main window direction (the last
+  two stored for later releases). New options: house scenario, archive retention
+  (90–730 days). The outdoor mode `auto` is the default for new zones (for now it reads
+  like `sensor`); existing zones keep theirs.
+- Upgrade: the recorder history is merged once more through the zone's adapter (for a
+  Versatile Thermostat its power percentage replaces the on/off `hvac_action`), then the
+  parameters are refitted once without the 20 %/day limit; the latch and the maturity
+  evidence stay. Hours older than the recorder retention keep their previous on/off
+  effort.
+- Floor heating: the floor emitter-lag grid and a longest preheat of 720 min by default.
+  Left at its default, the longest preheat follows the emitter type.
+- `scripts/check_translations.py` (run in CI): identical keys and placeholders in
+  `strings.json` and the en/it/fr/de translations.
+
+- **Adaptive sensor staleness and partial neighbour mean**: the indoor and neighbour
+  sensors count as current for the larger of 3 × the 90th percentile and 1.5 × the
+  longest of their last 50 reporting gaps (at least 30 min, never above the maximum sensor
+  age, which stays the limit until enough gaps are known); the learnt gaps are kept
+  across restarts; the neighbour mean uses the neighbours that are current, each corrected
+  for its usual offset, live and in the statistics back-fill.
 - **Hourly archive** of up to 730 days next to a 14-day, 5-minute record, so old seasons
   keep counting after the recorder has purged them.
 - **Long-term statistics back-fill**: on the first setup and after the upgrade, the
@@ -28,6 +60,21 @@ what is migrated and how to go back.
   instead of never pre-heating as `unreachable`. Predictions simulate up to 48 hours.
 - **Downgrade guard**: data written by a newer release make the setup fail with a repair
   issue instead of being overwritten.
+- **Model status sensor** `sensor.<zone>_model_status` (enum: `learning`, `provisional`,
+  `ready`, `stale`, `unreliable`, `no_temperature`, `no_outdoor`, `window_open`): the one
+  entity to gate automations on, with the reasons it is not ready (`reasons`,
+  `missing_inputs`, `preheat_reason`).
+- `sensor.<zone>_preheat_minutes` gains `minutes_p90`, `scenario`, `minutes_alone`,
+  `minutes_together` and `confidence`; the time constant and the dead time gain
+  `emitter_lag_minutes`.
+- Two diagnostics, disabled by default: `sensor.<zone>_outdoor_used` (the outdoor value
+  used, with the raw sensor and weather values) and
+  `binary_sensor.<zone>_window_suspected`.
+- **Repairs**: *input missing* (one per input entity deleted or renamed; the zone keeps
+  working with the others, nothing is reported while Home Assistant starts) and *heat
+  signal never on* (14 days with at least 12 cold days and no heating seen; never for
+  unheated zones, in summer, while the thermostat is off or when its effort is only
+  inferred).
 
 ### Changed
 
@@ -43,9 +90,12 @@ what is migrated and how to go back.
 - Store format 2.1 for the zone data plus a separate archive store; config entries move to
   1.2 (new settings `emitter_type` = radiator and `house_scenario` = auto by default).
   Entity ids, unique ids and the `preheat_now` latch are unchanged.
+- An `unheated` zone has only the arrival temperature, the time constant, the model
+  status and the maturity; its other entities are removed from the entity registry. No
+  entity of a heated zone is renamed or removed.
 - `numpy` is now a requirement (Home Assistant already ships it).
 
 ### Known limitations
 
-- A `climate` entity is still required, floor heating is not configurable yet, and every
-  neighbour sensor must have a value; these come with 1.0.
+- An `unheated` zone has no heating contrast, so its parameters (and its arrival
+  temperature) wait for the neighbour coupling of a later release.

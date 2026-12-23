@@ -4,6 +4,10 @@
       "preheat_now": {
         "default": "mdi:radiator-off",
         "state": { "on": "mdi:radiator" }
+      },
+      "window_suspected": {
+        "default": "mdi:window-closed-variant",
+        "state": { "on": "mdi:window-open-variant" }
       }
     },
     "sensor": {
@@ -15,7 +19,16 @@
       "heating_rate": { "default": "mdi:thermometer-plus" },
       "dead_time": { "default": "mdi:timer-pause-outline" },
       "arrival_temperature": { "default": "mdi:home-thermometer-outline" },
-      "hold_cost": { "default": "mdi:thermometer-minus" }
+      "hold_cost": { "default": "mdi:thermometer-minus" },
+      "model_status": {
+        "default": "mdi:list-status",
+        "state": {
+          "learning": "mdi:school-outline",
+          "provisional": "mdi:progress-check",
+          "ready": "mdi:check-circle-outline"
+        }
+      },
+      "outdoor_used": { "default": "mdi:home-thermometer" }
     }
   },
   "services": {

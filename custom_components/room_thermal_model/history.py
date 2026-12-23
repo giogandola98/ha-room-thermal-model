@@ -33,14 +33,16 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
+from .adapters import AdapterCache
 from .const import (
     HISTORY_CHUNK_DAYS,
     HISTORY_MAX_CARRY_MINUTES,
     HISTORY_MIN_SPACING_S,
     SAMPLE_INTERVAL_MINUTES,
 )
-from .inputs import ZoneInputs, build_sample
+from .inputs import GapTracker, ZoneInputs, build_sample
 from .rtm_core.base import Sample
+from .rtm_core.features import OFFSET_DAYS, neighbor_mean, neighbor_offsets
 from .rtm_core.types import F_BACKFILL, HourRow
 
 _LOGGER = logging.getLogger(__name__)
@@ -50,11 +52,20 @@ class HistoryReducer:
     """Incrementally turn chronological state rows into samples."""
 
     def __init__(
-        self, inputs: ZoneInputs, system_unit: str, max_age: timedelta | None = None
+        self,
+        inputs: ZoneInputs,
+        system_unit: str,
+        max_age: timedelta | None = None,
+        neighbor_offsets: dict[str, float] | None = None,
     ) -> None:
         self.inputs = inputs
         self.system_unit = system_unit
         self.max_age = max_age
+        self.neighbor_offsets = neighbor_offsets
+        self.gaps = GapTracker()  # learnt as the rows are replayed, like live
+        # the replay's own adapter, chosen like the live one (a SourcePower replay learns
+        # its own scale and never touches the live instance's history)
+        self.adapters = AdapterCache(inputs)
         self.samples: list[Sample] = []
         self._current: dict[str, State | None] = dict.fromkeys(inputs.sample_entities)
         self._last_ts: datetime | None = None
@@ -64,7 +75,16 @@ class HistoryReducer:
         self._spacing = timedelta(seconds=HISTORY_MIN_SPACING_S)
 
     def _emit(self, ts: datetime) -> None:
-        sample = build_sample(self.inputs, self._current, ts, self.system_unit, self.max_age)
+        sample = build_sample(
+            self.inputs,
+            self._current,
+            ts,
+            self.system_unit,
+            self.max_age,
+            self.gaps,
+            self.neighbor_offsets,
+            self.adapters.get(self._current),
+        )
         if self.samples and self._last_ts is not None and ts - self._last_ts < self._spacing:
             # Coalesce bursts: keep the timestamp of the first change, latest values.
             first = self.samples[-1]
@@ -86,7 +106,10 @@ class HistoryReducer:
 
         Never further than ``HISTORY_MAX_CARRY_MINUTES`` past the last recorder row.
         """
-        if self._last_ts is None or self._current.get(self.inputs.climate) is None:
+        # carried forward once the entity the zone depends on is known: the climate (it
+        # marks samples excluded while invalid), else the indoor sensor
+        key = self.inputs.climate or self.inputs.indoor_entity
+        if self._last_ts is None or key is None or self._current.get(key) is None:
             return
         assert self._last_row_ts is not None
         limit = self._last_row_ts + self._max_carry
@@ -112,6 +135,7 @@ class HistoryReducer:
             if pending_ts is None:
                 self._fill_until(ts)
             self._current[entity_id] = state
+            self.gaps.update(entity_id, ts)
             self._last_row_ts = ts
             pending_ts = ts
         if pending_ts is not None:
@@ -129,9 +153,10 @@ def reduce_states(
     windows: Iterable[dict[str, list[State]]],
     end: datetime,
     max_age: timedelta | None = None,
+    neighbor_offsets: dict[str, float] | None = None,
 ) -> list[Sample]:
     """Reduce chronological windows of state rows (pure helper, used by tests)."""
-    reducer = HistoryReducer(inputs, system_unit, max_age)
+    reducer = HistoryReducer(inputs, system_unit, max_age, neighbor_offsets)
     for rows in windows:
         reducer.feed(rows)
     return reducer.finish(end)
@@ -166,9 +191,13 @@ def _load_chunked(
     start: datetime,
     end: datetime,
     max_age: timedelta | None = None,
+    neighbor_offsets: dict[str, float] | None = None,
+    gaps: GapTracker | None = None,
 ) -> list[Sample]:
     """Query the recorder window by window and reduce each one (recorder executor)."""
-    reducer = HistoryReducer(inputs, system_unit, max_age)
+    reducer = HistoryReducer(inputs, system_unit, max_age, neighbor_offsets)
+    if gaps is not None:
+        reducer.gaps = gaps  # a private tracker of the caller: merged on the event loop
     window = timedelta(days=HISTORY_CHUNK_DAYS)
     entity_ids = inputs.sample_entities
     chunk_start = start
@@ -180,11 +209,21 @@ def _load_chunked(
 
 
 async def async_load_zone_history(
-    hass: HomeAssistant, inputs: ZoneInputs, days: float, max_age: timedelta | None = None
+    hass: HomeAssistant,
+    inputs: ZoneInputs,
+    days: float,
+    max_age: timedelta | None = None,
+    neighbor_offsets: dict[str, float] | None = None,
+    gaps: GapTracker | None = None,
 ) -> list[Sample]:
-    """Load ``days`` of history as samples (empty when the recorder is unavailable)."""
+    """Load ``days`` of history as samples (empty when the recorder is unavailable).
+
+    ``gaps``: the live tracker; the reporting gaps learnt during the replay are merged
+    into it afterwards (the replay itself runs on a private tracker in the executor)."""
     if "recorder" not in hass.config.components:
-        _LOGGER.debug("Recorder not loaded, skipping history bootstrap for %s", inputs.climate)
+        _LOGGER.debug(
+            "Recorder not loaded, skipping history bootstrap for %s", inputs.indoor_entity
+        )
         return []
     from homeassistant.components.recorder import get_instance
     from sqlalchemy.exc import SQLAlchemyError
@@ -192,32 +231,51 @@ async def async_load_zone_history(
     end = dt_util.utcnow()
     start = end - timedelta(days=days)
     system_unit = hass.config.units.temperature_unit
+    replay = GapTracker() if gaps is not None else None
     try:
-        return await get_instance(hass).async_add_executor_job(
-            _load_chunked, hass, inputs, system_unit, start, end, max_age
+        samples = await get_instance(hass).async_add_executor_job(
+            _load_chunked, hass, inputs, system_unit, start, end, max_age, neighbor_offsets, replay
         )
+        if gaps is not None and replay is not None:
+            gaps.merge(replay)
+        return samples
     except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
-        _LOGGER.warning("Could not read history for %s: %s", inputs.climate, err)
+        _LOGGER.warning("Could not read history for %s: %s", inputs.indoor_entity, err)
         return []
 
 
-def _neighbor_points(
+def _neighbor_series(
     stats: dict[str, list[Any]], entity_ids: tuple[str, ...]
+) -> dict[str, dict[int, float]]:
+    """``{neighbour: {hour start (epoch s): mean}}`` of the read statistics."""
+    return {
+        e: {int(h): v for h, v in _hour_values(stats.get(e), "mean").items()} for e in entity_ids
+    }
+
+
+def _hourly_neighbor_means(
+    series: dict[str, dict[int, float]], offsets: dict[str, float] | None
+) -> dict[int, float]:
+    """``{hour start: neighbour mean}`` over the neighbours valid in that hour, de-biased
+    by their offsets (``None``: zeros everywhere, as live before the offsets are known):
+    the same ``neighbor_mean`` as the live sampling."""
+    out: dict[int, float] = {}
+    for hour in {h for s in series.values() for h in s}:
+        mean = neighbor_mean({e: s.get(hour) for e, s in series.items()}, offsets or {})
+        if mean is not None:
+            out[hour] = mean
+    return out
+
+
+def _neighbor_points(
+    stats: dict[str, list[Any]],
+    entity_ids: tuple[str, ...],
+    offsets: dict[str, float] | None = None,
 ) -> list[tuple[float, float]]:
-    """Hourly mean of all neighbours (hours where every one has a mean), at mid-hour."""
-    per_hour: dict[float, list[float]] = {}
-    for entity_id in entity_ids:
-        for row in stats.get(entity_id, []):
-            mean = row.get("mean")
-            start = row.get("start")
-            if mean is None or start is None:
-                continue
-            per_hour.setdefault(float(start), []).append(float(mean))
-    return sorted(
-        (start + 1800.0, sum(vals) / len(vals))
-        for start, vals in per_hour.items()
-        if len(vals) == len(entity_ids)
-    )
+    """Hourly neighbour mean (partial, de-biased, see ``neighbor_mean``) at mid-hour.
+    ``offsets=None`` means zeros everywhere."""
+    means = _hourly_neighbor_means(_neighbor_series(stats, entity_ids), offsets)
+    return sorted((h + 1800.0, m) for h, m in means.items())
 
 
 class StatisticsReadError(HomeAssistantError):
@@ -265,14 +323,43 @@ async def _async_statistics(
         _LOGGER.warning(
             "Could not read %s statistics for %s: %s",
             what,
-            inputs.room_sensor or inputs.climate,
+            inputs.indoor_entity,
             err,
         )
         return {}
 
 
+async def async_load_neighbor_offsets(
+    hass: HomeAssistant,
+    inputs: ZoneInputs,
+    end: datetime,
+    previous: dict[str, float] | None = None,
+) -> dict[str, float] | None:
+    """Neighbour offsets (:func:`neighbor_offsets`) from the last 30 days of long-term
+    statistics, ``None`` when they cannot be read or there are fewer than two neighbours.
+    Statistics outlive restarts, so the offsets never depend on uptime."""
+    if len(inputs.neighbor_sensors) < 2:
+        return None
+    stats = await _async_statistics(
+        hass,
+        inputs,
+        set(inputs.neighbor_sensors),
+        end - timedelta(days=OFFSET_DAYS),
+        end,
+        {"mean"},
+        "neighbour offset",
+    )
+    if not stats:
+        return None
+    return neighbor_offsets(_neighbor_series(stats, inputs.neighbor_sensors), previous=previous)
+
+
 async def async_load_neighbor_statistics(
-    hass: HomeAssistant, inputs: ZoneInputs, start: datetime, end: datetime
+    hass: HomeAssistant,
+    inputs: ZoneInputs,
+    start: datetime,
+    end: datetime,
+    offsets: dict[str, float] | None = None,
 ) -> list[tuple[float, float]]:
     """Hourly mean neighbour temperature (°C) from the long-term statistics.
 
@@ -283,7 +370,7 @@ async def async_load_neighbor_statistics(
     stats = await _async_statistics(
         hass, inputs, set(inputs.neighbor_sensors), start, end, {"mean"}, "neighbour"
     )
-    return _neighbor_points(stats, inputs.neighbor_sensors)
+    return _neighbor_points(stats, inputs.neighbor_sensors, offsets)
 
 
 def _hour_values(rows: list[Any] | None, key: str) -> dict[int, float]:
@@ -368,6 +455,7 @@ async def async_load_statistics_rows(
     start: datetime,
     end: datetime,
     scale_start: datetime | None = None,
+    neighbor_offsets: dict[str, float] | None = None,
 ) -> list[HourRow]:
     """Hourly archive rows rebuilt from the long-term statistics (``F_BACKFILL``).
 
@@ -385,8 +473,9 @@ async def async_load_statistics_rows(
       the roll-up does at the end of the ring, and the hour counts half (``valid_min``
       30): its end is a guess; a later import that knows the next hour replaces it.
     * ``out_sensor`` = the outdoor sensor's mean; ``out_weather`` is ``None`` (weather
-      entities have no statistics); ``nb_mean`` = mean over the neighbour sensors that
-      have a value that hour.
+      entities have no statistics); ``nb_mean`` = the partial, offset-corrected mean over
+      the neighbour sensors that have a value that hour (``neighbor_mean``, with the
+      stored ``neighbor_offsets``; zeros when none are known yet).
     * ``u_mean`` / ``q_mean`` from the effort sensor (else the heat source): see
       :func:`_effort_by_hour`; ``None`` when neither has statistics. A power or energy
       sensor is scaled by its 95th percentile from ``scale_start`` to ``end`` when
@@ -420,7 +509,13 @@ async def async_load_statistics_rows(
             scale_rows = scale.get(effort_id)
     # building 730 days of rows takes ~0.1 s: never on the event loop
     return await hass.async_add_executor_job(
-        _build_statistics_rows, stats, inputs, effort_id, percent, scale_rows
+        _build_statistics_rows,
+        stats,
+        inputs,
+        effort_id,
+        percent,
+        scale_rows,
+        neighbor_offsets,
     )
 
 
@@ -439,6 +534,7 @@ def _build_statistics_rows(
     effort_id: str | None,
     percent: bool | None,
     scale_rows: list[Any] | None,
+    offsets: dict[str, float] | None = None,
 ) -> list[HourRow]:
     """The rows of :func:`async_load_statistics_rows` from the read statistics (pure,
     CPU-bound: run in the executor)."""
@@ -446,16 +542,16 @@ def _build_statistics_rows(
     if not indoor:
         return []
     outdoor = _hour_values(stats.get(inputs.outdoor_sensor or ""), "mean")
-    neighbors = [_hour_values(stats.get(e), "mean") for e in inputs.neighbor_sensors]
+    neighbors = _hourly_neighbor_means(_neighbor_series(stats, inputs.neighbor_sensors), offsets)
     effort = _effort_by_hour(stats.get(effort_id), percent, scale_rows) if effort_id else {}
+    unheated = inputs.unheated  # no heat source of its own: u ≡ 0 in every hour
     rows: list[HourRow] = []
     for ts in sorted(indoor):
         mean = indoor[ts]
         before, after = indoor.get(ts - 3600), indoor.get(ts + 3600)
         if before is None:
             continue
-        nb = [n[ts] for n in neighbors if ts in n]
-        u = effort.get(ts)
+        u = 0.0 if unheated else effort.get(ts)
         rows.append(
             HourRow(
                 ts=ts,
@@ -464,7 +560,7 @@ def _build_statistics_rows(
                 t_mean=mean,
                 out_sensor=outdoor.get(ts),
                 out_weather=None,
-                nb_mean=sum(nb) / len(nb) if nb else None,
+                nb_mean=neighbors.get(int(ts)),
                 u_mean=u,
                 q_mean=u,
                 sun=None,

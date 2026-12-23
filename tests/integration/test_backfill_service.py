@@ -519,3 +519,39 @@ async def test_saves_scheduled_after_the_back_fill_are_not_swallowed(
     main = hass_storage[f"{DOMAIN}.{entry.entry_id}"]
     assert main["data"].get("probe") == 1
     assert hass_storage[archive_key] is not written  # the archive was written again
+
+
+async def test_neighbour_offsets_are_rebuilt_persisted_and_shared_with_the_back_fill(
+    hass: HomeAssistant,
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Offsets come from the statistics (not from uptime), survive a restart, and the
+    back-filled hours use the same partial mean as the live sampling (Task 5.2)."""
+    from custom_components.room_thermal_model.const import CONF_NEIGHBOR_SENSORS
+
+    hall, kitchen = "sensor.hall_temperature", "sensor.kitchen_temperature"
+    recorder["stats"][hall] = hourly(END_S, DAYS, lambda ts: 16.0)
+    # the kitchen reports 20 K, except for the last day (a dead battery)
+    recorder["stats"][kitchen] = hourly(END_S - 86400, DAYS - 1, lambda ts: 20.0)
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_NEIGHBOR_SENSORS: (hall, kitchen)}
+    )
+    entry = await setup_entry(hass, entry)
+    coord = entry.runtime_data
+    assert coord.neighbor_offsets == pytest.approx({hall: -2.0, kitchen: 2.0})
+    rows = archive_of(entry).rows()
+    last_day = [r for r in rows if r.ts >= END_S - 86400 and r.nb_mean is not None]
+    assert last_day and all(r.nb_mean == pytest.approx(18.0) for r in last_day)
+    # live: the kitchen is dead, the hall alone gives the same 18 °C
+    hass.states.async_set(hall, "16.0", {"unit_of_measurement": "°C"})
+    hass.states.async_set(kitchen, "unavailable", {})
+    assert coord.current_sample(NOW).neighbor_c == pytest.approx(18.0)
+    # the stored offsets are read back on the next setup, before any statistics read
+    assert coord._store_data()["neighbor_offsets"] == pytest.approx({hall: -2.0, kitchen: 2.0})
+    coord._restore_neighbor_offsets({hall: -1.5, kitchen: 1.5, "sensor.gone": 9.0})
+    assert coord.neighbor_offsets == {hall: -1.5, kitchen: 1.5}

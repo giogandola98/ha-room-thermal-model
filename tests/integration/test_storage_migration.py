@@ -161,7 +161,13 @@ async def test_a_v05_store_upgrades_in_place(
     registry = er.async_get(hass)
     own = er.async_entries_for_config_entry(registry, entry.entry_id)
     expected = {f"{p}.{SLUG}_{k}" for p, keys in V05_ENTITIES.items() for k in keys}
-    assert {e.entity_id for e in own} == expected
+    # every v0.5 entity is kept; v1 only adds the status and two diagnostics (Task 5.4)
+    v1_added = {
+        f"sensor.{SLUG}_model_status",
+        f"sensor.{SLUG}_outdoor_used",
+        f"binary_sensor.{SLUG}_window_suspected",
+    }
+    assert {e.entity_id for e in own} == expected | v1_added
     for e in own:
         key = e.entity_id.split(".", 1)[1].removeprefix(f"{SLUG}_")
         assert e.unique_id == f"{entry.entry_id}_{key}"
@@ -435,7 +441,8 @@ async def test_a_v05_config_entry_is_migrated_to_1_2(
     assert await _setup(hass, entry)
     assert (entry.version, entry.minor_version) == (1, 2)
     assert entry.data["emitter_type"] == "radiator"
-    assert entry.data["house_scenario"] == "auto"
+    assert entry.options["house_scenario"] == "auto"  # an option since Task 5.3
+    assert entry.options[CONF_TARGET_MODE] == "fixed"  # the existing options are kept
     assert "outdoor_mode" not in entry.data  # unchanged (the default: sensor)
     assert entry.data[CONF_CLIMATE] == CLIMATE
 
@@ -660,7 +667,7 @@ async def test_a_real_1_1_store_merges_the_recorder_history_exactly_once(
     assert no_history.call_count == 1
     assert entry.runtime_data.bootstrapped
     await _unload(hass, entry)
-    assert hass_storage[main_key]["data"]["history_merged"] == 2
+    assert hass_storage[main_key]["data"]["history_merged"] == 3
     assert await _setup(hass, entry)
     assert no_history.call_count == 1
 

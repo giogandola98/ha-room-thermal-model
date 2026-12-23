@@ -73,6 +73,7 @@ from .evaluate import (
     cooling_exposure,
     derive_status,
     empty_rolling,
+    heat_signal_check,
     maturity,
     rolling_origin,
     status_reasons,
@@ -99,7 +100,7 @@ STATE_VERSION = 5
 MODEL_NAME = "ib"  # integral balance
 SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3, 4, 5})
 RING_DAYS = 14.0  # fine ring (spec §3)
-ARCHIVE_DAYS = 730
+ARCHIVE_DAYS = 730  # the default of ModelConfig.archive_days
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
 PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
@@ -130,6 +131,7 @@ DIURNAL_AMPS_K = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 DAY_LEVEL_ITERATIONS = 3
 NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this without outdoor
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
+WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit's ring
 
 
 # the seasonal outdoor profile: (T_c or None = measured outdoor, daily amplitude K,
@@ -408,7 +410,7 @@ class ZoneModel(ThermalModel):
         except ValueError:  # ring start off the step grid (old stores): nothing to keep
             return
         self.archive.extend(rows)
-        self.archive.trim(ARCHIVE_DAYS)
+        self.archive.trim(self.config.archive_days)
 
     def roll_up(self) -> int:
         """Every complete UTC hour of the ring into the archive (the hourly timer of the
@@ -430,7 +432,7 @@ class ZoneModel(ThermalModel):
         the number of new archive hours. Hours inside the ring are never fitted from the
         archive (:meth:`_archive_cols`), and the roll-up replaces them."""
         added = self.archive.merge_backfill(rows)
-        self.archive.trim(ARCHIVE_DAYS)
+        self.archive.trim(self.config.archive_days)
         return added
 
     @staticmethod
@@ -768,6 +770,12 @@ class ZoneModel(ThermalModel):
             return 0.0
         return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
 
+    def allow_free_step(self) -> None:
+        """Let the next fit replace the parameters without the 20 %/day limit (the input
+        signal changed meaning, e.g. a re-merge through a new heat-signal adapter). The
+        data, the episode log and the maturity counters stay."""
+        self._free_step = True
+
     def fit(self, now: datetime) -> dict[str, Any]:
         try:
             return self._fit(now)
@@ -776,11 +784,15 @@ class ZoneModel(ThermalModel):
 
     def _fit(self, now: datetime) -> dict[str, Any]:
         t_start = time.perf_counter()
+        # consumed by this fit whatever it does (an early return included)
+        free, self._free_step = getattr(self, "_free_step", False), False
         now_ts = ts_of(now)
         self._last_fit_ts = now_ts
         ring = self._ring.snapshot()  # samples keep arriving while the executor runs
         self._fit_ring, self._fit_cols = ring, {}
         self._flag_windows(ring)  # the fit's own copy: never the live ring or the archive
+        # the window_suspected diagnostic: a suspected opening in the newest hour
+        self._window_suspected = any(ring.window[-WINDOW_RECENT_ROWS:]) if len(ring) else None
         self._data_end_at_fit = ring.end_ts
         if ring.start_ts is None or not len(ring):
             self._summary = {"status": "insufficient_data", "rows": 0}
@@ -854,7 +866,7 @@ class ZoneModel(ThermalModel):
             out_old = np.asarray(self._seasonal_at(self._ring_ts(ring), *old_season), dtype=float)
         better_by = self._better_by(ring, out, nb, prep, new, out_old)
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
-        if self._was_ready:  # the 20 %/day rule applies once the zone is ready
+        if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
         self._published = (new, self._fit_season)
         self._params_fit_ts = now_ts
@@ -1004,6 +1016,23 @@ class ZoneModel(ThermalModel):
         return float(vals.mean()) if vals.size else None
 
     # -- status and quality ---------------------------------------------------------------
+    def status_reasons(self) -> tuple[str, ...]:
+        """Why the parameters are limited (:func:`rtm_core.evaluate.status_reasons`)."""
+        return status_reasons(self._params)
+
+    def heat_signal_check(self, now: datetime | None = None) -> dict[str, Any] | None:
+        """The heat signal over the last 14 days of ring and archive
+        (:func:`rtm_core.evaluate.heat_signal_check`); None without data."""
+        ref = ts_of(now) if now is not None else self._last_sample_ts
+        if ref is None:
+            return None
+        return heat_signal_check(self._ring, self.archive.columns(), ref)
+
+    def window_suspected(self) -> bool | None:
+        """A suspected window opening in the newest hour at the last fit (the fit's
+        heuristic, :func:`rtm_core.features.window_drop_mask`); None before a fit."""
+        return getattr(self, "_window_suspected", None)
+
     def status(self, now: datetime | None = None) -> Status:
         """The zone's status (spec §3.6, :func:`rtm_core.evaluate.derive_status`); ``now``
         defaults to the newest sample."""
@@ -1142,6 +1171,7 @@ class ZoneModel(ThermalModel):
             dead_time_minutes=float(p.d_min),
             reliable=p.reliable,
             neighbor_weight=k_n / loss if loss > 0 else 0.0,
+            emitter_lag_minutes=float(p.tau_h_min),
         )
 
     def zone_params(self) -> ZoneParams | None:

@@ -3,72 +3,85 @@
     "step": {
       "user": {
         "title": "Add a zone",
-        "description": "Learns how fast this zone heats up from its history and tells you how many minutes of heating it needs to reach the target.",
+        "description": "Step 1 of 3: the room. Heatcast learns how fast this zone heats up and tells you how many minutes of heating it needs to reach the target. A room temperature sensor or a thermostat is enough; everything else is optional.",
         "data": {
           "zone_name": "Zone name",
-          "climate_entity": "Thermostat (climate)",
           "room_temperature_sensor": "Room temperature sensor",
-          "heating_effort_sensor": "Heating effort sensor",
-          "heat_source_entity": "Heat source",
-          "outdoor_temperature_sensor": "Outdoor temperature sensor",
-          "weather_entity": "Weather entity",
-          "outdoor_mode": "Outdoor temperature source",
-          "neighbor_temperature_sensors": "Neighbouring room sensors",
-          "arrival_sensor": "Arrival time sensor",
-          "target_mode": "Target temperature",
-          "target_temperature": "Fixed target",
-          "preheat_preset": "Preheat preset",
-          "target_entity": "Target sensor"
+          "climate_entity": "Thermostat (climate)",
+          "emitter_type": "Emitter type"
         },
         "data_description": {
           "zone_name": "Name of the zone (room or heating zone); also used for the entity IDs.",
-          "climate_entity": "Climate entity of the zone. Uses current_temperature, hvac_action, temperature (target) and the HVAC mode.",
-          "room_temperature_sensor": "Optional. Replaces the thermostat's current_temperature (e.g. a sensor away from the radiator).",
-          "heating_effort_sensor": "Optional. Heating demand in % (0-100), e.g. valve opening. Without it the effort comes from hvac_action (heating = 100 %, idle/off = 0 %).",
-          "heat_source_entity": "Optional. Entity that is on while the boiler / heat pump really produces heat (e.g. a boiler 'heating active' binary sensor, or the burner power: > 0 = on). The thermostat often reports heating while the boiler is idle; with this set, heating counts only while the heat source is on.",
-          "outdoor_temperature_sensor": "Optional. Current outdoor temperature (history is used for learning).",
-          "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
-          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree.",
-          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
-          "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Homeward): enables the preheat start and preheat now entities.",
-          "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
-          "target_temperature": "Target used in fixed mode (also the fallback when the thermostat has no set temperature).",
-          "preheat_preset": "With the preset target mode: preset whose temperature (preset_temperatures.PRESET_temp (PRESET = this preset)) is the preheat target, e.g. comfort. Falls back to the fixed target when the thermostat does not expose it.",
-          "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable."
+          "room_temperature_sensor": "Room temperature sensor or thermostat: at least one. With both, the sensor gives the room temperature (e.g. a sensor away from the radiator).",
+          "climate_entity": "Thermostat of the zone (optional when a room sensor is set). Uses current_temperature, hvac_action, temperature (target) and the HVAC mode.",
+          "emitter_type": "What heats the room. It only sets the search ranges and the start values (a radiator declared as floor still learns, more slowly). Unheated: a room without its own heat source; it shows the arrival temperature and the time constant, never a preheat."
         }
       },
       "reconfigure": {
         "title": "Reconfigure zone",
-        "description": "Thermostat: {climate}. Remove and add the zone again to use another thermostat. The stored data are kept; older hours keep the previous outdoor and neighbour values until you run the \"Back-fill statistics\" action.",
+        "description": "The same three steps as when the zone was added, with its current values. The stored data are kept; after an input change only the parameters are learnt again. Older hours keep the previous outdoor and neighbour values until you run the \"Back-fill statistics\" action.",
         "data": {
           "zone_name": "Zone name",
           "room_temperature_sensor": "Room temperature sensor",
-          "heating_effort_sensor": "Heating effort sensor",
+          "climate_entity": "Thermostat (climate)",
+          "emitter_type": "Emitter type"
+        },
+        "data_description": {
+          "zone_name": "Name of the zone (room or heating zone); also used for the entity IDs.",
+          "room_temperature_sensor": "Room temperature sensor or thermostat: at least one. With both, the sensor gives the room temperature (e.g. a sensor away from the radiator).",
+          "climate_entity": "Thermostat of the zone (optional when a room sensor is set). Uses current_temperature, hvac_action, temperature (target) and the HVAC mode.",
+          "emitter_type": "What heats the room. It only sets the search ranges and the start values (a radiator declared as floor still learns, more slowly). Unheated: a room without its own heat source; it shows the arrival temperature and the time constant, never a preheat."
+        }
+      },
+      "heating": {
+        "title": "Heating signal",
+        "description": "Step 2 of 3: how Heatcast knows the zone is being heated. Detected from the thermostat: {detected} (climate_action = its hvac_action; climate_fallback = no hvac_action, heating while the target is above the room; vtherm_power = Versatile Thermostat power percentage; none = no thermostat, the heat source is the signal).",
+        "data": {
+          "climate_entity": "Thermostat (climate)",
           "heat_source_entity": "Heat source",
+          "heating_effort_sensor": "Heating demand sensor (%)",
+          "heat_source_power_sensor": "Heat source power sensor"
+        },
+        "data_description": {
+          "climate_entity": "Pre-filled from the first step. Without a thermostat the heat source is the heat signal.",
+          "heat_source_entity": "Optional. Entity that is on while the boiler / heat pump really produces heat (e.g. a boiler 'heating active' binary sensor, or the burner power: > 0 = on). The thermostat often reports heating while the boiler is idle; with this set, heating counts only while the heat source is on.",
+          "heating_effort_sensor": "Optional. Heating demand in % (0-100), e.g. valve opening. Without it the effort comes from hvac_action (heating = 100 %, idle/off = 0 %).",
+          "heat_source_power_sensor": "Optional. Power (or supply temperature) of a modulating boiler / heat pump. The heat delivered is the thermostat's demand times this power, scaled by its usual maximum."
+        }
+      },
+      "surroundings": {
+        "title": "Surroundings",
+        "description": "Step 3 of 3: what else affects the room. All optional. Room sensors of the other zones: {zone_sensors}.",
+        "data": {
           "outdoor_temperature_sensor": "Outdoor temperature sensor",
           "weather_entity": "Weather entity",
           "outdoor_mode": "Outdoor temperature source",
           "neighbor_temperature_sensors": "Neighbouring room sensors",
+          "window_sensors": "Window sensors",
+          "window_direction": "Main window direction",
           "arrival_sensor": "Arrival time sensor"
         },
         "data_description": {
-          "zone_name": "Name of the zone (room or heating zone); also used for the entity IDs.",
-          "room_temperature_sensor": "Optional. Replaces the thermostat's current_temperature (e.g. a sensor away from the radiator).",
-          "heating_effort_sensor": "Optional. Heating demand in % (0-100), e.g. valve opening. Without it the effort comes from hvac_action (heating = 100 %, idle/off = 0 %).",
-          "heat_source_entity": "Optional. Entity that is on while the boiler / heat pump really produces heat (e.g. a boiler 'heating active' binary sensor, or the burner power: > 0 = on). The thermostat often reports heating while the boiler is idle; with this set, heating counts only while the heat source is on.",
           "outdoor_temperature_sensor": "Optional. Current outdoor temperature (history is used for learning).",
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
           "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree.",
-          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
+          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions. A sensor that stops reporting is left out of the mean (corrected for its usual offset), so the others keep it going.",
+          "window_sensors": "Optional. Window or door contacts of the room (for the open-window detection).",
+          "window_direction": "Optional. Direction the main window faces (for the sun gain).",
           "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Homeward): enables the preheat start and preheat now entities."
         }
       }
     },
     "error": {
-      "name_required": "Enter a zone name."
+      "name_required": "Enter a zone name.",
+      "need_temperature_source": "Choose a room temperature sensor or a thermostat (at least one).",
+      "need_heat_signal": "Choose a thermostat or a heat source (or set the emitter type to unheated).",
+      "sensor_in_use": "This room sensor is already used by another zone.",
+      "climate_in_use": "This thermostat is already used by another zone.",
+      "needs_climate": "Needs a thermostat: the demand is read through the thermostat. Without one, choose a heat source only."
     },
     "abort": {
-      "already_configured": "This thermostat is already used by a zone.",
+      "already_configured": "This zone is already configured.",
       "reconfigure_successful": "Zone updated."
     }
   },
@@ -87,7 +100,10 @@
           "max_sensor_age_minutes": "Maximum sensor age",
           "lead_quantile": "Preheat quantile",
           "target_entity": "Target sensor",
-          "max_preheat_minutes": "Longest preheat"
+          "max_preheat_minutes": "Longest preheat",
+          "house_scenario": "House scenario",
+          "archive_days": "Archive retention",
+          "outdoor_mode": "Outdoor temperature source"
         },
         "data_description": {
           "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
@@ -97,10 +113,13 @@
           "update_interval_minutes": "How often the estimate is recomputed, in minutes.",
           "arrival_hold_minutes": "With an arrival sensor: how long preheat now stays on after the expected arrival time when it was on and nobody has arrived yet (a static arrival time that has passed). 0 = off at the arrival time.",
           "preheat_preset": "With the preset target mode: preset whose temperature (preset_temperatures.PRESET_temp (PRESET = this preset)) is the preheat target, e.g. comfort. Falls back to the fixed target when the thermostat does not expose it.",
-          "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature.",
+          "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature. Heatcast learns how often each indoor and neighbour sensor reports (its last 50 reporting gaps) and uses the larger of 3 times their 90th percentile and 1.5 times the longest gap, at least 30 minutes; this value is the upper limit, and the limit while too few gaps are known.",
           "lead_quantile": "How cautious the preheat start is: the start uses the heat-up time that real heat-ups of this zone met this often (0.8 = ready in time about 4 times out of 5; 0.5 = central estimate).",
           "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable.",
-          "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes (default 360). A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon."
+          "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes. Left at the default (360, 720 for floor heating) it follows the emitter type if that changes; any other value is kept. A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon.",
+          "house_scenario": "For a zone whose neighbours share its arrival sensor: together = they pre-heat with it, alone = only this zone heats, auto = together when a neighbour shares the arrival sensor.",
+          "archive_days": "Days of hourly history kept (90-730). Lowering it deletes the older hours at the next hourly update; raising it again does not bring them back (run \"Back-fill statistics\" to re-import what the recorder still has).",
+          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree."
         }
       }
     }
@@ -116,9 +135,38 @@
     },
     "outdoor_mode": {
       "options": {
+        "auto": "Automatic",
         "sensor": "Outdoor sensor (weather as fallback)",
         "weather": "Weather entity (sensor as fallback)",
         "min": "Lower of sensor and weather"
+      }
+    },
+    "emitter_type": {
+      "options": {
+        "radiator": "Radiator",
+        "convector": "Convector or fan coil",
+        "floor": "Floor heating",
+        "unheated": "Unheated (no heat source of its own)"
+      }
+    },
+    "house_scenario": {
+      "options": {
+        "auto": "Automatic",
+        "together": "Together with the neighbours",
+        "alone": "This zone alone"
+      }
+    },
+    "window_direction": {
+      "options": {
+        "none": "Not set",
+        "n": "North",
+        "ne": "North-east",
+        "e": "East",
+        "se": "South-east",
+        "s": "South",
+        "sw": "South-west",
+        "w": "West",
+        "nw": "North-west"
       }
     }
   },
@@ -126,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Preheat now"
+      },
+      "window_suspected": {
+        "name": "Window suspected"
       }
     },
     "sensor": {
@@ -155,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Hold cost"
+      },
+      "model_status": {
+        "name": "Model status",
+        "state": {
+          "learning": "Learning",
+          "provisional": "Provisional",
+          "ready": "Ready",
+          "stale": "Stale",
+          "unreliable": "Unreliable",
+          "no_temperature": "No temperature",
+          "no_outdoor": "No outdoor temperature",
+          "window_open": "Window open"
+        }
+      },
+      "outdoor_used": {
+        "name": "Outdoor temperature used"
       }
     }
   },
@@ -246,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone}: stored data is from a newer version",
       "description": "The stored data of zone {zone} ({file}) was written by a newer version of Heatcast, so this version cannot read it. The zone is not loaded and the file is left untouched. Install the newer version again, or remove and re-add the zone to start learning afresh."
+    },
+    "input_missing": {
+      "title": "{zone}: input {entity} is missing",
+      "description": "The zone {zone} uses {entity}, but this entity no longer exists (it was deleted or renamed). The zone keeps working with its other inputs. Reconfigure the zone and choose the entity again (or its new name); this message goes away by itself when the entity is back."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone}: the heating was never seen on",
+      "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn reliably how fast it heats up. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on. If you switched the heating off on purpose, ignore this: it clears once heating resumes."
     }
   }
 }

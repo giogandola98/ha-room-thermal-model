@@ -21,8 +21,36 @@ CONF_OUTDOOR_MODE: Final = "outdoor_mode"  # how the sensor and the weather are 
 OUTDOOR_MODE_SENSOR: Final = "sensor"  # the sensor, the weather only as a fallback
 OUTDOOR_MODE_WEATHER: Final = "weather"  # the weather entity's temperature
 OUTDOOR_MODE_MIN: Final = "min"  # the lower of the two (a sensor warmed by the sun)
-OUTDOOR_MODES: Final = (OUTDOOR_MODE_SENSOR, OUTDOOR_MODE_WEATHER, OUTDOOR_MODE_MIN)
+# spec §3.5: the weather calibrated against the sensor. Until that calibration lands
+# (Task 7.1) it reads like ``sensor``.
+OUTDOOR_MODE_AUTO: Final = "auto"
+OUTDOOR_MODES: Final = (
+    OUTDOOR_MODE_AUTO,
+    OUTDOOR_MODE_SENSOR,
+    OUTDOOR_MODE_WEATHER,
+    OUTDOOR_MODE_MIN,
+)
+# an entry without the key (every zone set up before 0.6) reads as ``sensor``; new zones
+# get ``auto`` (spec §3.5: existing zones keep their mode)
 DEFAULT_OUTDOOR_MODE: Final = OUTDOOR_MODE_SENSOR
+NEW_ZONE_OUTDOOR_MODE: Final = OUTDOOR_MODE_AUTO
+CONF_SOURCE_POWER: Final = "heat_source_power_sensor"  # optional, power of the heat source
+CONF_WINDOW_SENSORS: Final = "window_sensors"  # optional, window / door contacts
+CONF_WINDOW_DIRECTION: Final = "window_direction"  # optional, main window orientation
+WINDOW_DIRECTION_NONE: Final = "none"
+WINDOW_DIRECTIONS: Final = (
+    WINDOW_DIRECTION_NONE,
+    "n",
+    "ne",
+    "e",
+    "se",
+    "s",
+    "sw",
+    "w",
+    "nw",
+)
+# arrival sensors offered by default in the surroundings step (Homeward), first found
+ARRIVAL_SUGGESTIONS: Final = ("sensor.house_next_arrival", "sensor.house_next_return_eta")
 
 # Options
 CONF_TARGET_MODE: Final = "target_mode"
@@ -41,6 +69,7 @@ CONF_HALF_LIFE_DAYS: Final = "half_life_days"
 CONF_HISTORY_DAYS: Final = "history_days"
 CONF_UPDATE_INTERVAL_MINUTES: Final = "update_interval_minutes"
 CONF_ARRIVAL_HOLD_MINUTES: Final = "arrival_hold_minutes"
+CONF_ARCHIVE_DAYS: Final = "archive_days"  # retention of the hourly archive
 
 DEFAULT_TARGET_MODE: Final = TARGET_MODE_FIXED
 DEFAULT_TARGET_TEMPERATURE: Final = 20.5
@@ -76,14 +105,24 @@ ARCHIVE_SAVE_DELAY_SECONDS: Final = 3600  # the archive changes hourly: saved at
 ARCHIVE_SAVE_MARGIN_SECONDS: Final = 60  # armed this much short of the period (no slip)
 # the v1 backup is deleted after 30 days of successful operation = 720 good hourly runs
 BACKUP_KEEP_HOURS: Final = 720
-HISTORY_MERGE_VERSION: Final = 2
+# 3: re-merge through the heat-signal adapter (Task 5.3: VTherm on_percent instead of
+# hvac_action), then one refit without the 20 %/day limit
+HISTORY_MERGE_VERSION: Final = 3
+ADAPTER_MERGE_VERSION: Final = 3
 
 # Config entry: 1.1 (v0.5) → 1.2 (v1: new keys with defaults, climate optional)
 CONFIG_VERSION: Final = 1
 CONFIG_MINOR_VERSION: Final = 2
 CONF_EMITTER_TYPE: Final = "emitter_type"
-DEFAULT_EMITTER_TYPE: Final = "radiator"
+EMITTER_RADIATOR: Final = "radiator"
+EMITTER_CONVECTOR: Final = "convector"
+EMITTER_FLOOR: Final = "floor"
+EMITTER_UNHEATED: Final = "unheated"  # no heat source of its own (u ≡ 0, no preheat)
+EMITTER_TYPES: Final = (EMITTER_RADIATOR, EMITTER_CONVECTOR, EMITTER_FLOOR, EMITTER_UNHEATED)
+DEFAULT_EMITTER_TYPE: Final = EMITTER_RADIATOR
+# option (spec §3.3): auto / together / alone
 CONF_HOUSE_SCENARIO: Final = "house_scenario"
+HOUSE_SCENARIOS: Final = ("auto", "together", "alone")
 DEFAULT_HOUSE_SCENARIO: Final = "auto"
 
 # Entity keys (translation_key == key; unique_id = f"{entry_id}_{key}";
@@ -98,12 +137,24 @@ KEY_HEATING_RATE: Final = "heating_rate"
 KEY_DEAD_TIME: Final = "dead_time"
 KEY_ARRIVAL_TEMPERATURE: Final = "arrival_temperature"
 KEY_HOLD_COST: Final = "hold_cost"
+# v1 (spec §3.7): the status automations gate on, and two diagnostics (disabled by default)
+KEY_MODEL_STATUS: Final = "model_status"
+KEY_OUTDOOR_USED: Final = "outdoor_used"
+KEY_WINDOW_SUSPECTED: Final = "window_suspected"
+# an unheated zone only coasts (spec §3.7): these and nothing else
+UNHEATED_KEYS: Final = frozenset(
+    {KEY_ARRIVAL_TEMPERATURE, KEY_TIME_CONSTANT, KEY_MODEL_STATUS, KEY_MODEL_MATURITY}
+)
 
 # Repairs: target_mode climate + arrival sensor whose setpoint stays below the room
 ISSUE_SETPOINT_BELOW_CURRENT: Final = "setpoint_below_current"
 ISSUE_AFTER_HOURS: Final = 24
 # Repairs: a store written by a newer release (downgrade): setup fails, nothing written
 ISSUE_STORAGE_NEWER_VERSION: Final = "storage_newer_version"
+# Repairs: an input entity gone from the entity registry (deleted or renamed), one per input
+ISSUE_INPUT_MISSING: Final = "input_missing"
+# Repairs: heat signal never on for 14 days in the heating season (Review Focus 2)
+ISSUE_HEAT_SIGNAL_NEVER_ON: Final = "heat_signal_never_on"
 
 # Option ranges
 TARGET_TEMPERATURE_MIN: Final = 5.0
@@ -123,6 +174,10 @@ LEAD_QUANTILE_MIN: Final = 0.5
 MAX_PREHEAT_MIN: Final = 60
 MAX_PREHEAT_MAX: Final = 2880
 DEFAULT_MAX_PREHEAT_MINUTES: Final = 360
+FLOOR_MAX_PREHEAT_MINUTES: Final = 720  # the default for floor heating
+ARCHIVE_DAYS_MIN: Final = 90
+ARCHIVE_DAYS_MAX: Final = 730
+DEFAULT_ARCHIVE_DAYS: Final = 730
 LEAD_QUANTILE_MAX: Final = 0.95
 
 # Runtime tuning
@@ -159,6 +214,7 @@ STATUS_AT_TARGET: Final = "at_target"
 STATUS_UNRELIABLE: Final = "unreliable"  # learnt parameters are physically implausible
 # target_mode climate: the current setpoint (e.g. a night setback) is below the room
 STATUS_SETPOINT_BELOW_CURRENT: Final = "setpoint_below_current"
+STATUS_UNHEATED: Final = "unheated"  # emitter type unheated: never a preheat
 
 # Service fields
 ATTR_CONFIG_ENTRY_ID: Final = "config_entry_id"
