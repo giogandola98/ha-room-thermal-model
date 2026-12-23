@@ -595,8 +595,11 @@ def test_borderline_term_does_not_toggle_with_an_incumbent(case):
     free = roll(False)
     assert any(free[i] != free[i - 1] for i in range(1, len(free))), free
     held = roll(True)
+    # the incumbent keeps the term on every refit: no change at all, so the sequence
+    # differs from the free one (without the hysteresis both would be the same)
     changes = [i for i in range(1, len(held)) if held[i] != held[i - 1]]
-    assert len(changes) <= 1, held
+    assert changes == [], held
+    assert held != free, (held, free)
 
 
 def test_select_terms_incumbent_needs_three_percent(case):
