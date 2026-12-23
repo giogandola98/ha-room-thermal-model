@@ -8,6 +8,7 @@ from datetime import timedelta
 import pytest
 
 from rtm_core import ModelConfig, ZoneModel
+from rtm_core import synthetic as syn
 from rtm_core.evaluate import Status
 
 
@@ -23,8 +24,27 @@ def test_rmse_beats_persistence_after_training(trained, name):
 
 
 def test_duration_mae_on_held_out_heat_ups(trained):
-    q = trained("radiator", 14).quality()
+    m = trained("radiator", 14)
+    q = m.quality()
     assert q.duration_mae_minutes is not None and q.duration_mae_minutes < 10.0
+    # the MAE is the rolling-origin one, over held-out heat-ups (v0.5's ``episodes``)
+    assert m.last_fit_summary()["rolling"]["n_heatups"] >= 3
+
+
+def test_heat_ups_are_logged_from_the_second_fit():
+    """``episodes`` counts the episode log: heat-ups scored against the parameters of an
+    *earlier* fit (spec §3.6), so a single fit on all the history logs none."""
+    run = syn.generate(syn.radiator_room(), 14, windows=False)
+    m = ZoneModel(ModelConfig())
+    cut = run.samples[0].ts + timedelta(days=8)
+    m.load_history([s for s in run.samples if s.ts <= cut], replace=True)
+    m.fit(cut)
+    assert m.quality().episodes == 0
+    for s in run.samples:
+        if s.ts > cut:
+            m.add_sample(s)
+    m.fit(run.samples[-1].ts)
+    assert m.quality().episodes >= 3
 
 
 def test_maturity_rises_with_days(trained):

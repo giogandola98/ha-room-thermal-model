@@ -172,3 +172,27 @@ def test_suspected_windows_are_flagged_only_in_the_fit_snapshot():
     assert not any(ZoneModel.from_dict(m.to_dict(), ModelConfig()).ring.window)
     flags = np.asarray(m.archive.columns()["flags"], dtype=int)
     assert len(flags) > 0 and not (flags & F_WINDOW).any()
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_a_ready_zone_moves_its_parameters_at_most_twenty_percent_a_day(ready):
+    """M10 (Task 3.4 fix round 1): the facade applies ``limit_step`` once the zone was
+    ready (``_was_ready``), and only then. The published ``a`` is 2 % off and 72 min old:
+    a ready zone may move it by 0.2 × 0.05 day = 1 %, a zone still learning jumps to the
+    refit."""
+    run = syn.generate(syn.radiator_room(), 14, windows=False)
+    now = run.samples[-1].ts
+    m = ZoneModel(ModelConfig())
+    m.load_history(run.samples, replace=True)
+    m.fit(now)
+    assert m._was_ready
+    free_a = m.zone_params().a
+    m._params = m._params._replace(a=free_a * 0.98)
+    m._params_fit_ts = now.timestamp() - 0.05 * 86400.0
+    m._was_ready = ready
+    m.fit(now)
+    assert m.last_fit_summary()["better_by"] < 0.10  # not a free step
+    if ready:
+        assert m.zone_params().a == pytest.approx(free_a * 0.98 * 1.01, rel=1e-6)
+    else:
+        assert m.zone_params().a == pytest.approx(free_a, rel=1e-9)
