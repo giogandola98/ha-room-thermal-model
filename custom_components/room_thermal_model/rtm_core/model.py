@@ -77,6 +77,7 @@ from .evaluate import (
 from .features import (
     COLD_REF_C,
     Windows,
+    archive_window_mask,
     concat_windows,
     nan_array,
     prepare_ring,
@@ -89,7 +90,7 @@ from .ring import FineRing, ceil_ts, dt_of, floor_ts, resample, ts_of
 from .rollup import rollup
 from .simulate import Inputs, Plan, Scenario, time_to_target, trajectory
 from .simulate import latest_start as sim_latest_start
-from .types import HouseParams, ZoneParams
+from .types import F_WINDOW, HouseParams, ZoneParams
 
 STATE_VERSION = 5
 MODEL_NAME = "ib"  # integral balance
@@ -472,6 +473,17 @@ class ZoneModel(ThermalModel):
         keep = cols["ts"] + 3600 <= before_ts
         return {k: np.asarray(v)[keep] for k, v in cols.items()}
 
+    def _fit_archive_cols(self, before_ts: float) -> dict[str, np.ndarray]:
+        """:meth:`_archive_cols` for a fit: a copy with the hours of suspected window
+        openings flagged (:func:`rtm_core.features.archive_window_mask`); the archive
+        itself keeps the sensor flags only."""
+        cols = self._archive_cols(before_ts)
+        if not len(cols["ts"]):
+            return cols
+        flags = np.asarray(cols["flags"], dtype=np.int64).copy()
+        flags[archive_window_mask(cols)] |= F_WINDOW
+        return {**cols, "flags": flags}
+
     @property
     def seasonal_outdoor_c(self) -> float | None:
         """The constant outdoor temperature of a zone with neither an outdoor sensor nor a
@@ -672,7 +684,7 @@ class ZoneModel(ThermalModel):
         if ring.start_ts is None or not len(ring):
             self._summary = {"status": "insufficient_data", "rows": 0}
             return dict(self._summary)
-        cols = self._archive_cols(ring.start_ts)
+        cols = self._fit_archive_cols(ring.start_ts)
         quantum = estimate_quantum(ring)
         no_outdoor = not np.isfinite(self._measured_out(ring)).any() and not any(
             np.isfinite(np.asarray(cols.get(k, ()), dtype=float)).any()

@@ -196,3 +196,31 @@ def test_a_ready_zone_moves_its_parameters_at_most_twenty_percent_a_day(ready):
         assert m.zone_params().a == pytest.approx(free_a * 0.98 * 1.01, rel=1e-6)
     else:
         assert m.zone_params().a == pytest.approx(free_a, rel=1e-9)
+
+
+def test_window_openings_in_the_archive_are_flagged_for_the_fit_only():
+    """M8 follow-up: archive hours keep the sensor flags only, so the fit marks the hours
+    with a suspected opening in its own copy of the archive columns
+    (:func:`rtm_core.features.archive_window_mask`). Without them ``slow_radiator_room``
+    seed 3 lost 10 % of heat-up MAE (2.93 → 3.21 min)."""
+    from rtm_core.features import archive_window_mask
+
+    # 16 days of archive. On radiator_room the openings fall inside the evening
+    # heat-ups and leave no hourly signature (nor a fit effect: its MAE did not move)
+    run = syn.generate(syn.slow_radiator_room(seed=3), 30)
+    m = ZoneModel(ModelConfig())
+    m.load_history(run.samples, replace=True)
+    cols = m.archive.columns()
+    ts = np.asarray(cols["ts"], dtype=float)
+    mask = archive_window_mask(cols)
+    assert len(mask) == len(ts)
+    hours = {int(t) for t in ts}
+    opened = [
+        int(w.timestamp()) // 3600 * 3600
+        for w, drop in run.windows
+        if drop >= 1.0 and int(w.timestamp()) // 3600 * 3600 in hours
+    ]
+    assert len(opened) >= 4
+    hit = {int(t) for t, k in zip(ts, mask, strict=True) if k}
+    assert sum(h in hit or h + 3600 in hit for h in opened) >= 0.75 * len(opened)
+    assert len(hit) <= 0.06 * len(ts)  # an opening marks its hour and the next two

@@ -7,6 +7,7 @@
 - :func:`glitch_mask`: isolated indoor jumps that revert within two rows.
 - :func:`ineffective_mask` (part of the throttle mask): heating runs without effect.
 - :func:`window_drop_mask`: unflagged window openings (a fast fall), the facade's guard
+  (:func:`archive_window_mask`: the same for archive hours)
   until the open-window detector (spec §3.5).
 - :func:`windows_from_ring` / :func:`windows_from_archive`: integral heat-balance windows
   (spec §3.2) for :func:`rtm_core.estimate.fit_zone`; :func:`archive_weights`.
@@ -36,6 +37,8 @@ DROP_K = 0.6  # window-drop guard: a fall of this much ...
 DROP_ROWS = 3  # ... within this many rows (15 min) ...
 DROP_REL = 1.5  # ... and by more than this × the room's 99th-percentile 15-minute fall
 DROP_HOLD_ROWS = 24  # rows marked after the lowest point (2 h)
+ARCHIVE_DROP_HOLD_H = 2  # archive hours marked after an hour with a suspected opening
+ARCHIVE_DROP_MIN_HOURS = 48  # hours needed for the room's own percentile
 COLD_REF_C = 20.0  # T_ref of the cold-gain term a1·q·(T_ref − T_out) (spec §3.1)
 ARCHIVE_HALF_LIFE_D = 60.0  # archive weight max(floor, 0.5^(age / half-life))
 ARCHIVE_WEIGHT_FLOOR = 0.15
@@ -197,6 +200,34 @@ def throttle_mask(ring: FineRing) -> list[bool]:
     return [
         raw is not None and (b or off) for raw, b, off in zip(ring.effort, band, dead, strict=True)
     ]
+
+
+def archive_window_mask(cols: dict[str, np.ndarray]) -> np.ndarray:
+    """Archive hours with a suspected (unflagged) window opening, for the fit's copy of
+    the archive columns (the archive keeps the sensor flags only).
+
+    The hour's drop is its fall ``t_start − t_end``, or twice its dip below both ends
+    ``min(t_start, t_end) − t_mean`` (an opening that recovered within the hour),
+    whichever is larger. Hours whose drop exceeds ``DROP_K`` (0.6 K) and the room's own
+    99th-percentile hourly drop are marked, with the ``ARCHIVE_DROP_HOLD_H`` (2) hours
+    after them (the walls cooled less than the air). Fewer than
+    ``ARCHIVE_DROP_MIN_HOURS`` hours with a drop mark nothing."""
+    n = len(cols.get("ts", ()))
+    mark = np.zeros(n, dtype=bool)
+    if n == 0:
+        return mark
+    t0 = np.asarray(cols["t_start"], dtype=float)
+    t1 = np.asarray(cols["t_end"], dtype=float)
+    tm = np.asarray(cols["t_mean"], dtype=float)
+    drop = np.maximum(t0 - t1, 2.0 * (np.minimum(t0, t1) - tm))
+    fin = drop[np.isfinite(drop)]
+    if fin.size < ARCHIVE_DROP_MIN_HOURS:
+        return mark
+    hit = np.isfinite(drop) & (drop > max(DROP_K, float(np.percentile(fin, 99))))
+    mark |= hit
+    for h in range(1, ARCHIVE_DROP_HOLD_H + 1):
+        mark[h:] |= hit[:-h]
+    return mark
 
 
 def window_drop_mask(ring: FineRing) -> list[bool]:
