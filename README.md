@@ -119,7 +119,7 @@ Per zone:
 | `sensor.<zone>_preheat_minutes` | minutes of heating needed to reach the target (central estimate, corrected on real heat-ups); unknown while learning, when unreachable or without outdoor data (attribute `reason`, e.g. `unreachable`, `no_outdoor`). Attributes `minutes_p50`, `minutes_p80`, `minutes_full_power`, `band_correction_minutes` |
 | `sensor.<zone>_hold_cost` | K/h the zone loses at the target at the current outdoor temperature (what heating must supply to hold it); attribute `duty_percent` = share of full heating power |
 | `sensor.<zone>_max_reachable_temperature` | highest temperature reachable at the outdoor temperature averaged over the preheat window, capped at the climate's `max_temp` (30 °C when unknown); unknown while the model is unreliable (attribute `reliable`); the uncapped model value is in the `details` attribute of the preheat sensor as `t_infinity_c` |
-| `sensor.<zone>_model_maturity` | 0–100 %; attributes `rmse_c`, `baseline_rmse_c` (1 h ahead), `rmse_4h_c`, `baseline_rmse_4h_c` (4 h ahead), `duration_mae_minutes`, `heating_hours`, `cooling_hours` |
+| `sensor.<zone>_model_maturity` | 0–100 %; attributes `rmse_c`, `baseline_rmse_c` (held-out, 3 h ahead: model and "stays the same" baseline), `duration_mae_minutes` (held-out heat-ups), `p80_coverage` (share of logged heat-ups done within the cautious value), `heating_hours`, `cooling_hours`; `rmse_4h_c` / `baseline_rmse_4h_c` / `episode_bias_minutes` are kept for compatibility and are empty with the v1 model |
 | `sensor.<zone>_preheat_start` | latest time to start heating to be at the target on arrival (only with an arrival sensor). The room keeps cooling until then, so it is computed from the temperature the room will have at the start time, not the current one. When the target is unreachable it aims at 0.5 K below the max reachable temperature instead |
 | `binary_sensor.<zone>_preheat_now` | on when it is time to start heating (only with an arrival sensor). It latches: once on it stays on until the arrival, also if the room reaches the target early or the arrival sensor is unknown for one or two updates. It is released when the arrival moves more than 30 min later than the arrival it latched on (attribute `arrival_at_latch`), when the arrival stays unavailable for more than two updates before its time (someone came home), or `arrival_hold_minutes` (option, default 30) after an arrival time that passed without anybody arriving. The latch survives a restart. Attributes: `arrival`, `preheat_start`, `arrival_at_latch`, `hold_until`, `lead_minutes` |
 | `sensor.<zone>_arrival_temperature` | temperature expected at the arrival without preheating, not below the setback setpoint (only with an arrival sensor; unknown while the model is unreliable) |
@@ -233,17 +233,21 @@ lower that error by 2 %, otherwise the zone stays uncoupled.
   temperature at that time comes from the forecast, not from the current reading.
 - **Correction on real heat-ups.** The model assumes full power until the target, but a
   thermostatic valve throttles over the last ~0.5-1 K and a boiler cycles, so real
-  heat-ups take longer. For every real heat-up (heating after ≥ 1 h idle, rising ≥ 1 K;
-  pauses up to 15 min belong to it) the time to reach the setpoint − 0.3 K (or the
-  heat-up's top − 0.15 K without a recorded setpoint) is compared with the full-power
-  prediction; the last 40 ratios are kept. With ≥ 5 of them the preheat minutes are
-  multiplied by their median (limited to 0.8-1.5) and a cautious value uses their 80th
-  percentile; with fewer, the central value is not shifted and the cautious one is 25 %
-  longer. The preheat start uses the quantile set by the `lead_quantile` option (0.8).
-- **Maturity** compares the model's 60-minute-ahead temperature forecasts with what
-  really happened and with a naive "temperature stays the same" baseline; with ≥ 5 real
-  heat-ups it also scores the corrected preheat on them (leave-one-out bias and the share
-  of heat-ups done within the cautious value).
+  heat-ups take longer. Every real heat-up (heating after ≥ 1 h idle, rising ≥ 0.8 K;
+  pauses up to 15 min belong to it) is logged with the time it took to reach
+  min(setpoint, its top) − 0.3 K and the full-power minutes the model predicted for it
+  with the parameters it had before the heat-up started. The preheat minutes are the
+  full-power minutes times a quantile of the last 60 `actual / predicted` ratios (newer
+  ones weigh more), pooled with a neutral prior worth 5 heat-ups (median 1.0, 80th
+  percentile 1.25) and limited to 0.7-2.0: the central value uses the median, the
+  cautious one (`minutes_p80`) the 80th percentile. With no heat-ups logged yet the
+  prior alone applies. The preheat start uses the quantile set by the `lead_quantile`
+  option (0.8).
+- **Maturity** scores the model on data it was not fitted on (rolling origin: refitted
+  on the data before each held-out block): its 3-hour-ahead temperature forecasts
+  against what really happened and against a naive "temperature stays the same"
+  baseline, and its full-power heat-up minutes on the real heat-ups of the block. With
+  logged heat-ups it also reports the share done within the cautious value.
 
 Ideas for the dead-time detection, cooling-curve cross-check and forecast averaging come
 from [Ecronika/ha-preheat](https://github.com/Ecronika/ha-preheat) (MIT, © 2025 Ecronika).

@@ -1,4 +1,4 @@
-"""Coupling with the neighbouring rooms (environment = (1 − w)·Tout + w·Tn)."""
+"""Exchange with the neighbouring rooms (``k_n·(T − T_nb)``) through the facade."""
 
 from __future__ import annotations
 
@@ -9,9 +9,8 @@ from functools import cache
 
 import pytest
 
-from rtm_core import ModelConfig, RCThermalModel, Sample
-from rtm_core.grid import Grid, resample
-from rtm_core.model import blend_grid
+from rtm_core import ModelConfig, Sample, ZoneModel
+from rtm_core.ring import FineRing, resample
 
 START = datetime(2026, 1, 5, tzinfo=UTC)
 A, B_OUT, C, DEAD_STEPS = 2.0, 0.02, 0.0, 2
@@ -58,134 +57,121 @@ def _simulate(k_neighbor: float, days: float = 14.0, seed: int = 3) -> list[Samp
 @cache
 def _trained(k_neighbor: float) -> dict:
     samples = _simulate(k_neighbor)
-    model = RCThermalModel(ModelConfig())
+    model = ZoneModel(ModelConfig())
     model.load_history(samples, replace=True)
     model.fit(samples[-1].ts)
     return model.to_dict()
 
 
-def _model(k_neighbor: float) -> RCThermalModel:
-    return RCThermalModel.from_dict(_trained(k_neighbor), ModelConfig())
+def _model(k_neighbor: float) -> ZoneModel:
+    return ZoneModel.from_dict(_trained(k_neighbor), ModelConfig())
+
+
+NOW = START + timedelta(days=14)
 
 
 def test_strong_coupling_is_learnt():
     model = _model(0.06)
-    summary = model.last_fit_summary()
-    true_w = 0.06 / (0.06 + B_OUT)
-    assert summary["neighbor_weight"] == pytest.approx(true_w, abs=0.2)
-    assert summary["neighbor_search"]
+    p = model.zone_params()
+    assert p is not None and p.reliable
+    assert "neighbor" in p.terms
+    assert p.k_n == pytest.approx(0.06, rel=0.35)
+    assert p.b_o + p.k_n == pytest.approx(B_OUT + 0.06, rel=0.35)
     params = model.parameters()
     assert params is not None and params.neighbor_weight > 0.4
-    # total loss rate b' = b + k
-    assert params.loss_rate_per_h == pytest.approx(B_OUT + 0.06, rel=0.35)
+    assert params.loss_rate_per_h == pytest.approx(p.b_o + p.k_n)
 
 
-def test_no_coupling_keeps_weight_small():
-    model = _model(0.0)
-    assert model.last_fit_summary()["neighbor_weight"] <= 0.2
-    # the strong-coupling weight would make the 4-h forecasts much worse
-    scores = model.last_fit_summary()["neighbor_search"]
-    assert scores["0.9"] > 2 * scores["0.0"]
+def test_no_coupling_keeps_the_term_out():
+    p = _model(0.0).zone_params()
+    assert p is not None
+    assert "neighbor" not in p.terms or p.k_n < 0.005
+    assert p.a == pytest.approx(A, rel=0.05) and p.b_o == pytest.approx(B_OUT, rel=0.1)
+    # (this test room's steady rise a/b = 100 K is outside the plausible 3–80 K: the
+    # parameters are right but not published)
+    assert p.reason == "implausible"
 
 
 def test_predictions_use_current_neighbor():
     model = _model(0.06)
-    now = START + timedelta(days=14)
-    warm = model.coast(now, 20.0, 240.0, 5.0)
-    w = model.parameters().neighbor_weight  # type: ignore[union-attr]
+    later = NOW + timedelta(hours=1)
+    warm = model.coast(later, 20.0, 240.0, 5.0)
     # a colder neighbourhood cools the room faster
-    model.add_sample(Sample(now, 20.0, 5.0, 0.0, neighbor_c=15.0))
-    cold = model.coast(now, 20.0, 240.0, 5.0)
+    model.add_sample(Sample(later, 20.0, 5.0, 0.0, neighbor_c=15.0))
+    cold = model.coast(later, 20.0, 240.0, 5.0)
     assert warm is not None and cold is not None
     assert cold < warm
-    est = model.preheat(now, 18.0, 20.0, 5.0)
-    assert est.reason["neighbor_weight"] == w
-    assert est.reason["neighbor_c"] == 15.0
-    # outdoor_used_c stays the outdoor temperature, not the blended environment
-    assert est.outdoor_used_c == pytest.approx(5.0)
-    hold = model.hold_cost(20.0, 5.0)
-    assert hold is not None
+    est = model.preheat(later, 18.0, 20.0, 5.0)
+    assert est.reason["k_n_per_h"] == pytest.approx(model.zone_params().k_n)
+    assert est.outdoor_used_c == pytest.approx(5.0)  # the outdoor, not a blend
+    assert model.hold_cost(20.0, 5.0) is not None
 
 
-def test_no_neighbor_value_means_no_prediction():
+def test_unknown_neighbor_is_frozen_at_the_room_temperature():
+    """No current neighbour value: the exchange starts at 0 (imputed as the room)."""
     model = _model(0.06)
-    model._grid.neighbor = [None] * len(model._grid)
+    model.ring.neighbor = [None] * len(model.ring)
     model._pending = []
-    model._neighbor_ref = None
-    now = START + timedelta(days=14)
-    est = model.preheat(now, 18.0, 20.0, 5.0)
-    assert est.minutes is None
-    assert est.reason["status"] == "no_neighbor"
-    assert model.hold_cost(20.0, 5.0) is None
+    est = model.preheat(NOW, 18.0, 20.0, 5.0)
+    assert est.reachable and est.minutes is not None
 
 
-def test_neighbor_column_round_trip_and_old_snapshots():
+def test_dead_neighbour_keeps_the_last_good_exchange():
+    """Ledger 79: the sensor dies, the refit keeps ``k_n`` of the last good set."""
     model = _model(0.06)
-    data = model.to_dict()
-    assert data["version"] == 4
-    assert any(v is not None for v in data["grid"]["neighbor_c100"])
-    again = RCThermalModel.from_dict(data, ModelConfig())
-    assert again._grid.neighbor == model._grid.neighbor
-    assert again.parameters() == model.parameters()
-    # a v3 snapshot: no neighbour column, no weight, 6-field pending rows
-    old = dict(data)
-    old["version"] = 3
-    old["grid"] = {k: v for k, v in data["grid"].items() if k != "neighbor_c100"}
-    old["params"] = {k: v for k, v in data["params"].items() if k != "neighbor_weight"}
-    old["pending"] = [row[:6] for row in data["pending"]]
-    restored = RCThermalModel.from_dict(old, ModelConfig())
-    assert all(v is None for v in restored._grid.neighbor)
-    assert restored.parameters().neighbor_weight == 0.0  # type: ignore[union-attr]
+    old = model.zone_params()
+    ring = model.ring
+    cut = len(ring) - 9 * 288  # no neighbour value in the last 9 of 14 days
+    ring.neighbor = ring.neighbor[:cut] + [None] * (len(ring) - cut)
+    model._pending = []
+    model.reset_parameters()
+    model._last_good = old
+    model.fit(NOW + timedelta(hours=1))
+    p = model.zone_params()
+    assert "neighbor" not in p.terms and "neighbor" in p.dropped_inputs
+    assert p.k_n == pytest.approx(old.k_n)
+    assert p.reliable
 
 
-def test_grid_neighbor_column():
+def test_neighbor_ring_short_round_trip():
+    """Ledger 125: ``neighbor_ring_short`` survives to_dict/from_dict."""
+    model = _model(0.06)
+    model._params = model._params._replace(neighbor_ring_short=True)
+    again = ZoneModel.from_dict(model.to_dict(), ModelConfig())
+    assert again.zone_params().neighbor_ring_short is True
+    assert again.zone_params() == model.zone_params()
+
+
+def test_ring_neighbor_column():
     samples = _simulate(0.0, days=1.0)
-    grid = resample(samples, 5.0, 15.0, 180.0)
-    assert len(grid.neighbor) == len(grid)
-    assert grid.neighbor[10] is not None
-    head = grid.head(20)
-    assert head.neighbor == grid.neighbor[:20]
-    other = Grid(
-        5.0,
-        grid.start_ts,
-        list(grid.indoor),
-        list(grid.outdoor),
-        list(grid.effort),
-        list(grid.excluded),
-    )
-    assert other.neighbor == [None] * len(grid)
-    merged = other.merged(grid)  # the winning rows lack the neighbour: taken from grid
-    assert merged.neighbor == grid.neighbor
-    grid.trim_before(grid.ts(5))
-    assert len(grid.neighbor) == len(grid.indoor)
+    ring = resample(samples, 5.0, 15.0, 180.0)
+    assert len(ring.neighbor) == len(ring)
+    assert ring.neighbor[10] is not None
+    head = ring.head(20)
+    assert head.neighbor == ring.neighbor[:20]
+    assert isinstance(ring, FineRing)
 
 
-def test_blend_grid():
-    grid = Grid(5.0, 0.0, [20.0, 20.0, 20.0], [0.0, 10.0, None], [0.0] * 3, [False] * 3)
-    grid.neighbor = [20.0, None, 20.0]
-    assert blend_grid(grid, 0.0) is grid
-    assert blend_grid(grid, 0.0, require_neighbor=True).outdoor == [0.0, None, None]
-    assert blend_grid(grid, 0.5).outdoor == [10.0, None, None]
-    assert grid.outdoor == [0.0, 10.0, None]  # the source grid is untouched
-
-
-def test_drop_outdoor_and_fill_neighbor():
-    model = _model(0.0)
-    grid = model._grid
-    cut = grid.ts(100)
-    before = sum(1 for v in grid.outdoor[:100] if v is not None)
+def test_drop_outdoor_and_fill_neighbor_cover_ring_and_archive():
+    samples = _simulate(0.0, days=16.0)
+    model = ZoneModel(ModelConfig())
+    model.load_history(samples, replace=True)
+    ring = model.ring
+    assert len(model.archive) > 0  # two days rolled up
+    cut = ring.ts(100)
     cleared = model.drop_outdoor(cut, lambda ts: int(ts / 3600) % 2 == 0)
-    assert 0 < cleared < before
-    assert all(grid.outdoor[k] is None for k in range(100) if int(grid.ts(k) / 3600) % 2 == 1)
-    assert grid.outdoor[100] is not None  # rows from the cut on are untouched
-    grid.neighbor = [None] * len(grid)
-    t0 = grid.ts(0)
+    assert cleared > 0
+    assert all(ring.outdoor[k] is None for k in range(100) if int(ring.ts(k) / 3600) % 2 == 1)
+    assert ring.outdoor[100] is not None  # rows from the cut on are untouched
+    arch = model.archive.rows()
+    assert all(r.out_sensor is None for r in arch if int(r.ts / 3600) % 2 == 1)
+    ring.neighbor = [None] * len(ring)
+    t0 = ring.ts(0)
     points = [(t0 - 1800.0, 18.0), (t0 + 1800.0, 20.0), (t0 + 3 * 3600.0, 21.0)]
-    filled = model.fill_neighbor(points, grid.ts(30))
-    assert filled == 6  # only the first gap (≤ 2 h) is bridged: rows 0-5
-    assert grid.neighbor[0] == pytest.approx(19.0)
-    assert grid.neighbor[6] is None
-    assert grid.neighbor[30] is None
+    filled = model.fill_neighbor(points, ring.ts(30))
+    assert filled >= 6  # the first gap (≤ 2 h) is bridged: rows 0-5
+    assert ring.neighbor[0] == pytest.approx(19.0)
+    assert ring.neighbor[6] is None
 
 
 def test_sun_elevation():

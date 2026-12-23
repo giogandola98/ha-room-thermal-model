@@ -1,4 +1,5 @@
-"""Report-on-change ("staircase") room sensors, change-point interpolation, outlier mask."""
+"""Report-on-change ("staircase") room sensors, change-point interpolation, the facade's
+row masks (window drops, heating without effect, the setpoint band)."""
 
 from __future__ import annotations
 
@@ -7,11 +8,16 @@ from functools import cache
 
 import pytest
 
-from rtm_core import ModelConfig, RCThermalModel
-from rtm_core import fit as fit_mod
+from rtm_core import ModelConfig, ZoneModel
 from rtm_core import synthetic as syn
-from rtm_core.episodes import learning_effort, regulation_mask
-from rtm_core.fit import build_dataset, fit_rc, interpolate_steps, outlier_rows
+from rtm_core.episodes import learning_effort
+from rtm_core.features import (
+    band_throttles,
+    ineffective_mask,
+    interpolate_steps,
+    window_drop_mask,
+)
+from rtm_core.ring import FineRing, resample
 
 DAYS = 21
 
@@ -28,10 +34,15 @@ def _slow_run(window_minutes: tuple[int, int] | None = None) -> syn.SyntheticRun
     return syn.generate(spec, DAYS, windows=True)
 
 
-def _fit(samples) -> tuple[RCThermalModel, dict]:
-    model = RCThermalModel(ModelConfig())
+def _fit(samples) -> tuple[ZoneModel, dict]:
+    model = ZoneModel(ModelConfig())
     model.load_history(samples, replace=True)
     return model, model.fit(samples[-1].ts)
+
+
+def _ring(samples) -> FineRing:
+    cfg = ModelConfig()
+    return resample(samples, cfg.step_minutes, cfg.max_gap_minutes, cfg.outdoor_max_gap_minutes)
 
 
 # -- synthetic generator ------------------------------------------------------------------
@@ -44,7 +55,6 @@ def test_report_on_change_produces_a_staircase():
         for a, b in zip(stepped, stepped[1:], strict=False)
         if b.indoor_c != a.indoor_c and b.indoor_c is not None and a.indoor_c is not None
     ]
-    # far fewer distinct readings than samples, each report ≥ threshold or ≤ 60 min apart
     assert len(changes) < 0.1 * len(stepped)
     last_change = stepped[0].ts
     for a, b in changes:
@@ -52,68 +62,75 @@ def test_report_on_change_produces_a_staircase():
             b.ts - last_change >= timedelta(minutes=60)
         )
         last_change = b.ts
-    # effort/outdoor/setpoint are untouched
     assert [s.effort for s in stepped] == [s.effort for s in run.samples]
 
 
 # -- fit on a staircase sensor ------------------------------------------------------------
 def test_slow_room_with_report_on_change_sensor_is_reliable():
     spec = syn.slow_radiator_room()
-    _, s = _fit(syn.report_on_change(_slow_run()))
-    assert s["reliable"] is True, s["unreliable_reason"]
-    assert "b" not in s["projected"]
-    assert _rel(s["a"], spec.a) <= 0.15
-    assert _rel(1.0 / s["b"], 1.0 / spec.b) <= 0.30
-    assert abs(s["dead_time_minutes"] - spec.dead_time_minutes) <= 15
+    model, s = _fit(syn.report_on_change(_slow_run()))
+    p = model.zone_params()
+    assert p.reliable, s
+    assert _rel(p.a, spec.a) <= 0.15
+    assert _rel(1.0 / p.b_o, 1.0 / spec.b) <= 0.30
+    assert s["quantum_k"] <= 0.1
 
 
-@pytest.mark.parametrize("room", ["slow_radiator", "radiator", "fast_radiator"])
-def test_dense_sampling_unchanged_by_interpolation(monkeypatch, room):
-    """With a dense sensor the change-point interpolation is (almost) a no-op."""
-    spec = syn.ROOMS[room]()
-    run = syn.generate(spec, 14, windows=False)
-    _, with_interp = _fit(run.samples)
-    monkeypatch.setattr(fit_mod, "MAX_INTERP_HOURS", 0.0)
-    _, without = _fit(run.samples)
-    for key in ("a", "b"):
-        assert with_interp[key] == pytest.approx(without[key], rel=0.05)
-    assert with_interp["dead_time_minutes"] == without["dead_time_minutes"]
-    assert _rel(with_interp["a"], spec.a) < 0.15
+def test_slow_room_climbs_are_not_taken_for_throttling():
+    """An on/off thermostat on an undersized radiator: the whole climb lies in the
+    setpoint band, yet it keeps its pace there; the band rule must not drop it."""
+    ring = _ring(_slow_run().samples)
+    learned = learning_effort(ring)
+    band = [r is not None and k is None for r, k in zip(ring.effort, learned, strict=True)]
+    assert sum(band) > 100
+    assert not band_throttles(ring, band, ineffective_mask(ring))
 
 
-def test_steep_real_heat_ups_are_not_masked():
-    """A fast radiator (5 K/h) on a dense sensor: its heat-ups are dynamics, not outliers."""
+def test_trv_band_is_throttling():
+    run = syn.generate(syn.trv_room(), 14)
+    ring = _ring(run.samples)
+    learned = learning_effort(ring)
+    band = [r is not None and k is None for r, k in zip(ring.effort, learned, strict=True)]
+    assert band_throttles(ring, band, ineffective_mask(ring))
+
+
+def test_boiler_off_days_are_heating_without_effect():
+    run = syn.generate(syn.trv_room(), 14)  # boiler off on days 3–5
+    ring = _ring(run.samples)
+    dead = ineffective_mask(ring)
+    t0 = run.start.timestamp()
+    in_off = [
+        k for k in range(len(ring)) if 3.2 <= (ring.ts(k) - t0) / 86400 < 4.8 and ring.effort[k]
+    ]
+    outside = [
+        k for k in range(len(ring)) if (ring.ts(k) - t0) / 86400 >= 6 and (ring.effort[k] or 0) > 0
+    ]
+    assert sum(dead[k] for k in in_off) >= 0.8 * len(in_off)
+    assert sum(dead[k] for k in outside) <= 0.02 * len(outside)
+
+
+def test_dense_heat_ups_are_not_masked():
     run = syn.generate(syn.fast_radiator_room(), 14, windows=False, disturbances=False)
-    _, s = _fit(run.samples)
-    assert s["downweighted_fraction"] < 0.002
+    ring = _ring(run.samples)
+    assert not any(window_drop_mask(ring))
+    assert not any(ineffective_mask(ring))
 
 
-def test_thirty_minute_window_is_masked():
-    run = _slow_run(window_minutes=(30, 30))
+def test_unflagged_window_openings_are_masked():
+    run = _slow_run(window_minutes=(15, 15))
     assert len(run.windows) >= 3
+    ring = _ring(run.samples)
+    mask = window_drop_mask(ring)
+    for ts, drop in run.windows:
+        if drop < 0.7:
+            continue
+        k = int((ts.timestamp() - ring.start_ts) // ring.step_s)
+        assert any(mask[k : k + 6]), ts
+    assert sum(mask) < 0.05 * len(mask)
     spec = run.spec
-    model = RCThermalModel(ModelConfig())
-    samples = syn.report_on_change(run)
-    model.load_history(samples, replace=True)
-    grid = model._grid
-    now = samples[-1].ts.timestamp()
-    reg = regulation_mask(grid)
-    ds = build_dataset(grid, model.config, now, skip=reg)
-    res = fit_rc(ds, learning_effort(grid, reg), model.config)
-    assert res is not None
-    inside: list[int] = []
-    for ts, _drop in run.windows:
-        k = int((ts.timestamp() - grid.start_ts) // grid.step_s)
-        # rows fully inside the opening (some may be skipped as thermostat regulation; the
-        # first reported change of a staircase sensor can lag the opening by a row)
-        inside += [j for j in ds.k if k + 2 <= j <= k + 5]
-    assert len(inside) >= 8
-    assert sum(j in res.masked for j in inside) >= 0.9 * len(inside)
-    assert 0.0 < res.downweighted_fraction < 0.02
-    assert _rel(res.a, spec.a) <= 0.15
-    s = model.fit(samples[-1].ts)
-    assert s["reliable"] is True
-    assert _rel(s["a"], spec.a) <= 0.15
+    model, s = _fit(run.samples)
+    assert model.zone_params().reliable
+    assert _rel(model.zone_params().a, spec.a) <= 0.15
 
 
 # -- building blocks ----------------------------------------------------------------------
@@ -126,44 +143,11 @@ def test_interpolate_steps_between_change_points():
 
 def test_interpolate_steps_keeps_gaps_long_plateaus_and_glitches():
     exc = [False] * 8
-    # a missing row breaks the stretch
     out = interpolate_steps([20.0, 20.0, None, 20.0, 20.3, 20.3], exc[:6], 36, 1.5)
     assert out == [20.0, 20.0, None, 20.0, 20.3, 20.3]
-    # an excluded row breaks it too
     out = interpolate_steps([20.0, 20.0, 20.0, 20.3], [False, True, False, False], 36, 1.5)
     assert out == [20.0, 20.0, 20.0, 20.3]
-    # plateau longer than max_rows stays flat
     out = interpolate_steps([20.0, 20.0, 20.0, 20.3], exc[:4], 2, 1.5)
     assert out == [20.0, 20.0, 20.0, 20.3]
-    # a jump larger than max_jump (glitch) is left as a single step
     out = interpolate_steps([20.0, 20.0, 20.0, 24.0, 20.0], exc[:5], 36, 1.5)
     assert out == [20.0, 20.0, 20.0, 24.0, 20.0]
-
-
-def test_glitch_guard_uses_raw_readings():
-    """A spike after a plateau is not smeared into a ramp that passes the guard."""
-    from rtm_core.grid import Grid
-
-    n = 40
-    ind = [20.0] * n
-    ind[20] = 24.0  # one-row spike after a 20-row plateau
-    grid = Grid(5.0, 0.0, ind, [5.0] * n, [0.0] * n, [False] * n, [None] * n)
-    ds = build_dataset(grid, ModelConfig(), now_ts=n * 300.0)
-    assert 19 not in ds.k and 20 not in ds.k
-    assert max(abs(y) for y in ds.y) == pytest.approx(0.0)
-
-
-def test_outlier_rows_need_a_sustained_run():
-    thr = 1.0
-    ks = list(range(10))
-    # isolated large residual between normal rows: kept
-    assert outlier_rows(ks, [0, 0, 0, 5, 0, 0, 0, 0, 0, 0], thr) == frozenset()
-    # two consecutive: kept; three: masked
-    assert outlier_rows(ks, [0, 0, 5, -5, 0, 0, 0, 0, 0, 0], thr) == frozenset()
-    assert outlier_rows(ks, [0, 0, 5, -5, 5, 0, 0, 0, 0, 0], thr) == frozenset({2, 3, 4})
-    # a single outlier whose neighbours are missing from the regression counts as a run
-    ks_gap = [0, 1, 2, 5, 8, 9]
-    assert outlier_rows(ks_gap, [0, 0, 0, -6, 0, 0], thr) == frozenset({5})
-    # ... but one missing neighbour on one side only is not enough for a single row
-    ks_one = [0, 1, 2, 4, 5, 6]
-    assert outlier_rows(ks_one, [0, 0, 0, -6, 0, 0], thr) == frozenset()

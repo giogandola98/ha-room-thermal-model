@@ -1,4 +1,27 @@
-"""RC (single thermal capacity + dead time) implementation of :class:`ThermalModel`."""
+"""``ZoneModel``: the v1 facade over the integral-balance estimator (spec §3.9).
+
+It keeps the :class:`~rtm_core.base.ThermalModel` contract the coordinator uses and wires
+the v1 pipeline:
+
+- **data**: live and historical samples on the 5-minute fine ring (14 days,
+  :class:`~rtm_core.ring.FineRing`); hours that leave the ring are rolled up
+  (:func:`~rtm_core.rollup.rollup`) into the permanent hourly archive
+  (:class:`~rtm_core.archive.HourlyArchive`, 730 days).
+- **fit** (:meth:`ZoneModel.fit`): episode log update with the parameters in use →
+  emitter-lag search on the ring with the archive in the score
+  (:func:`~rtm_core.emitter.search_lag`) → model selection at that lag, dead-neighbour
+  rule with the last good set (:func:`~rtm_core.estimate.select_model`) → stability rule
+  once ``ready`` (:func:`~rtm_core.estimate.limit_step`) → plausibility → rolling-origin
+  evaluation (:func:`~rtm_core.evaluate.rolling_origin`) → calibration
+  (:class:`~rtm_core.calibrate.Calibration`).
+- **predictions**: one forward simulator (:mod:`rtm_core.simulate`) for ``preheat``,
+  ``coast`` and ``latest_start``; the minutes are calibrated by the logged
+  ``actual / predicted`` ratios.
+
+Persistence: :meth:`to_dict` writes model state version 5 (``"model": "ib"``);
+:meth:`from_dict` also reads the v0.5 states 1–4 through
+:func:`rtm_core.migrate.migrate_state_v4`.
+"""
 
 from __future__ import annotations
 
@@ -6,11 +29,15 @@ import bisect
 import math
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
+import numpy as np
+
+from .archive import HourlyArchive
 from .base import (
+    UNREACHABLE_MARGIN_K,
     ForecastPoint,
     ModelConfig,
     PreheatEstimate,
@@ -19,159 +46,182 @@ from .base import (
     ThermalModel,
     ThermalParameters,
 )
-from .cooling import CoolingEstimate, cooling_tau
-from .deadtime import DeadTimeEstimate, tangent_dead_time
-from .episodes import EpisodeRate, episode_heating_rate, learning_effort, regulation_mask
-from .fit import Dataset, FitResult, build_dataset, fit_rc, outdoor_pair
-from .forecast import mean_over, outdoor_curve, solve_duration
-from .physics import coast_temperature, equilibrium, max_reachable, preheat_minutes
-from .quality import (
-    HOLDOUT_FRACTION,
-    LONG_HORIZON_MIN,
-    STRIDE_MIN,
-    Correction,
-    EpisodeError,
-    Params,
-    bad_rows,
-    correction_from,
-    decision_errors,
-    evaluate,
-    experience_hours,
-    heat_up_episodes,
-    leave_one_out,
-    maturity,
-    merge_errors,
-    step_temperature,
+from .calibrate import Calibration
+from .emitter import (
+    EmitterKind,
+    lag_candidates,
+    measured_dead_time,
+    open_loop_data,
+    open_loop_sse,
+    room_terms,
+    search_lag,
+    window_residuals,
+    window_sse,
 )
-from .ring import Grid, ceil_ts, dt_of, floor_ts, resample, ts_of
+from .episodes import (
+    TOP_LOOKAHEAD_ROWS,
+    Episode,
+    EpisodeLog,
+    HeatUp,
+    detect_heatups,
+    heatup_episodes,
+)
+from .estimate import C_MAX, fit_zone, limit_step, select_model
+from .evaluate import (
+    Status,
+    cooling_exposure,
+    derive_status,
+    empty_rolling,
+    maturity,
+    rolling_origin,
+    status_reasons,
+)
+from .features import (
+    COLD_REF_C,
+    Windows,
+    archive_window_mask,
+    concat_windows,
+    nan_array,
+    prepare_ring,
+    window_drop_mask,
+    windows_from_archive,
+    windows_from_ring,
+)
+from .lag import lowpass, transit_state
+from .ring import FineRing, ceil_ts, dt_of, floor_ts, resample, ts_of
+from .rollup import rollup
+from .simulate import Inputs, Plan, Scenario, time_to_target, trajectory
+from .simulate import latest_start as sim_latest_start
+from .types import F_WINDOW, HouseParams, ZoneParams
 
-# v2 adds the per-sample setpoint column (grid + pending rows). v1 snapshots still load:
-# their setpoint is taken as None, so the learnt state is kept and the valve-throttling
-# detection simply falls back to the run-top band until new data carries a setpoint.
-# v3 adds ``episode_errors`` (measured vs predicted minutes of real heat-ups, the preheat
-# correction); v2 snapshots load with an empty list (no correction until it is rebuilt
-# at the next fit from the stored grid).
-# v4 adds the neighbour column (grid + pending rows) and ``neighbor_weight`` /
-# ``neighbor_ref`` (coupling with the neighbouring rooms); older snapshots load without it.
-STATE_VERSION = 4
-SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3, 4})
+STATE_VERSION = 5
+MODEL_NAME = "ib"  # integral balance
+SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3, 4, 5})
+RING_DAYS = 14.0  # fine ring (spec §3)
+ARCHIVE_DAYS = 730
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
-MIN_QUALITY_HOURS = 12.0  # usable data needed for a holdout evaluation
 REFIT_SECONDS = 3600.0
-WEAK_EXCITATION_HOURS = 3.0
+PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
+PLATEAU_SLOPE_K_H = 0.3  # ... (|dT/dt| below this) receives only the heat it loses ...
+PLATEAU_SETPOINT_K = 0.4  # ... when it is this close to its setpoint (a valve holding it)
+STATE_MAX_AGE_S = 1800.0  # newest data older than this: the emitter state is unknown
+DEFAULT_QUANTUM = 0.1  # sensor resolution (K) when the ring cannot tell
 OUTDOOR_REF_HOURS = 24.0
-EPISODE_DISAGREEMENT = 0.3  # relative gap between fitted and episode ``a`` that triggers it
-PLAUSIBLE_MAX_RISE_K = 150.0  # full-effort equilibrium above outdoor (well-insulated: >50 K)
-NO_OUTDOOR_MEAN_C = 15.0  # no outdoor data: c absorbs b·mean(Tout); allow for it
-# Neighbour coupling: the loss term b·(T − Tout) + k·(T − Tn) is written as
-# b'·(T − Tenv) with Tenv = (1 − w)·Tout + w·Tn, w = k/(b + k): the regression keeps its
-# three parameters and w is chosen by grid search (4-h forecast, neighbours frozen).
-NEIGHBOR_WEIGHTS = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
-NEIGHBOR_MIN_COVERAGE = 0.5  # share of outdoor rows that need a neighbour value
-NEIGHBOR_MIN_HOURS = 24.0  # usable rows with a neighbour value needed to learn w
-NEIGHBOR_MIN_GAIN = 0.02  # relative 4-h forecast gain needed to prefer a larger w
-NEIGHBOR_MIN_WINDOWS = 24  # 4-h forecast windows needed to score a weight
-NEIGHBOR_CURRENT_MAX_AGE_S = 3 * 3600.0  # newest neighbour value still "current"
+SEASON_DAYS = 15  # archive seasonal outdoor mean: rows within ± this many days of year
+NEIGHBOR_CURRENT_MAX_AGE_S = 3 * 3600.0
+PARAM_HISTORY = 24  # fits kept to predict a heat-up with the data before it
+HOUSE_HORIZONS_H = (3, 6, 12, 24)  # horizons the companion node is validated on
+P50, P80, P90 = 0.5, 0.8, 0.9
+# no outdoor sensor and no weather entity (spec §3.5 "Neither: seasonal constant; status
+# no_outdoor, wider band"): the outdoor temperature is a level the fit learns ...
+SEASONAL_MEAN_C = 10.0  # first guess: a mid-latitude northern climate ...
+SEASONAL_AMP_K = 8.0  # ... coldest around 20 January
+SEASONAL_COLDEST_DOY = 20.0
+SEASONAL_ITERATIONS = 8  # constant refits until c ≈ 0 (the constant carries the gains)
+SEASONAL_C_TOL = 0.01  # K/h
+# ... plus a daily cycle of the learnt amplitude, warmest at 15:00 UTC (the core has no
+# time zone: 1–2 h early in central Europe); without it the night cooling, faster than
+# the mean outdoor explains, doubles b on the synthetic rooms (0.235 vs 0.12)
+DIURNAL_PEAK_UTC_H = 15.0
+DIURNAL_AMPS_K = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+# ... and a level per UTC day (weather fronts), estimated from the windows' residuals;
+# a prediction carries the newest day's level
+DAY_LEVEL_ITERATIONS = 3
+NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this without outdoor
+CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
 
 
-def _r(v: float | None, nd: int = 4) -> float | None:
-    return None if v is None else round(v, nd)
+def _params_to_dict(p: ZoneParams | None) -> dict[str, Any] | None:
+    if p is None:
+        return None
+    d = p._asdict()
+    d["terms"] = list(p.terms)
+    d["dropped_inputs"] = list(p.dropped_inputs)
+    d["selection"] = [[t, None if not math.isfinite(g) else round(g, 5)] for t, g in p.selection]
+    return d
 
 
-def blend_grid(grid: Grid, weight: float, require_neighbor: bool = False) -> Grid:
-    """Copy of ``grid`` whose outdoor column is the environment temperature
-    ``(1 − weight)·Tout + weight·Tn`` (None when a needed value is missing).
-
-    ``require_neighbor`` drops the outdoor value of rows without a neighbour value even
-    for ``weight`` 0, so that every candidate weight is scored on the same rows.
-    """
-    if weight <= 0.0 and not require_neighbor:
-        return grid
-    out: list[float | None] = []
-    for to, tn in zip(grid.outdoor, grid.neighbor, strict=True):
-        if to is None or tn is None:
-            out.append(None)
-        else:
-            out.append((1.0 - weight) * to + weight * tn)
-    blended = grid.copy()
-    blended.outdoor = out
-    return blended
-
-
-def held_neighbor_rmse(
-    grid: Grid,
-    res: FitResult,
-    weight: float,
-    bad: list[bool],
-    effort: list[float | None],
-    horizon_min: float = LONG_HORIZON_MIN,
-) -> tuple[float | None, int]:
-    """Open-loop RMSE ``horizon_min`` ahead with the neighbours frozen at the window start.
-
-    The environment is ``(1 − weight)·Tout + weight·Tn[k0]``; windows with a bad row, an
-    unknown learning effort or a missing outdoor/neighbour value are skipped.
-    """
-    step = grid.step_minutes
-    h = int(round(horizon_min / step))
-    stride = max(1, int(round(STRIDE_MIN / step)))
-    dt_h = step / 60.0
-    ind, out, nb = grid.indoor, grid.outdoor, grid.neighbor
-    n = len(ind)
-    se = 0.0
-    cnt = 0
-    k = res.d_steps
-    while k + h < n:
-        tn = nb[k]
-        t = ind[k]
-        ok = tn is not None and t is not None and not any(bad[k : k + h + 1])
-        if ok:
-            assert t is not None and tn is not None
-            for j in range(k, k + h):
-                u = effort[j - res.d_steps]
-                to = outdoor_pair(out[j], out[j + 1])
-                if u is None or to is None:
-                    ok = False
-                    break
-                env = (1.0 - weight) * to + weight * tn
-                t = step_temperature(t, u, env, res.a, res.b, res.c, dt_h)
-            if ok:
-                obs = ind[k + h]
-                assert obs is not None
-                se += (t - obs) ** 2
-                cnt += 1
-        k += stride if ok else 1
-    return (math.sqrt(se / cnt) if cnt else None), cnt
+def _params_from_dict(d: Any) -> ZoneParams | None:
+    if not isinstance(d, dict):
+        return None
+    try:
+        return ZoneParams(
+            a=float(d["a"]),
+            b_o=float(d["b_o"]),
+            k_n=float(d["k_n"]),
+            c=float(d["c"]),
+            s=float(d.get("s", 0.0)),
+            a1=float(d.get("a1", 0.0)),
+            tau_h_min=float(d.get("tau_h_min", 0.0)),
+            d_min=int(d.get("d_min", 0)),
+            terms=tuple(str(t) for t in d.get("terms", ())),
+            reliable=bool(d.get("reliable", False)),
+            reason=d.get("reason"),
+            n_windows=int(d.get("n_windows", 0)),
+            dropped_inputs=tuple(str(t) for t in d.get("dropped_inputs", ())),
+            selection=tuple(
+                (str(t), math.nan if g is None else float(g)) for t, g in d.get("selection", ())
+            ),
+            neighbor_ring_short=bool(d.get("neighbor_ring_short", False)),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
-@dataclass
-class _FitOutcome:
-    res: FitResult
-    ds: Dataset
-    effort: list[float | None]
-    regulation: list[bool]
-    bad: list[bool]
-    heat_h: float
-    cool_h: float
-    fixed: dict[int, float]
-    fallbacks: list[str]
-    cool: CoolingEstimate | None
-    tangent: DeadTimeEstimate | None
-    episode: EpisodeRate | None
+def _curve(
+    now_ts: float, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
+) -> list[tuple[float, float]]:
+    """Sorted (epoch s, °C) breakpoints; the current reading anchors ``now``."""
+    pts = sorted((ts_of(p.ts), float(p.outdoor_c)) for p in forecast if p.outdoor_c is not None)
+    if outdoor_c is not None:
+        pts = [(now_ts, float(outdoor_c))] + [(t, v) for t, v in pts if t > now_ts]
+    return pts
 
 
-class RCThermalModel(ThermalModel):
-    """Lumped RC room model ``T[k+1] − T[k] = Δt·(a·u[k−d] − b·(T[k] − Tout[k]) + c)``.
+def _interp_fn(pts: list[tuple[float, float]], now_ts: float) -> Callable[[float], float]:
+    """``m`` minutes from now → °C, linear between the points, clamped outside."""
+    xs = np.array([t for t, _ in pts], dtype=float)
+    ys = np.array([v for _, v in pts], dtype=float)
+    return lambda m: float(np.interp(now_ts + m * 60.0, xs, ys))
 
-    Keeps a bounded 5-min grid of the last ``history_days`` (plus a short tail of raw
-    samples not yet gridded), fits (a, b, c, d) with robust weighted least squares and
-    answers preheat / coast questions in closed form.
-    """
+
+def estimate_quantum(ring: FineRing) -> float:
+    """Sensor resolution (K) from the ring: the smallest step between consecutive
+    reported indoor values (rounded to 0.01 K, clipped to [0.01, 0.5]); 0.1 K when the
+    ring has no step."""
+    vals = np.array([np.nan if v is None else v for v in ring.indoor], dtype=float)
+    d = np.abs(np.diff(vals))
+    d = np.round(d[np.isfinite(d)], 3)
+    d = d[d >= 0.005]
+    if d.size == 0:
+        return DEFAULT_QUANTUM
+    return float(min(0.5, max(0.01, round(float(d.min()), 2))))
+
+
+def effective_scenario(house: HouseParams | None, minutes: float, scenario: Scenario) -> Scenario:
+    """The scenario the simulator may use for a prediction ``minutes`` ahead: the
+    companion node only where it beat frozen neighbours (``house.horizons_ok``, spec
+    §3.3): the smallest validated horizon ≥ the prediction's must be in it, else
+    ``"frozen"``. Without an enabled node every scenario is ``"frozen"``."""
+    if house is None or not house.enabled or scenario == "frozen":
+        return "frozen"
+    hours = max(0.0, float(minutes)) / 60.0
+    grid = [h for h in HOUSE_HORIZONS_H if h >= hours - 1e-9]
+    if not grid or grid[0] not in house.horizons_ok:
+        return "frozen"
+    return scenario
+
+
+class ZoneModel(ThermalModel):
+    """Per-zone v1 model: fine ring + hourly archive, integral-balance estimator,
+    forward simulator, episode-log calibration and status (module docstring)."""
 
     def __init__(self, config: ModelConfig | None = None) -> None:
         self.config = config or ModelConfig()
+        self.house: HouseParams | None = None  # companion node (fitted from Task 6.2 on)
         self.reset()
 
-    # -- data ingestion -----------------------------------------------------------------
+    # -- state ----------------------------------------------------------------------------
     @property
     def _step_s(self) -> float:
         return self.config.step_minutes * 60.0
@@ -183,34 +233,57 @@ class RCThermalModel(ThermalModel):
 
     @property
     def _history_s(self) -> float:
-        return self.config.history_days * 86400.0
+        return RING_DAYS * 86400.0
+
+    @property
+    def emitter(self) -> EmitterKind:
+        kind = self.config.emitter_type
+        return kind if kind in ("radiator", "convector", "floor") else "radiator"  # type: ignore[return-value]
+
+    @property
+    def ring(self) -> FineRing:
+        """The fine ring (5-minute rows of the last 14 days)."""
+        return self._ring
 
     def reset(self) -> None:
-        self._grid = Grid(self.config.step_minutes)
+        self._ring = FineRing(self.config.step_minutes)
+        self.archive = HourlyArchive()
         self._pending: list[tuple[float, Sample]] = []
         self._last_sample_ts: float | None = None
-        self._params: dict[str, Any] | None = None
-        self._outdoor_ref: float | None = None
-        self._neighbor_ref: float | None = None
-        self._quality: dict[str, Any] | None = None
+        self._last_indoor_ts: float | None = None
+        self._last_outdoor_ts: float | None = None
+        self.log = EpisodeLog()
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Forget the learnt parameters and evaluation, keep the data and the episode log."""
+        self._params: ZoneParams | None = None
+        self._last_good: ZoneParams | None = None
+        self._params_fit_ts: float | None = None
+        self._history: list[tuple[float, ZoneParams]] = []
         self._last_fit_ts: float | None = None
         self._data_end_at_fit: float | None = None
         self._summary: dict[str, Any] = {}
-        self._episode_errors: list[EpisodeError] = []
-        self._correction: Correction = correction_from([])
+        self._rolling: dict[str, Any] = empty_rolling()
+        self._exposure: tuple[float, int] = (0.0, 0)
+        self._heatups = 0
+        self._was_ready = False
+        self._outdoor_ref: float | None = None
+        self._seasonal_c: float | None = None
+        self._seasonal_amp = 0.0
+        self._seasonal_days: dict[int, float] = {}
+        self._p80_memo: tuple[tuple[Any, ...], float | None] | None = None
+        self._fit_ring: FineRing | None = None
+        self._fit_cols: dict[str, np.ndarray] = {}
+        # the profile the running fit works with (published with its parameters)
+        self._fit_season: tuple[float | None, float, dict[int, float]] | None = None
+        self._calibration = Calibration.from_log(self.log, 0.0)
 
-    def reset_parameters(self) -> None:
-        """Forget the learnt parameters and quality, keep the data (a fit becomes due)."""
-        self._params = None
-        self._quality = None
-        self._last_fit_ts = None
-        self._data_end_at_fit = None
-        self._summary = {}
-
+    # -- data ingestion -------------------------------------------------------------------
     def load_history(self, samples: Iterable[Sample], replace: bool = False) -> None:
         rows = sorted(samples, key=lambda s: s.ts)
         if replace:
-            self._grid = Grid(self.config.step_minutes)
+            self._ring = FineRing(self.config.step_minutes)
             self._pending = []
             self._last_sample_ts = None
         if not rows:
@@ -218,13 +291,12 @@ class RCThermalModel(ThermalModel):
         cfg = self.config
         new = resample(rows, cfg.step_minutes, cfg.max_gap_minutes, cfg.outdoor_max_gap_minutes)
         if len(new):
-            # history wins where it has an indoor value (the recorder has the real change
-            # times and the full input set); the stored grid keeps everything else
-            self._grid = new if not len(self._grid) else new.merged(self._grid)
+            # history wins where it has an indoor value (real change times, full inputs)
+            self._ring = new if not len(self._ring) else new.merged(self._ring)
+        for s in rows:
+            self._note(s)
+        end = self._ring.end_ts
         latest = ts_of(rows[-1].ts)
-        if self._last_sample_ts is None or latest > self._last_sample_ts:
-            self._last_sample_ts = latest
-        end = self._grid.end_ts
         horizon = (end if end is not None else latest) - self._lookback_s
         merged = self._pending + [(ts_of(s.ts), s) for s in rows if ts_of(s.ts) >= horizon]
         merged.sort(key=lambda p: p[0])
@@ -232,29 +304,40 @@ class RCThermalModel(ThermalModel):
         self._advance()
         self._trim()
 
+    def _note(self, s: Sample) -> None:
+        t = ts_of(s.ts)
+        if self._last_sample_ts is None or t > self._last_sample_ts:
+            self._last_sample_ts = t
+        if s.indoor_c is not None and (self._last_indoor_ts is None or t > self._last_indoor_ts):
+            self._last_indoor_ts = t
+        if s.outdoor_c is not None and (self._last_outdoor_ts is None or t > self._last_outdoor_ts):
+            self._last_outdoor_ts = t
+
     def add_sample(self, sample: Sample) -> None:
         t = ts_of(sample.ts)
-        end = self._grid.end_ts
+        end = self._ring.end_ts
         if end is not None and t < end - self._lookback_s:
             return  # too old to matter: rows up to ``end`` are final
         if not self._pending or t >= self._pending[-1][0]:
             self._pending.append((t, sample))
         else:
             bisect.insort(self._pending, (t, sample), key=lambda p: p[0])
-        if self._last_sample_ts is None or t > self._last_sample_ts:
-            self._last_sample_ts = t
+        self._note(sample)
         self._advance()
 
     def _advance(self) -> None:
-        """Build grid rows fully covered by the pending samples."""
+        """Build ring rows fully covered by the pending samples."""
         if not self._pending:
             return
         step = self._step_s
         latest = self._pending[-1][0]
-        if self._grid.start_ts is None or ((self._grid.end_ts or 0.0) < latest - self._history_s):
+        ring = self._ring
+        if ring.start_ts is None or ((ring.end_ts or 0.0) < latest - self._history_s):
+            if ring.start_ts is not None:
+                self._roll_up(ring, ring.end_ts or ring.start_ts)  # keep it in the archive
             first = max(self._pending[0][0], latest - self._history_s)
-            self._grid = Grid(self.config.step_minutes, ceil_ts(first, step))
-        end = self._grid.end_ts
+            self._ring = FineRing(self.config.step_minutes, ceil_ts(first, step))
+        end = self._ring.end_ts
         assert end is not None
         new_end = floor_ts(latest, step)
         if new_end - end < step - 1e-6:
@@ -268,380 +351,754 @@ class RCThermalModel(ThermalModel):
             start_ts=end,
             end_ts=new_end,
         )
-        self._grid.append_rows(chunk)
+        self._ring.append_rows(chunk)
         horizon = new_end - self._lookback_s
         if self._pending[0][0] < horizon:
             idx = bisect.bisect_left(self._pending, horizon, key=lambda p: p[0])
             del self._pending[:idx]
-        if len(self._grid) * step > self._history_s + 86400.0:
+        if len(self._ring) * step > self._history_s + 86400.0:
             self._trim()
 
+    def _lag(self) -> tuple[float, int] | None:
+        p = self._params
+        return None if p is None else (p.tau_h_min, p.d_min)
+
+    def _q(self, ring: FineRing, lag: tuple[float, int] | None) -> np.ndarray:
+        u = nan_array(ring.effort)
+        if lag is None:
+            return u
+        return lowpass(u, lag[0], int(round(lag[1] / ring.step_minutes)), ring.step_minutes)
+
+    def _roll_up(self, ring: FineRing, upto_ts: float) -> None:
+        """Hours of ``ring`` that end by ``upto_ts`` into the archive (q at the lag in use)."""
+        if ring.start_ts is None or not len(ring):
+            return
+        lag = self._lag()
+        try:
+            rows = rollup(ring, self._q(ring, lag), None, upto_ts, nan_array(ring.effort), lag)
+        except ValueError:  # ring start off the step grid (old stores): nothing to keep
+            return
+        self.archive.extend(rows)
+        self.archive.trim(ARCHIVE_DAYS)
+
+    @staticmethod
+    def _flag_windows(ring: FineRing) -> None:
+        """Mark suspected (unflagged) window openings in the window column of ``ring``,
+        the fit's snapshot (:func:`rtm_core.features.window_drop_mask`); flags are only
+        ever added. The live ring, the store and the archive keep the sensor flags only:
+        the detector is relative to the ring's own falls, a heuristic of each fit."""
+        for k, hit in enumerate(window_drop_mask(ring)):
+            if hit:
+                ring.window[k] = True
+
     def _trim(self) -> None:
-        if self._last_sample_ts is not None:
-            self._grid.trim_before(self._last_sample_ts - self._history_s)
+        if self._last_sample_ts is None or self._ring.start_ts is None:
+            return
+        cutoff = self._last_sample_ts - self._history_s
+        if self._ring.start_ts < cutoff:
+            hour = math.floor(cutoff / 3600.0) * 3600.0
+            self._roll_up(self._ring, hour)
+            self._ring.trim_before(hour)
 
-    # -- input changes ------------------------------------------------------------------
+    # -- input changes --------------------------------------------------------------------
     def drop_outdoor(self, before_ts: float, keep: Callable[[float], bool]) -> int:
-        """Forget the outdoor value of rows before ``before_ts`` where ``keep(ts)`` is False.
-
-        After a change of outdoor source the rows older than the recorder history still
-        carry the old source: the integration keeps them only where both sources agree
-        (at night, a sun-warmed sensor reads like the weather). Returns the rows cleared.
-        """
-        grid = self._grid
-        if grid.start_ts is None:
-            return 0
+        """Forget the outdoor value of ring rows and archive hours before ``before_ts``
+        where ``keep(ts)`` is False (the outdoor source changed). Returns rows cleared."""
+        ring = self._ring
         cleared = 0
-        for k in range(len(grid)):
-            ts = grid.ts(k)
-            if ts >= before_ts:
-                break
-            if grid.outdoor[k] is not None and not keep(ts):
-                grid.outdoor[k] = None
-                cleared += 1
-        return cleared
+        if ring.start_ts is not None:
+            for k in range(len(ring)):
+                ts = ring.ts(k)
+                if ts >= before_ts:
+                    break
+                if ring.outdoor[k] is not None and not keep(ts):
+                    ring.outdoor[k] = None
+                    cleared += 1
+        changed = [
+            r._replace(out_sensor=None)
+            for r in self.archive.rows()
+            if r.ts < before_ts and r.out_sensor is not None and not keep(float(r.ts))
+        ]
+        self.archive.extend(changed)  # same ts and valid_min: each replaces its row
+        return cleared + len(changed)
 
     def fill_neighbor(
         self, points: Sequence[tuple[float, float]], before_ts: float, max_gap_s: float = 7200.0
     ) -> int:
-        """Fill missing neighbour values of rows before ``before_ts`` from coarse points.
-
-        ``points`` are (epoch s, °C), e.g. hourly means of the long-term statistics, linearly
-        interpolated when at most ``max_gap_s`` apart. Rows with a value keep it. Returns
-        the rows filled.
-        """
-        grid = self._grid
+        """Fill missing neighbour values of ring rows (and archive hours, at mid-hour)
+        before ``before_ts`` from coarse points linearly interpolated when at most
+        ``max_gap_s`` apart. Returns the rows filled."""
         pts = sorted(points)
-        if grid.start_ts is None or len(pts) < 2:
+        if len(pts) < 2:
             return 0
         times = [p[0] for p in pts]
-        filled = 0
-        for k in range(len(grid)):
-            ts = grid.ts(k)
-            if ts >= before_ts:
-                break
-            if grid.neighbor[k] is not None:
-                continue
+
+        def at(ts: float) -> float | None:
             i = bisect.bisect_right(times, ts)
             if i == 0 or i == len(pts):
-                continue
+                return None
             (t0, v0), (t1, v1) = pts[i - 1], pts[i]
             if t1 - t0 > max_gap_s or t1 <= t0:
-                continue
-            grid.neighbor[k] = v0 + (v1 - v0) * (ts - t0) / (t1 - t0)
-            filled += 1
-        return filled
+                return None
+            return v0 + (v1 - v0) * (ts - t0) / (t1 - t0)
 
-    # -- fitting ------------------------------------------------------------------------
+        ring = self._ring
+        filled = 0
+        if ring.start_ts is not None:
+            for k in range(len(ring)):
+                ts = ring.ts(k)
+                if ts >= before_ts:
+                    break
+                if ring.neighbor[k] is None and (v := at(ts)) is not None:
+                    ring.neighbor[k] = v
+                    filled += 1
+        new = [
+            r._replace(nb_mean=v)
+            for r in self.archive.rows()
+            if r.ts < before_ts and r.nb_mean is None and (v := at(r.ts + 1800.0)) is not None
+        ]
+        self.archive.extend(new)  # same ts and valid_min: each replaces its row
+        return filled + len(new)
+
+    # -- fitting --------------------------------------------------------------------------
     def fit_due(self, now: datetime) -> bool:
-        if self._last_sample_ts is None or self._grid.end_ts is None:
+        if self._last_sample_ts is None or self._ring.end_ts is None:
             return False
         if self._last_fit_ts is None:
-            return self._usable_hours() >= MIN_FIT_HOURS
+            return self._ring.valid_indoor_count() * self.config.step_minutes / 60.0 >= (
+                MIN_FIT_HOURS
+            )
         if ts_of(now) - self._last_fit_ts < REFIT_SECONDS:
             return False
-        return self._data_end_at_fit is None or self._grid.end_ts > self._data_end_at_fit
+        return self._data_end_at_fit is None or self._ring.end_ts > self._data_end_at_fit
 
-    def _usable_hours(self) -> float:
-        return self._grid.valid_indoor_count() * self.config.step_minutes / 60.0
+    def _archive_cols(self, before_ts: float | None) -> dict[str, np.ndarray]:
+        """Archive columns of the hours that ended by ``before_ts`` (the ring start: the
+        ring covers the rest; an hour is never fitted twice)."""
+        cols = self.archive.columns()
+        if before_ts is None or not len(cols["ts"]):
+            return cols
+        keep = cols["ts"] + 3600 <= before_ts
+        return {k: np.asarray(v)[keep] for k, v in cols.items()}
 
-    def _fit_grid(
+    def _fit_archive_cols(self, before_ts: float) -> dict[str, np.ndarray]:
+        """:meth:`_archive_cols` for a fit: a copy with the hours of suspected window
+        openings flagged (:func:`rtm_core.features.archive_window_mask`); the archive
+        itself keeps the sensor flags only."""
+        cols = self._archive_cols(before_ts)
+        if not len(cols["ts"]):
+            return cols
+        flags = np.asarray(cols["flags"], dtype=np.int64).copy()
+        flags[archive_window_mask(cols)] |= F_WINDOW
+        return {**cols, "flags": flags}
+
+    @property
+    def seasonal_outdoor_c(self) -> float | None:
+        """The constant outdoor temperature of a zone with neither an outdoor sensor nor a
+        weather entity (``None`` when outdoor data exists)."""
+        return self._seasonal_c
+
+    @property
+    def seasonal_outdoor_amp(self) -> float:
+        """Daily amplitude (K) of the seasonal outdoor profile."""
+        return self._seasonal_amp
+
+    def _seasonal_at(
         self,
-        grid: Grid,
-        now_ts: float,
-        use_outdoor: bool | None = None,
-        d_candidates: list[int] | None = None,
-    ) -> _FitOutcome | None:
-        """Regression plus the fallbacks (cooling τ, tangent dead time, episode rate)."""
-        cfg = self.config
-        regulation = regulation_mask(grid)
-        ds = build_dataset(grid, cfg, now_ts, use_outdoor=use_outdoor, skip=regulation)
-        if len(ds) * ds.dt_h < MIN_FIT_HOURS:
-            return None
-        effort = learning_effort(grid, regulation)
-        res = fit_rc(ds, effort, cfg, d_candidates=d_candidates)
-        if res is None:
-            return None
+        ts: np.ndarray | float,
+        tc: float | None = None,
+        amp: float | None = None,
+        days: dict[int, float] | None = None,
+    ):
+        """The seasonal outdoor profile at epoch seconds ``ts`` (default: the published
+        one)."""
+        tc = self._seasonal_c if tc is None else tc
+        amp = self._seasonal_amp if amp is None else amp
+        days = self._seasonal_days if days is None else days
+        assert tc is not None
+        t = np.asarray(ts, dtype=float)
+        h = (t / 3600.0) % 24.0
+        v = tc + amp * np.sin(2.0 * np.pi * (h - DIURNAL_PEAK_UTC_H + 6.0) / 24.0)
+        if days:
+            keys = np.array(sorted(days), dtype=float)
+            vals = np.array([days[int(k)] for k in keys], dtype=float)
+            i = np.searchsorted(keys, np.floor(t / 86400.0), "right") - 1
+            v = v + vals[np.clip(i, 0, len(keys) - 1)]
+        return v
 
-        bad = bad_rows(grid, cfg.max_step_delta_k)
-        heat_h, cool_h = experience_hours(grid, bad)
-        step = cfg.step_minutes
-        dmax = int(round(cfg.max_dead_time_minutes / step))
+    def _ring_ts(self, ring: FineRing) -> np.ndarray:
+        return float(ring.start_ts or 0.0) + ring.step_s * np.arange(len(ring), dtype=float)
 
-        # cross-checks (Ecronika/ha-preheat): fallbacks when excitation is weak
-        cool = cooling_tau(grid, skip_minutes=max(30.0, (res.d_steps + 1) * step))
-        if not ds.use_outdoor:
-            cool = None  # needs an outdoor reference
-        tangent = tangent_dead_time(grid)
-        fixed: dict[int, float] = {}
-        fallbacks: list[str] = []
-        weak = heat_h < WEAK_EXCITATION_HOURS or cool_h < WEAK_EXCITATION_HOURS
-        d_steps = res.d_steps
-        if weak and tangent is not None and d_candidates is None:
-            d_steps = min(dmax, max(0, round(tangent.minutes / step)))
-            fallbacks.append("dead_time_from_tangent")
-        b_unidentified = "b" in res.projected
-        if (weak or b_unidentified) and cool is not None:
-            fixed[1] = 1.0 / cool.tau_hours
-            fallbacks.append("loss_rate_from_cooling")
-        if fallbacks:
-            res = self._refit(ds, effort, res, d_steps, fixed)
+    @staticmethod
+    def _measured_out(ring: FineRing) -> np.ndarray:
+        out = nan_array(ring.outdoor)
+        wx = nan_array(ring.weather)
+        return np.where(np.isfinite(out), out, wx)
 
-        # full-effort heating rate measured on real heat-up episodes
-        episode = episode_heating_rate(grid, res.b, res.c, res.d_steps, ds.use_outdoor)
-        if episode is not None and episode.a_k_per_h > 0:
-            gap = abs(res.a - episode.a_k_per_h) / episode.a_k_per_h
-            if gap > EPISODE_DISAGREEMENT:
-                fixed[0] = episode.a_k_per_h
-                if "b" not in res.projected:
-                    # keep an identified b; one stuck on a bound stays free (and, if
-                    # projected again, unreliable)
-                    fixed[1] = res.b
-                fallbacks.append("heating_rate_from_episodes")
-                res = self._refit(ds, effort, res, res.d_steps, fixed)
-        return _FitOutcome(
-            res,
-            ds,
-            effort,
-            regulation,
-            bad,
-            heat_h,
-            cool_h,
-            fixed,
-            fallbacks,
-            cool,
-            tangent,
-            episode,
+    def _season(self, ring: FineRing | None) -> tuple[float | None, float, dict[int, float]]:
+        """``(T_c, amplitude, day levels)`` for ``ring``: the running fit's own profile
+        for its snapshot, else the published one (``T_c`` None = measured outdoor)."""
+        if ring is not None and ring is self._fit_ring and self._fit_season is not None:
+            return self._fit_season
+        return self._seasonal_c, self._seasonal_amp, self._seasonal_days
+
+    def _out(self, ring: FineRing) -> np.ndarray:
+        """Outdoor per ring row: the sensor, else the weather; a ring without either in
+        seasonal-constant mode gets the profile (:meth:`_season`)."""
+        out = self._measured_out(ring)
+        tc, amp, days = self._season(ring)
+        if tc is not None and not np.isfinite(out).any():
+            return np.asarray(self._seasonal_at(self._ring_ts(ring), tc, amp, days), dtype=float)
+        return out
+
+    def _col(self, ring: FineRing, name: str) -> np.ndarray:
+        """``indoor`` / ``effort`` / ``out`` of ``ring`` as a float array. Memoised for
+        the fit's snapshot (:attr:`_fit_ring`, unchanged while the fit runs): rolling
+        origin and the episode log read them per origin. Never memoised for the live
+        ring, which changes."""
+        if ring is not self._fit_ring:
+            return self._out(ring) if name == "out" else nan_array(getattr(ring, name))
+        if name not in self._fit_cols:
+            self._fit_cols[name] = (
+                self._out(ring) if name == "out" else nan_array(getattr(ring, name))
+            )
+        return self._fit_cols[name]
+
+    def _seasonal_cols(
+        self, cols: dict[str, np.ndarray], season: tuple[float | None, float, dict[int, float]]
+    ) -> dict[str, np.ndarray]:
+        """Archive columns with the seasonal profile ``season`` as the outdoor sensor
+        (mid-hour)."""
+        tc, amp, days = season
+        if tc is None or not len(cols.get("ts", ())):
+            return cols
+        ts = np.asarray(cols["ts"], dtype=float) + 1800.0
+        return {**cols, "out_sensor": np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)}
+
+    def _learn_seasonal(
+        self, ring: FineRing, quantum: float, now_ts: float
+    ) -> tuple[float, float, dict[int, float]]:
+        """The seasonal outdoor profile ``(T_c, amplitude, day levels)`` of a zone without
+        outdoor data.
+
+        With an outdoor profile known up to its level ``T_c`` the balance holds
+        ``b·T_c + c``: only the sum is identified. ``T_c`` is chosen so that ``c ≈ 0`` (it
+        then carries the internal gains too, as v0.5's ``use_outdoor=False`` fit did) and
+        ``c`` never hits its ±0.5 K/h clip: refits moving ``T_c`` by ``c / b``. The daily
+        amplitude is the one of :data:`DIURNAL_AMPS_K` with the lowest error of the ring
+        windows (:func:`rtm_core.emitter.window_sse`). Then a level per UTC day (weather
+        fronts): the windows' weighted mean residual of the day / ``b``, refitted
+        :data:`DAY_LEVEL_ITERATIONS` times. Without the daily cycle and the day levels the
+        unmeasured outdoor biases ``b`` (0.235 vs 0.12 on the synthetic room, seed 1).
+        All at the emitter grid's middle lag, from a mid-latitude seasonal curve: a
+        function of the data and the date only. With the incumbent lag and the previous
+        ``T_c`` as the start, a refit on the same data landed elsewhere on the poorly
+        identified ``b``/``T_c`` ridge (no_outdoor_room: b 0.148 → 0.082, T_c 10.9 →
+        4.1), which the post-selection shift then carried."""
+        doy = (now_ts / 86400.0) % 365.25
+        tc0 = SEASONAL_MEAN_C - SEASONAL_AMP_K * math.cos(
+            2.0 * math.pi * (doy - SEASONAL_COLDEST_DOY) / 365.25
         )
+        cands = lag_candidates(self.emitter)
+        tau, d = cands[len(cands) // 2]
+        q = self._q(ring, (tau, d))
+        prep = prepare_ring(ring)
+        ts = self._ring_ts(ring)
+        best: tuple[float, float, float] | None = None  # (rmse, tc, amp)
+        flat: dict[int, float] = {}
+        for amp in DIURNAL_AMPS_K:
+            tc = tc0
+            p = None
+            for _ in range(SEASONAL_ITERATIONS):
+                out = np.asarray(self._seasonal_at(ts, tc, amp, flat), dtype=float)
+                w = windows_from_ring(ring, q, out, None, None, prep=prep)
+                p = fit_zone(w, (), quantum=quantum, tau_h_min=tau, d_min=d)
+                if p.b_o <= 0 or p.reason in ("too_few_windows", "no_heating_contrast"):
+                    p = None
+                    break
+                tc += p.c / p.b_o
+                if abs(p.c) < SEASONAL_C_TOL:
+                    break
+            if p is None:
+                continue
+            out = np.asarray(self._seasonal_at(ts, tc, amp, flat), dtype=float)
+            w = windows_from_ring(ring, q, out, None, None, prep=prep)
+            sse, n = window_sse(p._replace(c=0.0), w)
+            if n > 0 and (best is None or math.sqrt(sse / n) < best[0]):
+                best = (math.sqrt(sse / n), tc, amp)
+        if best is None:
+            return float(tc0), 0.0, {}
+        _, tc, amp = best
+        if not DAY_LEVEL_ITERATIONS:
+            return float(tc), float(amp), {}
+        # a level per day: the windows' mean residual of the day / b (a level δ lowers
+        # ∫(T − T_out) by δ·hours, i.e. raises the predicted change by b·δ·hours)
+        days: dict[int, float] = {}
+        for _ in range(DAY_LEVEL_ITERATIONS):
+            out = np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)
+            w = windows_from_ring(ring, q, out, None, None, prep=prep)
+            p = fit_zone(w, (), quantum=quantum, tau_h_min=tau, d_min=d)
+            if p.b_o <= 0 or not len(w.y):
+                break
+            e, wt = window_residuals(p, w)
+            hrs = np.asarray(w.hours, dtype=float)
+            ok = wt > 0
+            day = np.floor(np.asarray(w.ts, dtype=float) / 86400.0).astype(int)
+            new = dict(days)
+            for dd in np.unique(day[ok]):
+                sel = ok & (day == dd)
+                den = p.b_o * float((wt[sel] * hrs[sel] ** 2).sum())
+                if den > 0:
+                    num = float((wt[sel] * e[sel] * hrs[sel]).sum())
+                    new[int(dd)] = days.get(int(dd), 0.0) + num / den
+            mean = sum(new.values()) / len(new) if new else 0.0
+            tc += mean + p.c / p.b_o
+            days = {k: v - mean for k, v in new.items()}
+        return float(tc), float(amp), days
+
+    def _pipeline(self, ring: FineRing, cols: dict[str, np.ndarray], quantum: float):
+        """Window builders of ``ring`` + archive ``cols`` per lag (memoised)."""
+        out = self._col(ring, "out")
+        nb_a = nan_array(ring.neighbor)
+        nb = nb_a if np.isfinite(nb_a).any() else None
+        prep = prepare_ring(ring)
+        u = self._col(ring, "effort")
+        step = ring.step_minutes
+        has_archive = len(cols.get("ts", ())) > 0
+        memo_q: dict[tuple[float, int], np.ndarray] = {}
+        memo_a: dict[tuple[float, int], Windows] = {}
+        memo_w: dict[tuple[float, int], Windows] = {}
+
+        def q(tau: float, d: int) -> np.ndarray:
+            if (tau, d) not in memo_q:
+                memo_q[tau, d] = lowpass(u, tau, int(round(d / step)), step)
+            return memo_q[tau, d]
+
+        def arch(tau: float, d: int) -> Windows:
+            if (tau, d) not in memo_a:
+                memo_a[tau, d] = windows_from_archive(cols, tau_h_min=tau, d_min=d)
+            return memo_a[tau, d]
+
+        def windows(tau: float, d: int) -> Windows:
+            if (tau, d) not in memo_w:
+                ring_w = windows_from_ring(ring, q(tau, d), out, nb, None, prep=prep)
+                memo_w[tau, d] = concat_windows(arch(tau, d), ring_w) if has_archive else ring_w
+            return memo_w[tau, d]
+
+        def fit(tau: float, d: int) -> ZoneParams:
+            return fit_zone(windows(tau, d), (), quantum=quantum, tau_h_min=tau, d_min=d)
+
+        return out, nb, prep, q, (arch if has_archive else None), windows, fit
+
+    def _better_by(
+        self,
+        ring: FineRing,
+        out: np.ndarray,
+        nb: np.ndarray | None,
+        prep,
+        new: ZoneParams,
+        out_old: np.ndarray | None = None,
+    ) -> float:
+        """Relative 3-h open-loop improvement of ``new`` over the published set on the
+        ring (the newest data, partly unseen by the published set). ``out_old``: the
+        outdoor the published set goes with (its seasonal profile), default ``out``."""
+        old = self._params
+        if old is None:
+            return 1.0
+        q_new, q_old = self._q(ring, (new.tau_h_min, new.d_min)), self._q(ring, self._lag())
+        data = open_loop_data(ring, out=out, nb=nb, prep=prep, qs=(q_new, q_old))
+        data_old = data
+        if out_old is not None and out_old is not out:
+            data_old = open_loop_data(ring, out=out_old, nb=nb, prep=prep, qs=(q_new, q_old))
+        s_new, n_new = open_loop_sse(new, q_new, data)
+        s_old, n_old = open_loop_sse(old, q_old, data_old)
+        if not n_new or not n_old or s_old <= 0:
+            return 0.0
+        return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
 
     def fit(self, now: datetime) -> dict[str, Any]:
+        try:
+            return self._fit(now)
+        finally:
+            self._fit_ring, self._fit_cols, self._fit_season = None, {}, None
+
+    def _fit(self, now: datetime) -> dict[str, Any]:
         t_start = time.perf_counter()
-        cfg = self.config
         now_ts = ts_of(now)
         self._last_fit_ts = now_ts
-        # fit runs in an executor while samples keep arriving: work on a snapshot
-        raw_grid = self._grid.snapshot()
-        self._data_end_at_fit = raw_grid.end_ts
-        weight, weight_search = self._neighbor_weight(raw_grid, now_ts)
-        grid = blend_grid(raw_grid, weight)
-        out = self._fit_grid(grid, now_ts)
-        if out is None:
-            rows = len(build_dataset(grid, cfg, now_ts, skip=regulation_mask(grid)))
-            self._summary = {"status": "insufficient_data", "rows": rows}
+        ring = self._ring.snapshot()  # samples keep arriving while the executor runs
+        self._fit_ring, self._fit_cols = ring, {}
+        self._flag_windows(ring)  # the fit's own copy: never the live ring or the archive
+        self._data_end_at_fit = ring.end_ts
+        if ring.start_ts is None or not len(ring):
+            self._summary = {"status": "insufficient_data", "rows": 0}
             return dict(self._summary)
-        res, ds, effort, regulation = out.res, out.ds, out.effort, out.regulation
-        bad, heat_h, cool_h = out.bad, out.heat_h, out.cool_h
-        fixed, fallbacks, cool, tangent, episode = (
-            out.fixed,
-            out.fallbacks,
-            out.cool,
-            out.tangent,
-            out.episode,
+        cols = self._fit_archive_cols(ring.start_ts)
+        quantum = estimate_quantum(ring)
+        no_outdoor = not np.isfinite(self._measured_out(ring)).any() and not any(
+            np.isfinite(np.asarray(cols.get(k, ()), dtype=float)).any()
+            for k in ("out_sensor", "out_weather")
         )
-        step = cfg.step_minutes
-        reliable, unreliable_reason = self._plausible(res, ds.use_outdoor, fixed)
-
-        # holdout evaluation with parameters fitted on the first 80 % only: the
-        # regression *and* its fallbacks (cooling τ, episode rate) see only training rows
-        evaluation = None
-        n = len(ds)
-        if n * ds.dt_h >= MIN_QUALITY_HOURS:
-            k_hold = ds.k[int((1.0 - HOLDOUT_FRACTION) * n)]
-            train = grid.head(k_hold)
-            out_tr = self._fit_grid(
-                train, now_ts, use_outdoor=ds.use_outdoor, d_candidates=[res.d_steps]
-            )
-            if out_tr is not None:
-                r_tr = out_tr.res
-                p_tr = Params(r_tr.a, r_tr.b, r_tr.c, r_tr.d_steps, ds.use_outdoor)
-                evaluation = evaluate(grid, p_tr, bad, k_hold, effort=effort)
-
-        self._params = {
-            "a": res.a,
-            "b": res.b,
-            "c": res.c,
-            "d_minutes": res.d_steps * step,
-            "use_outdoor": ds.use_outdoor,
-            "reliable": reliable,
-            "neighbor_weight": weight,
-        }
-        self._outdoor_ref = self._recent_mean(self._grid.outdoor)
-        self._neighbor_ref = self._recent_mean(self._grid.neighbor)
-        rmse = evaluation.rmse if evaluation else None
-        base = evaluation.baseline_rmse if evaluation else None
-        # real heat-ups: measured vs predicted (final parameters) -> preheat correction
-        p_final = Params(res.a, res.b, res.c, res.d_steps, ds.use_outdoor)
-        fresh = decision_errors(grid, p_final, bad)
-        self._episode_errors = merge_errors(
-            self._episode_errors, fresh, grid.start_ts if grid.start_ts is not None else 0.0
+        # the profile stays local to the fit until it is published with the parameters:
+        # a preheat in between never pairs a new T_c with the old parameters
+        old_season = self._season(None)
+        if no_outdoor:
+            self._fit_season = self._learn_seasonal(ring, quantum, now_ts)
+            cols = self._seasonal_cols(cols, self._fit_season)
+        else:
+            self._fit_season = (None, 0.0, {})
+        self._fit_cols.pop("out", None)
+        self._log_heatups(ring)
+        out, nb, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum)
+        old = self._params
+        lag = search_lag(
+            ring,
+            fit_at,
+            self.emitter,
+            out=out,
+            nb=nb,
+            prep=prep,
+            incumbent=self._lag(),
+            archive=arch,
         )
-        self._correction = self._correction_of(self._episode_errors)
-        loo = leave_one_out(self._episode_errors) if self._correction.active else None
-        mat = maturity(heat_h, cool_h, rmse, base, loo) if reliable else 0.0
-        self._quality = {
-            "maturity": mat,
-            "samples": grid.valid_indoor_count(),
-            "heating_hours": heat_h,
-            "cooling_hours": cool_h,
-            "rmse_c": rmse,
-            "baseline_rmse_c": base,
-            "rmse_4h_c": evaluation.rmse_4h if evaluation else None,
-            "baseline_rmse_4h_c": evaluation.baseline_rmse_4h if evaluation else None,
-            "duration_mae_minutes": evaluation.duration_mae if evaluation else None,
-            "episodes": evaluation.episodes if evaluation else 0,
-            "episode_bias_minutes": loo["bias_min"] if loo else None,
-            "p80_coverage": loo["p80_coverage"] if loo else None,
-        }
-        cross: dict[str, Any] = {}
-        if cool is not None:
-            cross["cooling_tau_h"] = round(cool.tau_hours, 3)
-            cross["cooling_segments"] = cool.segments
-            cross["tau_ratio"] = round(cool.tau_hours * res.b, 3)
-        if tangent is not None:
-            cross["tangent_dead_time_min"] = round(tangent.minutes, 1)
-            cross["tangent_edges"] = tangent.edges
+        if lag is None:
+            self._summary = {
+                "status": "insufficient_data",
+                "rows": ring.valid_indoor_count(),
+                "archive_rows": len(cols["ts"]) if "ts" in cols else 0,
+                "fit_seconds": round(time.perf_counter() - t_start, 3),
+            }
+            return dict(self._summary)
+        tau, d = lag
+        new = select_model(
+            windows(tau, d),
+            ring,
+            q(tau, d),
+            quantum=quantum,
+            tau_h_min=tau,
+            d_min=d,
+            out=out,
+            nb=nb,
+            prep=prep,
+            old=self._last_good,
+            incumbent_terms=None if old is None else old.terms,
+        )
+        tc, amp, sdays = self._fit_season
+        if tc is not None and new.b_o > 0 and abs(new.c) < C_MAX - 1e-9:
+            # the profile's level only trades with c (b·ΔT_c): the same model with c = 0;
+            # c at its clip is not a pure level offset, so it is left alone
+            self._fit_season = (tc + new.c / new.b_o, amp, sdays)
+            new = new._replace(c=0.0)
+            self._fit_cols.pop("out", None)
+            out = self._col(ring, "out")
+            cols = self._seasonal_cols(cols, self._fit_season)
+        # the parameters in use are scored with the profile they were fitted with
+        out_old = out
+        if (
+            old_season != self._fit_season
+            and old_season[0] is not None
+            and not np.isfinite(self._measured_out(ring)).any()
+        ):
+            out_old = np.asarray(self._seasonal_at(self._ring_ts(ring), *old_season), dtype=float)
+        better_by = self._better_by(ring, out, nb, prep, new, out_old)
+        days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
+        if self._was_ready:  # the 20 %/day rule applies once the zone is ready
+            new = limit_step(new, old, days, better_by)
+        self._seasonal_c, self._seasonal_amp, self._seasonal_days = self._fit_season
+        self._params = new
+        self._params_fit_ts = now_ts
+        if new.reliable:
+            self._last_good = new
+            self._history.append((float(ring.end_ts or now_ts), new))
+            self._history = self._history[-PARAM_HISTORY:]
+        self._outdoor_ref = self._recent_mean(self._out(ring))
+        # held-out evaluation, calibration, maturity
+        self._rolling = (
+            rolling_origin(cols, ring, self._rolling_fit(new, quantum), self._rolling_sim)
+            if new.reliable
+            else empty_rolling()
+        )
+        self._calibration = Calibration.from_log(self.log, now_ts)
+        self._exposure = cooling_exposure(ring)
+        self._heatups = max(len(detect_heatups(ring)), len(self.log))
+        status = self.status(now)
+        # the 20 %/day rule needs the readiness evidence; a zone on the seasonal profile
+        # (status no_outdoor, which comes first) has it when it would be ready otherwise
+        self._was_ready = status == Status.READY or (
+            status == Status.NO_OUTDOOR
+            and self._seasonal_c is not None
+            and self._status(now, outdoor_known=True) == Status.READY
+        )
+        mat, limiting = self._maturity()
         self._summary = {
             "status": "ok",
-            "mode": "outdoor" if ds.use_outdoor else "no_outdoor",
-            **self._fit_dict(res),
-            "time_constant_h": round(1.0 / res.b, 3),
-            "neighbor_weight": weight,
-            "neighbor_search": weight_search,
-            "outdoor_time_constant_h": (
-                round(1.0 / (res.b * (1.0 - weight)), 3) if weight < 1.0 else None
+            "model": MODEL_NAME,
+            "emitter": self.emitter,
+            "lag": {"tau_h_min": tau, "d_min": d},
+            "terms": list(new.terms),
+            "dropped_inputs": list(new.dropped_inputs),
+            "selection": {
+                t: (None if not math.isfinite(g) else round(g, 4)) for t, g in new.selection
+            },
+            "params": {
+                k: round(float(getattr(new, k)), 5) for k in ("a", "b_o", "k_n", "c", "s", "a1")
+            },
+            "reliable": new.reliable,
+            "reason": new.reason,
+            "status_reasons": list(status_reasons(new)),
+            "neighbor_ring_short": new.neighbor_ring_short,
+            "n_windows": new.n_windows,
+            "quantum_k": quantum,
+            "better_by": round(better_by, 4),
+            "measured_dead_time_min": measured_dead_time(ring),
+            "outdoor_mode": "seasonal_constant" if self._seasonal_c is not None else "measured",
+            "seasonal_outdoor_c": (
+                None if self._seasonal_c is None else round(self._seasonal_c, 3)
             ),
-            "neighbor_coupling_per_h": round(res.b * weight, 5),
-            "fallbacks": fallbacks,
-            "reliable": reliable,
-            "unreliable_reason": unreliable_reason,
-            "regulation_rows_skipped": sum(regulation),
-            "episode_heating_rate": (
-                {
-                    "a_k_per_h": round(episode.a_k_per_h, 4),
-                    "episodes": episode.episodes,
-                    "rates": episode.rates,
-                }
-                if episode is not None
-                else None
-            ),
-            "cross_check": cross,
-            "quality": {k: _r(v) if isinstance(v, float) else v for k, v in self._quality.items()},
-            "evaluation_windows": evaluation.windows if evaluation else 0,
-            "heat_up_episodes_total": len(heat_up_episodes(grid, bad, 0, res.d_steps + 1)),
-            "episode_errors_min": evaluation.episode_errors if evaluation else [],
-            "preheat_correction": self._correction_dict(),
-            "preheat_correction_loo": (
-                {k: _r(v, 3) if isinstance(v, float) else v for k, v in loo.items()}
-                if loo
-                else None
-            ),
+            "seasonal_outdoor_amp_k": self._seasonal_amp,
+            "rolling": {
+                k: (round(v, 4) if isinstance(v, float) else v) for k, v in self._rolling.items()
+            },
+            "calibration": self._calibration_dict(),
+            "episodes": len(self.log),
+            "maturity": round(mat, 3),
+            "maturity_limit": limiting,
+            "model_status": str(status),
+            "ring_rows": len(ring),
+            "archive_rows": len(cols["ts"]) if "ts" in cols else 0,
             "fit_seconds": round(time.perf_counter() - t_start, 3),
         }
         return dict(self._summary)
 
-    @staticmethod
-    def _correction_of(errors: list[EpisodeError]) -> Correction:
-        return correction_from([e.ratio for e in errors], [e.duty for e in errors])
+    def _rolling_fit(self, chosen: ZoneParams, quantum: float):
+        """``fit(cols, ring_before)`` of :func:`rolling_origin`: the selected structure
+        (lag and terms) refitted on the data before a block."""
+        tau, d = chosen.tau_h_min, chosen.d_min
 
-    def _correction_dict(self) -> dict[str, Any]:
-        corr = self._correction
-        return {
-            "active": corr.active,
-            "episodes": corr.episodes,
-            "factor": round(corr.factor, 3),
-            "p80_factor": round(corr.p80, 3),
-            "mean_duty": _r(corr.duty, 3),
-        }
+        def fit(cols: dict[str, np.ndarray], ring_b: FineRing) -> ZoneParams | None:
+            if ring_b.start_ts is None or len(ring_b) < 2:
+                return None
+            q = self._q(ring_b, (tau, d))
+            nb_a = nan_array(ring_b.neighbor)
+            nb = nb_a if np.isfinite(nb_a).any() else None
+            win = windows_from_ring(ring_b, q, self._out(ring_b), nb, None)
+            if len(cols.get("ts", ())):
+                win = concat_windows(windows_from_archive(cols, tau_h_min=tau, d_min=d), win)
+            p = fit_zone(win, chosen.terms, quantum=quantum, tau_h_min=tau, d_min=d)
+            return p if p.reliable else None
 
-    def _refit(
-        self,
-        ds: Dataset,
-        effort: list[float | None],
-        res: FitResult,
-        d_steps: int,
-        fixed: dict[int, float],
-    ) -> FitResult:
-        """Refit with some parameters fixed, keeping the dead-time diagnostics."""
-        res2 = fit_rc(ds, effort, self.config, d_candidates=[d_steps], fixed=fixed, mask=res.masked)
-        if res2 is None:
-            return res
-        res2.criterion, res2.flatness = res.criterion, res.flatness
-        return res2
+        return fit
 
-    def _plausible(
-        self, res: FitResult, use_outdoor: bool, fixed: dict[int, float]
-    ) -> tuple[bool, str | None]:
-        """Physical sanity of the fitted parameters (an unreliable model gives no preheat)."""
-        if "b" in res.projected and 1 not in fixed:
-            return False, "loss_rate_unidentified"
-        # (a + c)/b: how far above the outdoor (or the learnt mean) full heating settles
-        if equilibrium(0.0, res.a, res.b, res.c) > PLAUSIBLE_MAX_RISE_K + (
-            0.0 if use_outdoor else NO_OUTDOOR_MEAN_C
-        ):
-            return False, "max_reachable_implausible"
-        return True, None
+    def _rolling_sim(
+        self, p: ZoneParams, ring: FineRing, k: int, minutes: float, plan: Plan | None
+    ) -> np.ndarray:
+        """``simulate(params, ring, k, minutes, plan)`` of :func:`rolling_origin`: open loop
+        from row ``k`` with the recorded outdoor, the neighbours frozen at row ``k`` and
+        the emitter state of the ring at row ``k``."""
+        out = self._col(ring, "out")
+        n = len(ring)
+        t0 = ring.indoor[k]
+        assert t0 is not None
+        q0, h = self._transit(p, self._col(ring, "effort"), k, ring)
+        fwd = out[k:]
+        known = np.flatnonzero(np.isfinite(fwd))
+        if known.size == 0:
+            return np.full(int(math.ceil(minutes / 5.0)) + 1, float(t0))
+        idx = np.arange(len(fwd))
+        filled = np.interp(idx, known, fwd[known])  # gaps bridged, held at the ends
 
-    def _fit_dict(self, res: FitResult) -> dict[str, Any]:
-        d = res.as_dict(self.config.step_minutes)
-        d["criterion"] = {
-            str(int(k * self.config.step_minutes)): round(v, 5) for k, v in res.criterion.items()
-        }
-        return d
+        def out_fn(m: float) -> float:
+            j = min(len(filled) - 1, int(m // ring.step_minutes))
+            return float(filled[j])
 
-    def _neighbor_weight(self, grid: Grid, now_ts: float) -> tuple[float, dict[str, float]]:
-        """Weight of the neighbouring rooms in the environment temperature (0 = none).
+        nb0 = ring.neighbor[k] if k < n else None
+        inp = Inputs(out_fn, nb0, None, q0, None, h or None)
+        return trajectory(p, None, float(t0), inp, plan, minutes, "frozen")
 
-        Every candidate weight is fitted on the rows that have both an outdoor and a
-        neighbour value (dead time of the weight-0 fit) and scored by its open-loop
-        ``LONG_HORIZON_MIN`` forecast error on the same data, with the neighbours held at
-        their temperature at the start of each window (as the preheat and coast
-        predictions do: the future neighbour temperatures are unknown). A one-step
-        residual, or a forecast with the observed neighbours, rewards a strong coupling
-        that follows the neighbours but drifts once they change. A larger weight must
-        lower the error by ``NEIGHBOR_MIN_GAIN`` to be preferred.
-        """
-        cfg = self.config
-        both = sum(
-            1
-            for i, o, n in zip(grid.indoor, grid.outdoor, grid.neighbor, strict=True)
-            if i is not None and o is not None and n is not None
-        )
-        indoor = sum(1 for i in grid.indoor if i is not None)
-        hours = both * cfg.step_minutes / 60.0
-        # the main fit must run in outdoor mode (≥ half of the rows with an outdoor value)
-        if both < NEIGHBOR_MIN_COVERAGE * indoor or hours < NEIGHBOR_MIN_HOURS:
-            return 0.0, {}
-        regulation = regulation_mask(grid)
-        effort = learning_effort(grid, regulation)
-        bad = bad_rows(grid, cfg.max_step_delta_k)
-        scores: dict[float, float] = {}
-        d_fixed: list[int] | None = None
-        for w in NEIGHBOR_WEIGHTS:
-            blended = blend_grid(grid, w, require_neighbor=True)
-            ds = build_dataset(blended, cfg, now_ts, use_outdoor=True, skip=regulation)
-            res = fit_rc(ds, effort, cfg, d_candidates=d_fixed)
-            if res is None or "b" in res.projected:
-                continue
-            if d_fixed is None:
-                d_fixed = [res.d_steps]
-            rmse, windows = held_neighbor_rmse(grid, res, w, bad, effort)
-            if rmse is not None and windows >= NEIGHBOR_MIN_WINDOWS:
-                scores[w] = rmse
-        if 0.0 not in scores:
-            return 0.0, {}
-        lowest = min(scores.values())
-        best = min(w for w, s in scores.items() if s <= lowest * (1.0 + NEIGHBOR_MIN_GAIN))
-        if scores[best] > scores[0.0] * (1.0 - NEIGHBOR_MIN_GAIN):
-            best = 0.0
-        return best, {f"{w:.1f}": round(s, 4) for w, s in scores.items()}
+    def _log_heatups(self, ring: FineRing) -> None:
+        """New real heat-ups of the ring into the episode log, each with the prediction of
+        the newest parameters fitted on data before its start (spec §3.6)."""
+        if not self._history:
+            return
+        last = max((ep.ts for ep in self.log.entries if not ep.legacy), default=None)
+        # the newest logged heat-up is re-evaluated (it may have been in progress)
+        since = self._history[0][0] if last is None else max(float(last), self._history[0][0])
+        out = self._col(ring, "out")
+        step = ring.step_minutes
+        u_ring = self._col(ring, "effort")
 
-    def _recent_mean(self, column: list[float | None]) -> float | None:
+        def predict(up: HeatUp) -> tuple[float, str | None, float] | None:
+            if up.k0 + up.actual_min / step + TOP_LOOKAHEAD_ROWS >= len(ring):
+                return None  # still climbing at the ring end: logged at a later fit
+            ts = ring.ts(up.k0)
+            p = next((p for end, p in reversed(self._history) if end <= ts), None)
+            if p is None:
+                return None
+            q0, h = self._transit(p, u_ring, up.k0, ring)
+            o = float(out[up.k0]) if math.isfinite(out[up.k0]) else self._outdoor_ref
+            if o is None:
+                return None
+            inp = Inputs(lambda _m, o=o: o, ring.neighbor[up.k0], None, q0, None, h or None)
+            cap = self.config.preheat_cap_minutes
+            m = time_to_target(p, None, up.t0_c, inp, Plan(0.0), "frozen", up.target_c, cap)
+            return None if m is None or m <= 0 else (m, "frozen", o)
+
+        self.log.merge(heatup_episodes(ring, predict, since_ts=since))
+
+    def _recent_mean(self, column: np.ndarray) -> float | None:
         n = int(OUTDOOR_REF_HOURS * 60 / self.config.step_minutes)
-        vals = [v for v in column[-n:] if v is not None]
-        return sum(vals) / len(vals) if vals else None
+        vals = column[-n:]
+        vals = vals[np.isfinite(vals)]
+        return float(vals.mean()) if vals.size else None
 
+    # -- status and quality ---------------------------------------------------------------
+    def status(self, now: datetime | None = None) -> Status:
+        """The zone's status (spec §3.6, :func:`rtm_core.evaluate.derive_status`); ``now``
+        defaults to the newest sample."""
+        return self._status(now)
+
+    def _status(self, now: datetime | None = None, *, outdoor_known: bool = False) -> Status:
+        """:meth:`status`; ``outdoor_known`` = as if outdoor data existed (the readiness
+        evidence of a zone on the seasonal profile)."""
+        ref = ts_of(now) if now is not None else self._last_sample_ts
+        cfg = self.config
+        # the room sensor has a value now (the newest samples carry one)
+        has_temp = (
+            ref is not None
+            and self._last_indoor_ts is not None
+            and ref - self._last_indoor_ts <= cfg.max_gap_minutes * 60.0
+        )
+        # an outdoor value is known: recent samples, else the model's references
+        recent_out = (
+            ref is not None
+            and self._last_outdoor_ts is not None
+            and ref - self._last_outdoor_ts <= max(cfg.outdoor_max_gap_minutes * 60.0, 86400.0)
+        )
+        # (a zone on the seasonal constant has none: status no_outdoor)
+        has_out = (
+            outdoor_known
+            or recent_out
+            or (
+                self._params is not None
+                and self._outdoor_ref is not None
+                and self._seasonal_c is None
+            )
+        )
+        # usable data = a ring row with an indoor value that is not excluded
+        last_ok = None
+        ring = self._ring
+        for k in range(len(ring) - 1, -1, -1):
+            if ring.indoor[k] is not None and not ring.excluded[k]:
+                last_ok = ring.ts(k) + ring.step_s
+                break
+        age = 0.0 if ref is None or last_ok is None else max(0.0, ref - last_ok)
+        return derive_status(
+            self._params,
+            heatups=self._heatups,
+            rolling=self._rolling,
+            has_temperature=has_temp,
+            had_temperature=self._last_indoor_ts is not None,
+            has_outdoor=has_out,
+            data_age_s=age,
+        )
+
+    def _maturity(self) -> tuple[float, str]:
+        if self._params is None or not self._params.reliable:
+            return 0.0, "heating"
+        off_h, nights = self._exposure
+        return maturity(self._heatups, off_h, nights, self._rolling)
+
+    def _mult(self, q: float, wide: bool) -> float:
+        """Calibrated duration multiplier at quantile ``q``; ``wide`` (no outdoor data)
+        widens its distance from the median by ``NO_OUTDOOR_BAND``."""
+        c = self._calibration
+        m = c.quantile(q)
+        if not wide:
+            return m
+        mid = c.quantile(P50)
+        return max(0.0, mid + NO_OUTDOOR_BAND * (m - mid))
+
+    def _calibration_dict(self) -> dict[str, Any]:
+        c = self._calibration
+        return {
+            "episodes": c.episodes,
+            "p50": round(c.quantile(P50), 3),
+            "p80": round(c.quantile(P80), 3),
+            "p90": round(c.quantile(P90), 3),
+        }
+
+    def _p80_coverage(self) -> float | None:
+        """Leave-one-out share of logged heat-ups done within their calibrated p80.
+        Memoised on the log's content (it changes only when a fit or a migration logs
+        heat-ups; :meth:`quality` runs every refresh)."""
+        eps = [ep for ep in self.log.entries if not ep.legacy and ep.ratio is not None]
+        eps = eps[-60:]
+        key = tuple((ep.ts, ep.ratio) for ep in eps)
+        if self._p80_memo is not None and self._p80_memo[0] == key:
+            return self._p80_memo[1]
+        value = self._p80_loo(eps)
+        self._p80_memo = (key, value)
+        return value
+
+    @staticmethod
+    def _p80_loo(eps: list[Episode]) -> float | None:
+        if len(eps) < 2:
+            return None
+        hits = 0
+        for i, ep in enumerate(eps):
+            others = EpisodeLog()
+            others.merge(e for j, e in enumerate(eps) if j != i)
+            mult = Calibration.from_log(others, ep.ts).quantile(P80)
+            ratio = ep.ratio
+            hits += 1 if ratio is not None and ratio <= mult else 0
+        return hits / len(eps)
+
+    def quality(self) -> QualityReport:
+        ring = self._ring
+        samples = ring.valid_indoor_count()
+        if self._params is None:
+            return QualityReport(0.0, samples, 0.0, 0.0, None, None, None, 0)
+        step_h = ring.step_minutes / 60.0
+        heat_h = sum(1 for e in ring.effort if e is not None and e > 0.5) * step_h
+        r = self._rolling
+        return QualityReport(
+            maturity=self._maturity()[0],
+            samples=samples,
+            heating_hours=heat_h,
+            cooling_hours=self._exposure[0],
+            rmse_c=r.get("rmse_3h"),
+            baseline_rmse_c=r.get("persistence_rmse_3h"),
+            duration_mae_minutes=r.get("heatup_mae"),
+            episodes=len(self.log),
+            p80_coverage=self._p80_coverage(),
+        )
+
+    def parameters(self) -> ThermalParameters | None:
+        p = self._params
+        if p is None:
+            return None
+        k_n = room_terms(p)[0]
+        loss = p.b_o + k_n
+        return ThermalParameters(
+            heating_rate_k_per_h=p.a,
+            loss_rate_per_h=loss,
+            gains_k_per_h=p.c,
+            dead_time_minutes=float(p.d_min),
+            reliable=p.reliable,
+            neighbor_weight=k_n / loss if loss > 0 else 0.0,
+        )
+
+    def zone_params(self) -> ZoneParams | None:
+        """The published v1 parameters (diagnostics)."""
+        return self._params
+
+    def last_fit_summary(self) -> dict[str, Any]:
+        """Summary of the last fit (diagnostics)."""
+        return dict(self._summary)
+
+    # -- predictions ----------------------------------------------------------------------
     def _current_neighbor(self) -> float | None:
-        """Newest neighbour temperature (pending samples, else the grid), else the 24-h mean."""
+        """Newest neighbour temperature (pending samples, else the ring)."""
         latest = self._last_sample_ts
         for t, s in reversed(self._pending):
             if s.neighbor_c is not None:
@@ -649,65 +1106,182 @@ class RCThermalModel(ThermalModel):
                     return s.neighbor_c
                 break
         n = int(NEIGHBOR_CURRENT_MAX_AGE_S / self._step_s)
-        for v in reversed(self._grid.neighbor[-n:]):
+        for v in reversed(self._ring.neighbor[-n:]):
             if v is not None:
                 return v
-        return self._neighbor_ref
+        return None
 
-    # -- queries ------------------------------------------------------------------------
-    def parameters(self) -> ThermalParameters | None:
-        p = self._params
-        if p is None:
+    def _effort_now(self) -> np.ndarray:
+        """Effort per row from the ring start up to the newest sample: the ring, then the
+        pending samples (each held until the next) on the rows after the ring end."""
+        ring = self._ring
+        u = nan_array(ring.effort)
+        end, latest = ring.end_ts, self._last_sample_ts
+        if end is None or latest is None or latest <= end:
+            return u
+        rows = int((latest - end) // self._step_s) + 1
+        gap = np.full(rows, np.nan)
+        held = u[-1] if len(u) else np.nan
+        pend = [(t, s.effort) for t, s in self._pending if t >= end - self._step_s]
+        j = 0
+        for r in range(rows):
+            t_end = end + (r + 1) * self._step_s
+            while j < len(pend) and pend[j][0] < t_end:
+                held = np.nan if pend[j][1] is None else float(pend[j][1])
+                j += 1
+            gap[r] = held
+        return np.r_[u, gap]
+
+    def _transit(
+        self, p: ZoneParams, u: np.ndarray, k: int, ring: FineRing | None = None
+    ) -> tuple[float, tuple[float, ...]]:
+        """``(q0, u_transit)`` for a simulation from row ``k`` of the effort ``u`` of
+        ``ring`` (default: the live ring; ``u`` may run past its end with the pending
+        samples) (:func:`rtm_core.lag.transit_state`); unknown → the delayed state,
+        nothing in transit. Capped by :meth:`_plateau_heat`."""
+        d_rows = int(round(p.d_min / self.config.step_minutes))
+        st = transit_state(u, p.tau_h_min, d_rows, k, self.config.step_minutes)
+        if st is None:
+            q = lowpass(u[:k], p.tau_h_min, d_rows, self.config.step_minutes)
+            fin = q[np.isfinite(q)]
+            st = (float(fin[-1]) if fin.size else 0.0), ()
+        cap = self._plateau_heat(p, u, k, self._ring if ring is None else ring)
+        if cap is None:
+            return st
+        q0, h = st
+        return min(q0, cap), tuple(min(v, cap) for v in h)
+
+    def _plateau_heat(self, p: ZoneParams, u: np.ndarray, k: int, ring: FineRing) -> float | None:
+        """The heat delivered by a room that holds its setpoint while it reports heating.
+
+        This applies when every one of the ``PLATEAU_ROWS`` (30 min) ring rows before row
+        ``k`` reports heat, the newest row is within ``PLATEAU_SETPOINT_K`` (0.4 K) of its
+        recorded setpoint, and the indoor temperature moves less than
+        ``PLATEAU_SLOPE_K_H`` (0.3 K/h, least squares). A valve that holds the setpoint
+        delivers only what the room loses, whatever effort it reports::
+
+            q = (b·(T − T_out) + k_n·(T − T_nb) − c) / (a + a1·(T_ref − T_out))
+
+        clipped to [0, 1] (``k_n`` / ``a1`` only when fitted; the neighbour term without
+        a neighbour value is left out). The solar term is left out: the facade's ring
+        has no solar index (its windows are built without one), and leaving out a gain
+        only raises the cap, towards the reported heat. ``None`` otherwise: the reported
+        heat stands. Without a recorded setpoint there is no evidence of a held setpoint.
+
+        The setpoint gate keeps the cap off a slow room's heat-up, which can start flat
+        at full heat far below the setpoint while its emitter warms (underfloor_room: 62
+        such heating rows over 30 days before the gate, full-power pre-heats +50 %).
+
+        The emitter state and the heat in transit are capped at this value. Without the
+        cap, a coast that starts at the switch-off runs 10–15 min of full heat too warm
+        (``trv_cycling_room``, seed 1: +0.3 K after 6 h)."""
+        n = min(k, len(ring))
+        w = PLATEAU_ROWS
+        if p.a <= 0 or n < w or k < w:
             return None
-        return ThermalParameters(
-            p["a"],
-            p["b"],
-            p["c"],
-            p["d_minutes"],
-            bool(p.get("reliable", True)),
-            float(p.get("neighbor_weight", 0.0)),
-        )
+        if not (np.nan_to_num(np.asarray(u[k - w : k], dtype=float)) > 0).all():
+            return None
+        temp = self._col(ring, "indoor")[n - w : n]
+        out = self._col(ring, "out")[n - w : n]
+        if not (np.isfinite(temp).all() and np.isfinite(out).all()):
+            return None
+        sp = ring.setpoint[n - 1] if len(ring.setpoint) == len(ring) else None
+        if sp is None or abs(float(sp) - float(temp[-1])) > PLATEAU_SETPOINT_K:
+            return None
+        hours = np.arange(w) * ring.step_minutes / 60.0
+        if abs(float(np.polyfit(hours, temp, 1)[0])) > PLATEAU_SLOPE_K_H:
+            return None
+        k_n, _s, a1 = room_terms(p)
+        t_mean, o_mean = float(np.mean(temp)), float(np.mean(out))
+        loss = p.b_o * (t_mean - o_mean) - p.c
+        nb = nan_array(ring.neighbor[n - w : n])
+        if k_n > 0 and np.isfinite(nb).all():
+            loss += k_n * (t_mean - float(np.mean(nb)))
+        a_eff = p.a + a1 * (COLD_REF_C - o_mean)
+        if a_eff <= 0:
+            return None
+        return min(1.0, max(0.0, loss / a_eff))
 
-    def last_fit_summary(self) -> dict[str, Any]:
-        """Summary of the last fit (diagnostics)."""
-        return dict(self._summary)
+    def _seasonal_outdoor(self, now_ts: float) -> float | None:
+        cols = self.archive.columns()
+        if not len(cols["ts"]):
+            return None
+        out = np.where(np.isfinite(cols["out_sensor"]), cols["out_sensor"], cols["out_weather"])
+        doy = (np.asarray(cols["ts"], dtype=float) / 86400.0) % 365.25
+        now_doy = (now_ts / 86400.0) % 365.25
+        dist = np.abs(((doy - now_doy) + 182.625) % 365.25 - 182.625)
+        sel = (dist <= SEASON_DAYS) & np.isfinite(out)
+        return float(out[sel].mean()) if sel.any() else None
 
-    def _outdoor_function(
+    def _outdoor_fn(
         self, now: datetime, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
-    ) -> tuple[Any, str]:
-        """(minutes → mean environment temperature, source) or (None, reason).
+    ) -> tuple[Callable[[float], float] | None, str]:
+        """Outdoor along the horizon (spec §3.3, §3.5): the seasonal profile when the
+        published parameters were fitted on it (a zone without outdoor data, or a
+        migrated v0.5 ``use_outdoor=False`` zone until its first refit: with ``c = 0``
+        a measured outdoor would drop the gains the profile carries), else forecast →
+        current → 24-h ring mean → seasonal mean of the archive."""
+        now_ts = ts_of(now)
+        if self._seasonal_c is not None:
+            tc, amp, days = self._seasonal_c, self._seasonal_amp, dict(self._seasonal_days)
 
-        With a neighbour weight ``w`` the environment is ``(1 − w)·outdoor + w·Tn``, the
-        neighbouring rooms held at their current temperature.
-        """
-        p = self._params
-        assert p is not None
-        if not p["use_outdoor"]:
-            return (lambda _m: 0.0), "not_used"
-        outdoor_for, source = self._pure_outdoor_function(now, outdoor_c, forecast)
-        w = float(p.get("neighbor_weight", 0.0))
-        if outdoor_for is None or w <= 0.0:
-            return outdoor_for, source
-        tn = self._current_neighbor()
-        if tn is None:
-            return None, "no_neighbor"
-        return (lambda m: (1.0 - w) * outdoor_for(m) + w * tn), source
+            def seasonal(m: float) -> float:
+                return float(self._seasonal_at(now_ts + 60.0 * m, tc, amp, days))
 
-    def _pure_outdoor_function(
-        self, now: datetime, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
-    ) -> tuple[Any, str]:
-        pts = outdoor_curve(forecast, now, outdoor_c)
-        if forecast and pts:
-            source = "forecast"
-        elif pts:
-            source = "current"
-        elif self._outdoor_ref is not None:
-            pts = [(ts_of(now), self._outdoor_ref)]
-            source = "model_reference"
-        else:
-            return None, "no_outdoor"
-        t0 = ts_of(now)
-        return (lambda m: mean_over(pts, t0, t0 + m * 60.0)), source
+            return seasonal, "seasonal_constant"
+        pts = _curve(now_ts, outdoor_c, forecast)
+        if pts:
+            used = any(t > now_ts for t, _ in pts) or outdoor_c is None
+            return _interp_fn(pts, now_ts), ("forecast" if used else "current")
+        for value, source in (
+            (self._outdoor_ref, "model_reference"),
+            (self._seasonal_outdoor(now_ts), "seasonal_mean"),
+        ):
+            if value is not None:
+                return (lambda _m, v=value: v), source
+        return None, "no_outdoor"
+
+    def _inputs(
+        self,
+        p: ZoneParams,
+        out_fn: Callable[[float], float],
+        floor_c: float | None = None,
+        now: datetime | None = None,
+    ) -> Inputs:
+        """Simulation inputs from ``now``: the emitter state and the heat in transit of
+        the newest data, when it is recent (within ``STATE_MAX_AGE_S`` of ``now``); an
+        older state is not the state now: the emitter is taken as idle."""
+        latest = self._last_sample_ts
+        if now is not None and (latest is None or ts_of(now) - latest > STATE_MAX_AGE_S):
+            return Inputs(out_fn, self._current_neighbor(), None, 0.0, floor_c, None)
+        u = self._effort_now()
+        q0, h = self._transit(p, u, len(u))
+        return Inputs(out_fn, self._current_neighbor(), None, q0, floor_c, h or None)
+
+    def _max_reachable(self, p: ZoneParams, out_c: float, max_c: float | None) -> float | None:
+        """Steady state at full heat with the outdoor ``out_c`` and the neighbours now."""
+        k_n, s, a1 = room_terms(p)
+        del s
+        nb = self._current_neighbor()
+        if nb is None:
+            k_n = 0.0
+        loss = p.b_o + k_n
+        if loss <= 0:
+            return None
+        a_eff = p.a + a1 * (COLD_REF_C - out_c)
+        t_inf = (a_eff + p.b_o * out_c + k_n * (nb or 0.0) + p.c) / loss
+        return min(t_inf, max_c) if max_c is not None else t_inf
+
+    def _scenarios(self, scenario: str) -> Scenario:
+        if scenario in ("together", "alone"):
+            return scenario  # type: ignore[return-value]
+        return "together" if self.house is not None and self.house.enabled else "frozen"
+
+    def _status_estimate(
+        self, start_c: float | None, target_c: float, status: str, reason: dict[str, Any]
+    ) -> PreheatEstimate:
+        reason["status"] = status
+        return PreheatEstimate(None, False, target_c, start_c, None, None, reason)
 
     def preheat(
         self,
@@ -718,68 +1292,74 @@ class RCThermalModel(ThermalModel):
         forecast: Sequence[ForecastPoint] = (),
         max_c: float | None = None,
         quantile: float | None = None,
+        scenario: str = "auto",
     ) -> PreheatEstimate:
         p = self._params
         if p is None:
-            return PreheatEstimate(
-                None, False, target_c, start_c, None, None, {"status": "not_fitted"}
-            )
-        a, b, c, d = p["a"], p["b"], p["c"], p["d_minutes"]
-        outdoor_for, source = self._outdoor_function(now, outdoor_c, forecast)
+            return self._status_estimate(start_c, target_c, "not_fitted", {})
         reason: dict[str, Any] = {
-            "model": "rc",
-            "mode": "outdoor" if p["use_outdoor"] else "no_outdoor",
-            "a_k_per_h": a,
-            "b_per_h": b,
-            "c_k_per_h": c,
-            "dead_time_minutes": d,
-            "time_constant_h": 1.0 / b,
-            "outdoor_source": source,
+            "model": MODEL_NAME,
+            "a_k_per_h": p.a,
+            "b_o_per_h": p.b_o,
+            "k_n_per_h": room_terms(p)[0],
+            "c_k_per_h": p.c,
+            "terms": list(p.terms),
+            "emitter_lag_minutes": {"tau_h": p.tau_h_min, "d": p.d_min},
+            "time_constant_h": 1.0 / (p.b_o + room_terms(p)[0]) if p.b_o > 0 else None,
         }
-        if not p.get("reliable", True):
-            reason["status"] = "unreliable"
-            reason["unreliable_reason"] = self._summary.get("unreliable_reason")
-            return PreheatEstimate(None, False, target_c, start_c, None, None, reason)
-        w = float(p.get("neighbor_weight", 0.0))
-        tn = self._current_neighbor() if w > 0.0 else None
-        if w > 0.0:
-            reason["neighbor_weight"] = w
-            reason["neighbor_c"] = tn
-        if outdoor_for is None:
-            reason["status"] = source if source == "no_neighbor" else "no_outdoor"
-            return PreheatEstimate(None, False, target_c, start_c, None, None, reason)
+        if not p.reliable:
+            reason["unreliable_reason"] = p.reason
+            return self._status_estimate(start_c, target_c, "unreliable", reason)
+        out_fn, source = self._outdoor_fn(now, outdoor_c, forecast)
+        reason["outdoor_source"] = source
+        if out_fn is None:
+            return self._status_estimate(start_c, target_c, "no_outdoor", reason)
+        cap = self.config.preheat_cap_minutes
+        inp = self._inputs(p, out_fn, now=now)
+        scen = self._scenarios(scenario)
 
-        def minutes_for(tout: float) -> float | None:
-            return preheat_minutes(start_c, target_c, tout, a, b, c, d, max_c)[0]
+        def raw(s: Scenario) -> float | None:
+            sc = effective_scenario(self.house, cap, s)
+            return time_to_target(p, self.house, start_c, inp, Plan(0.0), sc, target_c, cap)
 
-        minutes, tout_eff, info = solve_duration(minutes_for, outdoor_for)
-        _, pinfo = preheat_minutes(start_c, target_c, tout_eff, a, b, c, d, max_c)
-        t_inf = equilibrium(tout_eff, a, b, c)
-        reason.update(pinfo)
-        reason["solve"] = info
-        reason["status"] = "ok" if minutes is not None else "unreachable"
-        corr = self._correction
-        reason["correction"] = self._correction_dict()
-        full = minutes
-        p50 = p80 = None
+        full = raw(scen)
+        alone = together = None
+        if self.house is not None and self.house.enabled:
+            alone, together = raw("alone"), raw("together")
+        out_used = out_fn(0.0)
+        t_max = self._max_reachable(p, out_used, max_c)
+        if full is not None and t_max is not None and target_c > t_max + 1e-9 and full > 0:
+            full = None  # the cap (max setpoint) holds the room below the target
+        wide = source == "seasonal_constant"
+        reason["calibration"] = self._calibration_dict()
+        if wide:
+            reason["band_widened_by"] = NO_OUTDOOR_BAND
+        p50 = p80 = p90 = minutes = None
         if full is not None:
-            p50, p80 = full * corr.factor, full * corr.p80
-            minutes = full * corr.at(quantile) if quantile is not None else p50
+            p50, p80, p90 = (full * self._mult(q, wide) for q in (P50, P80, P90))
+            if together is not None:  # the cautious quantiles never below `together`
+                p80, p90 = max(p80, together), max(p90, together)
+            minutes = full * self._mult(quantile, wide) if quantile is not None else p50
+            if together is not None and quantile is not None and quantile >= P80:
+                minutes = max(minutes, together)
+        reason["status"] = "ok" if minutes is not None else "unreachable"
+        status = self.status()
         return PreheatEstimate(
             minutes=minutes,
-            minutes_full_power=full,
-            minutes_p50=p50,
-            minutes_p80=p80,
             reachable=minutes is not None,
             target_c=target_c,
             start_c=start_c,
-            outdoor_used_c=(
-                (tout_eff - w * tn) / (1.0 - w)
-                if p["use_outdoor"] and tn is not None and w < 1.0
-                else (tout_eff if p["use_outdoor"] else None)
-            ),
-            max_reachable_c=max_reachable(t_inf, max_c),
+            outdoor_used_c=out_used,
+            max_reachable_c=t_max,
             reason=reason,
+            minutes_full_power=full,
+            minutes_p50=p50,
+            minutes_p80=p80,
+            minutes_p90=p90,
+            minutes_alone=alone,
+            minutes_together=together,
+            scenario=scen,
+            confidence="low" if wide else CONFIDENCE.get(status, "low"),
         )
 
     def coast(
@@ -792,122 +1372,208 @@ class RCThermalModel(ThermalModel):
         floor_c: float | None = None,
     ) -> float | None:
         p = self._params
-        if p is None or not p.get("reliable", True):
+        if p is None or not p.reliable:
             return None
-        outdoor_for, _ = self._outdoor_function(now, outdoor_c, forecast)
-        if outdoor_for is None:
+        out_fn, _ = self._outdoor_fn(now, outdoor_c, forecast)
+        if out_fn is None:
             return None
-        tout = outdoor_for(max(0.0, minutes))
-        temp = coast_temperature(start_c, max(0.0, minutes), tout, p["b"], p["c"])
-        if floor_c is not None and floor_c < start_c:
-            temp = max(temp, floor_c)
-        return temp
+        m = max(0.0, float(minutes))
+        floor = floor_c if floor_c is not None and floor_c < start_c else None
+        scen = effective_scenario(self.house, m, self._scenarios("auto"))
+        traj = trajectory(
+            p, self.house, start_c, self._inputs(p, out_fn, floor, now), None, m, scen
+        )
+        return float(np.interp(m, np.arange(len(traj)) * 5.0, traj))
+
+    def latest_start(
+        self,
+        now: datetime,
+        start_c: float,
+        target_c: float,
+        arrival: datetime,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+        max_c: float | None = None,
+        quantile: float | None = None,
+        scenario: str = "auto",
+        *,
+        floor_c: float | None = None,
+        margin_k: float = UNREACHABLE_MARGIN_K,
+    ) -> float | None:
+        """Latest start (minutes from ``now``) of full heating that has the room at the
+        target at ``arrival`` (spec §3.3): bisection over the simulated coast trajectory
+        (:func:`rtm_core.simulate.latest_start`), not below ``floor_c``. The heat-up it
+        leaves (``arrival − start``) is calibrated like the pre-heat minutes (the
+        ``quantile`` of the logged ratios, the median when None). An unreachable target
+        is replaced by the maximum reachable temperature − ``margin_k``. ``None`` without
+        usable parameters or outdoor data.
+
+        Negative starts (intended, a deviation from the plan's "0 = start now"): when the
+        heat-up should already have started, the lead is the calibrated heat-up from
+        now and the start is ``arrival − lead``, which is in the past. The caller's lead
+        (``arrival − start``) is then the full heat-up from now, as in v0.5, instead of
+        the shorter time left until the arrival."""
+        p = self._params
+        if p is None or not p.reliable:
+            return None
+        out_fn, source = self._outdoor_fn(now, outdoor_c, forecast)
+        if out_fn is None:
+            return None
+        total = (arrival - now).total_seconds() / 60.0
+        cap = self.config.preheat_cap_minutes
+        goal = target_c
+        t_max = self._max_reachable(p, out_fn(max(0.0, total)), max_c)
+        if t_max is not None and goal > t_max:
+            goal = t_max - margin_k
+        floor = floor_c if floor_c is not None and floor_c < start_c else None
+        inp = self._inputs(p, out_fn, floor, now)
+        # the simulation runs from now to the arrival (coast, then heat-up): that horizon
+        # must be validated for the companion node, not only the pre-heat cap
+        scen = effective_scenario(self.house, max(total, 0.0), self._scenarios(scenario))
+        mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
+        start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
+        if start is None:
+            if t_max is not None and goal < target_c:
+                return 0.0  # already near the maximum: start now
+            return None
+        if start <= 0.0 or total <= 0.0:
+            now_min = time_to_target(p, self.house, start_c, inp, Plan(0.0), scen, goal, cap)
+            if now_min is None:
+                return None
+            return total - now_min * mult
+        lead = (max(0.0, total) - start) * mult
+        return total - lead
 
     def hold_cost(self, target_c: float, outdoor_c: float | None) -> tuple[float, float] | None:
         p = self._params
-        if p is None or not p.get("reliable", True):
+        if p is None or not p.reliable:
             return None
-        if p["use_outdoor"]:
-            tout = outdoor_c if outdoor_c is not None else self._outdoor_ref
-            if tout is None:
-                return None
-            w = float(p.get("neighbor_weight", 0.0))
-            if w > 0.0:
-                tn = self._current_neighbor()
-                if tn is None:
-                    return None
-                tout = (1.0 - w) * tout + w * tn
-        else:
-            tout = 0.0
-        loss = max(0.0, p["b"] * (target_c - tout) - p["c"])
-        return loss, min(1.0, loss / p["a"]) if p["a"] > 0 else 1.0
+        tout = outdoor_c if outdoor_c is not None else self._outdoor_ref
+        if tout is None:
+            return None
+        k_n, _, a1 = room_terms(p)
+        nb = self._current_neighbor()
+        exchange = k_n * (target_c - nb) if nb is not None else 0.0
+        loss = max(0.0, p.b_o * (target_c - tout) + exchange - p.c)
+        a_eff = p.a + a1 * (COLD_REF_C - tout)
+        return loss, min(1.0, loss / a_eff) if a_eff > 0 else 1.0
 
-    def quality(self) -> QualityReport:
-        q = self._quality
-        samples = self._grid.valid_indoor_count()
-        if q is None:
-            return QualityReport(0.0, samples, 0.0, 0.0, None, None, None, 0)
-        return QualityReport(
-            maturity=q["maturity"],
-            samples=samples,
-            heating_hours=q["heating_hours"],
-            cooling_hours=q["cooling_hours"],
-            rmse_c=q["rmse_c"],
-            baseline_rmse_c=q["baseline_rmse_c"],
-            duration_mae_minutes=q["duration_mae_minutes"],
-            episodes=q["episodes"],
-            rmse_4h_c=q.get("rmse_4h_c"),
-            baseline_rmse_4h_c=q.get("baseline_rmse_4h_c"),
-            episode_bias_minutes=q.get("episode_bias_minutes"),
-            p80_coverage=q.get("p80_coverage"),
-        )
-
-    # -- persistence --------------------------------------------------------------------
+    # -- persistence ----------------------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": STATE_VERSION,
-            "model": "rc",
+            "model": MODEL_NAME,
             "config": asdict(self.config),
-            "grid": self._grid.to_dict(),
+            "ring": self._ring.to_dict(),
             "pending": [
                 [t, s.indoor_c, s.outdoor_c, s.effort, int(s.excluded), s.setpoint_c, s.neighbor_c]
                 for t, s in self._pending
             ],
             "last_sample_ts": self._last_sample_ts,
-            "params": dict(self._params) if self._params else None,
-            "outdoor_ref": self._outdoor_ref,
-            "neighbor_ref": self._neighbor_ref,
-            "quality": dict(self._quality) if self._quality else None,
+            "last_indoor_ts": self._last_indoor_ts,
+            "last_outdoor_ts": self._last_outdoor_ts,
+            "archive": self.archive.to_dict(),
+            "params": _params_to_dict(self._params),
+            "last_good": _params_to_dict(self._last_good),
+            "params_fit_ts": self._params_fit_ts,
+            "history": [[end, _params_to_dict(p)] for end, p in self._history],
             "last_fit_ts": self._last_fit_ts,
             "data_end_at_fit": self._data_end_at_fit,
+            "outdoor_ref": self._outdoor_ref,
+            "seasonal_outdoor_c": self._seasonal_c,
+            "seasonal_outdoor_amp": self._seasonal_amp,
+            "seasonal_outdoor_days": [[k, v] for k, v in sorted(self._seasonal_days.items())],
+            "rolling": dict(self._rolling),
+            "exposure": list(self._exposure),
+            "heatups": self._heatups,
+            "was_ready": self._was_ready,
+            "episodes": self.log.to_list(),
             "summary": self._summary,
-            "episode_errors": [e.to_list() for e in self._episode_errors],
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any], config: ModelConfig) -> RCThermalModel:
+    def from_dict(cls, data: dict[str, Any], config: ModelConfig) -> ZoneModel:
         if not isinstance(data, dict) or data.get("version") not in SUPPORTED_STATE_VERSIONS:
             raise ValueError("unsupported model state")
+        if data["version"] < STATE_VERSION:
+            from .migrate import migrate_state_v4
+
+            data = migrate_state_v4(data)
         model = cls(config)
-        params = data.get("params")
-        if params:
-            model._params = {
-                "a": float(params["a"]),
-                "b": float(params["b"]),
-                "c": float(params["c"]),
-                "d_minutes": float(params["d_minutes"]),
-                "use_outdoor": bool(params["use_outdoor"]),
-                "reliable": bool(params.get("reliable", True)),
-                "neighbor_weight": float(params.get("neighbor_weight", 0.0)),
-            }
-        model._outdoor_ref = data.get("outdoor_ref")
-        model._neighbor_ref = data.get("neighbor_ref")
-        model._quality = data.get("quality")
+        ring_data = data.get("ring")
+        if isinstance(ring_data, dict) and float(ring_data.get("step_minutes", 0)) == (
+            config.step_minutes
+        ):
+            try:
+                model._ring = FineRing.from_dict(ring_data)
+            except (KeyError, ValueError, TypeError):
+                model._ring = FineRing(config.step_minutes)
+            for row in data.get("pending") or []:
+                try:
+                    t, ind, out, eff, exc = row[:5]
+                    sp = row[5] if len(row) > 5 else None
+                    nb = row[6] if len(row) > 6 else None
+                    model._pending.append(
+                        (float(t), Sample(dt_of(float(t)), ind, out, eff, bool(exc), sp, nb))
+                    )
+                except (TypeError, ValueError, IndexError):
+                    continue
+        try:
+            if isinstance(data.get("archive"), dict):
+                model.archive = HourlyArchive.from_dict(data["archive"])
+        except (KeyError, ValueError, TypeError):
+            model.archive = HourlyArchive()
+        model._last_sample_ts = data.get("last_sample_ts")
+        model._last_indoor_ts = data.get("last_indoor_ts", model._last_sample_ts)
+        model._last_outdoor_ts = data.get("last_outdoor_ts", model._last_sample_ts)
+        model.log = EpisodeLog.from_list(data.get("episodes"))
+        model._params = _params_from_dict(data.get("params"))
+        model._last_good = _params_from_dict(data.get("last_good"))
+        model._params_fit_ts = data.get("params_fit_ts")
+        hist: list[tuple[float, ZoneParams]] = []
+        for item in data.get("history") or []:
+            try:
+                end, pd = item
+                hp = _params_from_dict(pd)
+                if hp is not None:
+                    hist.append((float(end), hp))
+            except (TypeError, ValueError):
+                continue
+        model._history = hist[-PARAM_HISTORY:]
         model._last_fit_ts = data.get("last_fit_ts")
         model._data_end_at_fit = data.get("data_end_at_fit")
-        model._summary = data.get("summary") or {}
-        # v1/v2: no episode errors yet (rebuilt from the grid at the next fit)
+        model._outdoor_ref = data.get("outdoor_ref")
+        sc = data.get("seasonal_outdoor_c")
+        model._seasonal_c = (
+            float(sc) if isinstance(sc, (int, float)) and math.isfinite(sc) else None
+        )
         try:
-            model._episode_errors = [
-                EpisodeError.from_list(row) for row in data.get("episode_errors") or []
-            ]
-        except (IndexError, TypeError, ValueError):
-            model._episode_errors = []
-        model._episode_errors = [e for e in model._episode_errors if e.predicted_min > 0]
-        model._correction = model._correction_of(model._episode_errors)
-        model._last_sample_ts = data.get("last_sample_ts")
-        grid_data = data.get("grid")
-        if grid_data and float(grid_data.get("step_minutes", 0)) == config.step_minutes:
-            try:
-                model._grid = Grid.from_dict(grid_data)
-            except (KeyError, ValueError, TypeError):
-                model._grid = Grid(config.step_minutes)
-            for row in data.get("pending", []):
-                # v1 rows have no setpoint (5 fields); v2 rows carry it as the 6th, v4
-                # rows the neighbour temperature as the 7th.
-                t, ind, out, eff, exc = row[:5]
-                sp = row[5] if len(row) > 5 else None
-                nb = row[6] if len(row) > 6 else None
-                model._pending.append((t, Sample(dt_of(t), ind, out, eff, bool(exc), sp, nb)))
+            model._seasonal_days = {
+                int(k): float(v) for k, v in data.get("seasonal_outdoor_days") or []
+            }
+        except (TypeError, ValueError):
+            model._seasonal_days = {}
+        amp = data.get("seasonal_outdoor_amp")
+        model._seasonal_amp = (
+            float(amp) if isinstance(amp, (int, float)) and math.isfinite(amp) else 0.0
+        )
+        rolling = data.get("rolling")
+        model._rolling = (
+            {**empty_rolling(), **rolling} if isinstance(rolling, dict) else (empty_rolling())
+        )
+        try:
+            off_h, nights = data.get("exposure") or (0.0, 0)
+            model._exposure = (float(off_h), int(nights))
+        except (TypeError, ValueError):
+            model._exposure = (0.0, 0)
+        model._heatups = int(data.get("heatups") or 0)
+        model._was_ready = bool(data.get("was_ready", False))
+        model._summary = data.get("summary") or {}
+        model._calibration = Calibration.from_log(
+            model.log, model._last_fit_ts or model._last_sample_ts or 0.0
+        )
         model._trim()
         return model
+
+
+__all__ = ["ZoneModel", "effective_scenario", "estimate_quantum", "lag_candidates"]

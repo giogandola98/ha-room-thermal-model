@@ -1,4 +1,58 @@
 {
+  "fast_radiator_room/1": {
+    "bias": -3.8544736063693934,
+    "late30_share": 0.0,
+    "mae": 4.768584287514286,
+    "n": 8,
+    "n_heatups": 13,
+    "protocol": "rolling",
+    "rel_mae": 0.05733050614920118
+  },
+  "fast_radiator_room/2": {
+    "bias": -2.9875857308164147,
+    "late30_share": 0.0,
+    "mae": 10.171417071679128,
+    "n": 11,
+    "n_heatups": 18,
+    "protocol": "rolling",
+    "rel_mae": 0.11629511073725812
+  },
+  "fast_radiator_room/3": {
+    "bias": 0.8240567568040201,
+    "late30_share": 0.07142857142857142,
+    "mae": 9.527102568254623,
+    "n": 14,
+    "n_heatups": 16,
+    "protocol": "rolling",
+    "rel_mae": 0.1089552914545117
+  },
+  "no_outdoor_room/1": {
+    "bias": 7.190726096703525,
+    "late30_share": 0.041666666666666664,
+    "mae": 13.80813210104572,
+    "n": 24,
+    "n_heatups": 35,
+    "protocol": "rolling",
+    "rel_mae": 0.16028786961310634
+  },
+  "no_outdoor_room/2": {
+    "bias": 0.6629904204715853,
+    "late30_share": 0.0,
+    "mae": 10.025742483528944,
+    "n": 30,
+    "n_heatups": 42,
+    "protocol": "rolling",
+    "rel_mae": 0.10806189503204852
+  },
+  "no_outdoor_room/3": {
+    "bias": 11.361178956072242,
+    "late30_share": 0.0,
+    "mae": 17.026827146743347,
+    "n": 24,
+    "n_heatups": 31,
+    "protocol": "rolling",
+    "rel_mae": 0.1686288245619699
+  },
   "radiator_room/1": {
     "bias": 3.0933258349075166,
     "late30_share": 0.0,
@@ -52,6 +106,60 @@
     "n_heatups": 30,
     "protocol": "rolling",
     "rel_mae": 0.03031904306031364
+  },
+  "trv_cycling_room/1": {
+    "bias": -14.110577136254147,
+    "late30_share": 0.16216216216216217,
+    "mae": 18.53142418589324,
+    "n": 37,
+    "n_heatups": 49,
+    "protocol": "rolling",
+    "rel_mae": 0.17528658582310605
+  },
+  "trv_cycling_room/2": {
+    "bias": -19.411661289694912,
+    "late30_share": 0.1891891891891892,
+    "mae": 23.31613064373838,
+    "n": 37,
+    "n_heatups": 49,
+    "protocol": "rolling",
+    "rel_mae": 0.19989113739756403
+  },
+  "trv_cycling_room/3": {
+    "bias": -14.056992662872593,
+    "late30_share": 0.14705882352941177,
+    "mae": 18.903545172918236,
+    "n": 34,
+    "n_heatups": 47,
+    "protocol": "rolling",
+    "rel_mae": 0.1775675476125392
+  },
+  "trv_eco_comfort_room/1": {
+    "bias": -338.69093833654017,
+    "late30_share": 1.0,
+    "mae": 338.69093833654017,
+    "n": 4,
+    "n_heatups": 4,
+    "protocol": "rolling",
+    "rel_mae": 0.5692284677925045
+  },
+  "trv_eco_comfort_room/2": {
+    "bias": -235.0821892455937,
+    "late30_share": 0.75,
+    "mae": 244.11502467005013,
+    "n": 4,
+    "n_heatups": 5,
+    "protocol": "rolling",
+    "rel_mae": 0.5099008348199481
+  },
+  "trv_eco_comfort_room/3": {
+    "bias": 33.789689813526266,
+    "late30_share": 0.0,
+    "mae": 33.789689813526266,
+    "n": 1,
+    "n_heatups": 5,
+    "protocol": "rolling",
+    "rel_mae": 2.0273813888115786
   },
   "trv_room/1": {
     "bias": -6.632133717450081,

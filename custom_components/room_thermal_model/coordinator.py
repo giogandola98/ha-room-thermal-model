@@ -66,8 +66,6 @@ from .const import (
     HISTORY_MERGE_VERSION,
     ISSUE_AFTER_HOURS,
     ISSUE_SETPOINT_BELOW_CURRENT,
-    LEAD_MAX_ITERATIONS,
-    LEAD_TOLERANCE_MINUTES,
     NIGHT_SUN_ELEVATION_DEG,
     PREHEAT_HOLD_MINUTES,
     SAMPLE_DEBOUNCE_S,
@@ -85,7 +83,6 @@ from .const import (
     TARGET_MODE_CLIMATE,
     TARGET_MODE_CLIMATE_PRESET,
     TARGET_MODE_ENTITY,
-    UNREACHABLE_MARGIN_K,
 )
 from .forecast import WeatherForecast
 from .history import async_load_neighbor_statistics, async_load_zone_history
@@ -100,6 +97,7 @@ from .inputs import (
 )
 from .rtm_core import create_model
 from .rtm_core.base import (
+    UNREACHABLE_MARGIN_K,
     ForecastPoint,
     ModelConfig,
     PreheatEstimate,
@@ -108,7 +106,6 @@ from .rtm_core.base import (
     ThermalModel,
     ThermalParameters,
 )
-from .rtm_core.lead import lead_minutes
 from .rtm_core.sun import elevation_deg
 from .storage import STORAGE_SCHEMA, RTMStorage, StoredData
 
@@ -621,37 +618,44 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             if holding and setpoint is not None and indoor is not None and setpoint < indoor
             else None
         )
-        estimate: PreheatEstimate | None = None
-        coast_c: float | None = None
-        lead: float | None = None
+        lead_quantile = self.lead_quantile
+
+        def predict() -> tuple[Any, ...]:
+            """The model's predictions (CPU work: run in the executor, under the lock)."""
+            parameters = self.model.parameters()
+            quality = self.model.quality()
+            hold_cost = self.model.hold_cost(target_c, outdoor)
+            estimate: PreheatEstimate | None = None
+            coast_c: float | None = None
+            lead: float | None = None
+            if indoor is not None and parameters is not None:
+                estimate = self.model.preheat(now, indoor, target_c, outdoor, forecast, max_c)
+                if arrival is not None:
+                    minutes = (arrival - now).total_seconds() / 60.0
+                    coast_c = self.model.coast(
+                        now, indoor, minutes, outdoor, forecast, floor_c=floor_c
+                    )
+                    start = self.model.latest_start(
+                        now,
+                        indoor,
+                        target_c,
+                        arrival,
+                        outdoor,
+                        forecast,
+                        max_c,
+                        quantile=lead_quantile,
+                        floor_c=floor_c,
+                        margin_k=UNREACHABLE_MARGIN_K,
+                    )
+                    # lead = the heat-up time before the arrival (v0.5 semantics: a
+                    # start already past gives the full heat-up from now)
+                    lead = None if start is None else minutes - start
+            return parameters, quality, hold_cost, estimate, coast_c, lead
+
         try:
-            async with self._lock:
-                parameters = self.model.parameters()
-                quality = self.model.quality()
-                hold_cost = self.model.hold_cost(target_c, outdoor)
-                if indoor is not None and parameters is not None:
-                    estimate = self.model.preheat(now, indoor, target_c, outdoor, forecast, max_c)
-                    if arrival is not None:
-                        minutes = (arrival - now).total_seconds() / 60.0
-                        coast_c = self.model.coast(
-                            now, indoor, minutes, outdoor, forecast, floor_c=floor_c
-                        )
-                        lead = lead_minutes(
-                            self.model,
-                            now,
-                            indoor,
-                            target_c,
-                            outdoor,
-                            forecast,
-                            estimate,
-                            minutes,
-                            max_c,
-                            floor_c=floor_c,
-                            margin_k=UNREACHABLE_MARGIN_K,
-                            max_iterations=LEAD_MAX_ITERATIONS,
-                            tolerance_minutes=LEAD_TOLERANCE_MINUTES,
-                            quantile=self.lead_quantile,
-                        )
+            parameters, quality, hold_cost, estimate, coast_c, lead = await self._async_model_job(
+                predict
+            )
         except MODEL_ERRORS as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,

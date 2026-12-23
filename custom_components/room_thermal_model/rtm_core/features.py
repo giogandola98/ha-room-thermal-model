@@ -1,10 +1,14 @@
 """Per-row feature helpers on the fine ring: staircase interpolation and row masks.
 
-- :func:`interpolate_steps`: linear interpolation of the indoor staircase (moved here from
-  ``fit.py``, which re-exports it).
+- :func:`interpolate_steps`: linear interpolation of the indoor staircase.
 - :func:`throttle_mask`: rows whose reported effort is not the heat delivered (valve
-  throttling near the setpoint), derived from :func:`rtm_core.episodes.learning_effort`.
+  throttling near the setpoint, derived from :func:`rtm_core.episodes.learning_effort`
+  and checked against the room's climbs by :func:`band_throttles`).
 - :func:`glitch_mask`: isolated indoor jumps that revert within two rows.
+- :func:`ineffective_mask` (part of the throttle mask): heating runs without effect.
+- :func:`window_drop_mask`: unflagged window openings (a fast fall), the facade's guard
+  (:func:`archive_window_mask`: the same for archive hours)
+  until the open-window detector (spec §3.5).
 - :func:`windows_from_ring` / :func:`windows_from_archive`: integral heat-balance windows
   (spec §3.2) for :func:`rtm_core.estimate.fit_zone`; :func:`archive_weights`.
 """
@@ -15,14 +19,26 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .episodes import learning_effort
-from .lag import hourly_state
+from .episodes import heat_runs, learning_effort
+from .lag import hourly_state, lowpass
 from .ring import FineRing
 from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
 
 GLITCH_JUMP_K = 1.5  # an isolated jump larger than this between consecutive rows is a glitch
 MAX_INTERP_HOURS = 3.0  # longest plateau bridged by the change-point interpolation
 GLITCH_MAX_ROWS = 2  # ...if the value is back within GLITCH_JUMP_K of the baseline by then
+INEFFECTIVE_ROWS = 36  # 3 h of reported heating ...
+INEFFECTIVE_BELOW_K = 1.5  # ... starting this far below the setpoint ...
+INEFFECTIVE_SHARE = 0.4  # ... rising less than this share of the room's own climbs
+FULL_EFFORT_ON = 0.99  # reported full heat
+BAND_RATE_SHARE = 0.6  # the setpoint band throttles when the climb slows below this share
+BAND_MIN_ROWS = 72  # full-heat rows (6 h) needed inside and outside the band to tell
+DROP_K = 0.6  # window-drop guard: a fall of this much ...
+DROP_ROWS = 3  # ... within this many rows (15 min) ...
+DROP_REL = 1.5  # ... and by more than this × the room's 99th-percentile 15-minute fall
+DROP_HOLD_ROWS = 24  # rows marked after the lowest point (2 h)
+ARCHIVE_DROP_HOLD_H = 2  # archive hours marked after an hour with a suspected opening
+ARCHIVE_DROP_MIN_HOURS = 48  # hours needed for the room's own percentile
 COLD_REF_C = 20.0  # T_ref of the cold-gain term a1·q·(T_ref − T_out) (spec §3.1)
 ARCHIVE_HALF_LIFE_D = 60.0  # archive weight max(floor, 0.5^(age / half-life))
 ARCHIVE_WEIGHT_FLOOR = 0.15
@@ -31,6 +47,16 @@ HOUR_S = 3600
 SWITCH_DQ = 0.05  # a row-to-row change of q larger than this is a heat switch
 SWITCH_WEIGHT = 0.2  # weight of a ring window that contains a heat switch
 SWITCH_HOUR_U = (0.05, 0.95)  # archive hour with u_mean strictly inside: a switch inside
+# recomputed-q error scale, weight 1 / (1 + (err / σ_q)²) of a recomputed archive hour
+# (err = recompute_error). Fixed, not tuned per room: chosen so that about half of the
+# recomputed heating evidence survives on radiator rooms (synthetic radiator, 14-day ring
+# + 730-day recomputed archive: 41-48 % at the lag found, seeds 1-3, just under the 50 %
+# aimed at). The neighbour exchange, which needs the sub-hour timing, is not fitted on
+# the archive at all (rtm_core.estimate.fit_zone), so this weight only has to keep a,
+# b_o, c, s, a1 honest.
+RECOMPUTE_SIGMA_Q = 0.15
+_SUB = 12  # 5-minute rows per hour (recompute error bound)
+_SUB_MIN = 60.0 / _SUB
 # (heating thresholds: see the note in rtm_core.estimate)
 
 
@@ -68,16 +94,194 @@ def interpolate_steps(
     return out
 
 
+def ineffective_mask(ring: FineRing) -> list[bool]:
+    """Reported heating that delivers no heat (boiler idle, heating season not started
+    while the thermostat calls for heat): the reported effort is not the heat delivered.
+
+    Every stretch of ``INEFFECTIVE_ROWS`` (3 h) inside a heating run
+    (:func:`rtm_core.episodes.heat_runs`: effort > 0.5, pauses up to 15 min bridged) that
+    starts at least
+    ``INEFFECTIVE_BELOW_K`` (1.5 K) below the setpoint (rows without a setpoint: any) is a
+    full-power climb; its rise is compared with the room's own climbs: a stretch rising
+    less than ``INEFFECTIVE_SHARE`` (40 %) of the median over the runs of each run's best
+    stretch is marked (per run, so that two days of boiler off — one long run — do not
+    outweigh the daily climbs; a room warmed only by the weather rises too, but far slower
+    than its heated climbs). A stretch starting in the first 3 h of a run is marked only
+    when the stretch 3 h later is weak too (a floor rises little while its slab warms).
+    A room whose climbs are all slow (floor heating) is not affected; a ring holding only
+    climbs without heat cannot tell them apart (nothing marked).
+
+    A room at full heat that settles below its setpoint (an undersized emitter in hard
+    frost) is marked too. On ``radiator_room(a=1.6, outdoor_mean=0, front_amp=8)``, 21
+    days, 42 % of the heating rows go and the fit stays within 1 % (a 1.587 vs 1.6,
+    b 0.1002 vs 0.1). Those rows are the ones nearest the steady state, so a bias is
+    possible where they carry what the rest lacks; it was not observed. The marks are
+    not restricted to flat or falling stretches, because a room without heat still
+    rises with the weather and its gains. Restricted to rises ≤ 0.2 K / 3 h,
+    ``radiator_room`` with 3 days of boiler off fits a 2.06 against 4.0 (unrestricted:
+    3.93), and ``trv_room`` with 2 × 2 days off fits a 2.10 against 3.0 (2.85)."""
+    n = len(ring)
+    mask = [False] * n
+    ind = ring.indoor
+    sp = ring.setpoint if len(ring.setpoint) == n else [None] * n
+    span = INEFFECTIVE_ROWS
+    stretches: list[tuple[int, float, int]] = []
+    run_best: list[float] = []
+    for k, j in heat_runs(ring):
+        best = None
+        for i in range(k, j - span + 2):
+            t0 = ind[i]
+            if t0 is None or (sp[i] is not None and t0 > sp[i] - INEFFECTIVE_BELOW_K):
+                continue
+            seg = [t for t in ind[i : i + span] if t is not None]
+            rise = max(seg) - t0
+            stretches.append((i, rise, k))
+            best = rise if best is None else max(best, rise)
+        if best is not None:
+            run_best.append(best)
+    if not stretches:
+        return mask
+    run_best.sort()
+    ref = run_best[len(run_best) // 2]
+    cut = INEFFECTIVE_SHARE * ref
+    weak = {i for i, rise, _ in stretches if rise < cut}
+    for i, _rise, k in stretches:
+        # a stretch starting in the first 3 h of a run may be the emitter's lag (a floor
+        # rises little in its first hours): marked only when the stretch 3 h later is weak
+        # too
+        if i in weak and (i >= k + span or i + span in weak):
+            for r in range(i, i + span):
+                mask[r] = True
+    return mask
+
+
+def band_throttles(ring: FineRing, band: list[bool], dead: list[bool]) -> bool:
+    """Whether the room's heating really slows down in the setpoint band (a valve that
+    throttles) or keeps its pace up to the setpoint (an on/off thermostat whose heat is
+    the full heat, e.g. an undersized radiator whose whole climb lies in the band).
+
+    Compares the mean rise per hour of the reported-full-heat rows (effort ≥ 0.99) inside
+    the band (``band``) with the one outside it (rows of ``dead`` heating runs, window
+    openings, glitches and excluded rows left out):
+    a band rate below ``BAND_RATE_SHARE`` (60 %) of the outside rate, or too few rows of
+    either (``BAND_MIN_ROWS``), keeps the band rule."""
+    n = len(ring)
+    max_rows = int(round(MAX_INTERP_HOURS * 60.0 / ring.step_minutes))
+    t = _as_float(interpolate_steps(ring.indoor, ring.excluded, max_rows, GLITCH_JUMP_K), n)
+    t[np.asarray(glitch_mask(ring.indoor), dtype=bool)] = np.nan
+    eff = nan_array(ring.effort)
+    on = np.nan_to_num(eff) >= FULL_EFFORT_ON
+    rise = np.r_[t[1:] - t[:-1], np.nan]
+    ok = on & np.isfinite(rise) & ~np.asarray(dead, dtype=bool)
+    ok &= ~np.asarray(ring.window, dtype=bool) & ~np.asarray(ring.excluded, dtype=bool)
+    inside = ok & np.asarray(band, dtype=bool)
+    outside = ok & ~np.asarray(band, dtype=bool)
+    if inside.sum() < BAND_MIN_ROWS or outside.sum() < BAND_MIN_ROWS:
+        return True
+    rate_in, rate_out = float(rise[inside].mean()), float(rise[outside].mean())
+    return rate_out <= 0 or rate_in < BAND_RATE_SHARE * rate_out
+
+
 def throttle_mask(ring: FineRing) -> list[bool]:
-    """True where the ring's reported effort is dropped by :func:`learning_effort`.
+    """True where the ring's reported effort is not the heat delivered: rows dropped by
+    :func:`learning_effort` (valve throttling near the setpoint), unless the room's climbs
+    keep their pace in that band (:func:`band_throttles`), and heating runs without
+    effect (:func:`ineffective_mask`).
 
     Only rows that *have* an effort count (a missing effort is "unknown", not throttling).
-    Regulation plateaus are not included: this is the valve-throttling criterion alone.
+    Regulation plateaus are not included.
     """
     learned = learning_effort(ring)
-    return [
+    dead = ineffective_mask(ring)
+    band = [
         raw is not None and kept is None for raw, kept in zip(ring.effort, learned, strict=True)
     ]
+    if not band_throttles(ring, band, dead):
+        band = [False] * len(band)
+    return [
+        raw is not None and (b or off) for raw, b, off in zip(ring.effort, band, dead, strict=True)
+    ]
+
+
+def archive_window_mask(cols: dict[str, np.ndarray]) -> np.ndarray:
+    """Archive hours with a suspected (unflagged) window opening, for the fit's copy of
+    the archive columns (the archive keeps the sensor flags only).
+
+    The hour's drop is its fall ``t_start − t_end``, or twice its dip below both ends
+    ``min(t_start, t_end) − t_mean`` (an opening that recovered within the hour),
+    whichever is larger. Like :func:`window_drop_mask`, an hour is marked when its drop
+    exceeds ``DROP_K`` (0.6 K) and ``DROP_REL`` (1.5) × the room's own 99th-percentile
+    hourly drop; the hours that start within ``ARCHIVE_DROP_HOLD_H`` (2) hours after it
+    are marked too (by timestamp: a gap in the archive ends the hold). With fewer than
+    ``ARCHIVE_DROP_MIN_HOURS`` hours that have a drop value, nothing is marked."""
+    n = len(cols.get("ts", ()))
+    mark = np.zeros(n, dtype=bool)
+    if n == 0:
+        return mark
+    ts = np.asarray(cols["ts"], dtype=float)
+    t0 = np.asarray(cols["t_start"], dtype=float)
+    t1 = np.asarray(cols["t_end"], dtype=float)
+    tm = np.asarray(cols["t_mean"], dtype=float)
+    drop = np.maximum(t0 - t1, 2.0 * (np.minimum(t0, t1) - tm))
+    fin = drop[np.isfinite(drop)]
+    if fin.size < ARCHIVE_DROP_MIN_HOURS:
+        return mark
+    cut = max(DROP_K, DROP_REL * float(np.percentile(fin, 99)))
+    hit = np.flatnonzero(np.isfinite(drop) & (drop > cut))
+    hold = ARCHIVE_DROP_HOLD_H * 3600.0 + 1.0
+    for i in hit:
+        j = int(np.searchsorted(ts, ts[i] + hold, "left"))
+        mark[i:j] = True
+    return mark
+
+
+def window_drop_mask(ring: FineRing) -> list[bool]:
+    """Suspected window openings that nobody flagged: the room falls within ``DROP_ROWS``
+    rows (15 min) by at least ``DROP_K`` (0.6 K, 2.4 K/h) and by more than
+    ``DROP_REL`` (1.5) × the room's own 99th-percentile 15-minute fall (a leaky room
+    cools that fast through its envelope after every heat-up); the rows from the fall
+    until ``DROP_HOLD_ROWS`` (2 h) after its lowest point are marked (the walls cooled
+    less than the air: the recovery is not the room's dynamics either). Glitches (an
+    isolated jump that reverts, :func:`glitch_mask`) are left out. A minimal guard until
+    the open-window detector of spec §3.5."""
+    n = len(ring)
+    mask = [False] * n
+    glitch = glitch_mask(ring.indoor)
+    ind = [None if g else v for v, g in zip(ring.indoor, glitch, strict=True)]
+    t = nan_array(ind)
+    if n <= DROP_ROWS:
+        return mask
+    falls = t[:-DROP_ROWS] - t[DROP_ROWS:]
+    falls = falls[np.isfinite(falls)]
+    cut = DROP_K
+    if falls.size:
+        cut = max(DROP_K, DROP_REL * float(np.percentile(falls, 99)))
+    k = 0
+    while k < n:
+        t0 = ind[k]
+        if t0 is None:
+            k += 1
+            continue
+        fall = None
+        for j in range(k + 1, min(n, k + DROP_ROWS + 1)):
+            v = ind[j]
+            if v is not None and t0 - v >= cut:
+                fall = j
+                break
+        if fall is None:
+            k += 1
+            continue
+        low, low_t = fall, ind[fall]
+        j = fall + 1
+        while j < n and (v := ind[j]) is not None and low_t is not None and v <= low_t + 0.05:
+            if v < low_t:
+                low, low_t = j, v
+            j += 1
+        stop = min(n, low + DROP_HOLD_ROWS + 1)
+        for i in range(k, stop):
+            mask[i] = True
+        k = stop
+    return mask
 
 
 def glitch_mask(
@@ -124,6 +328,10 @@ class Windows(NamedTuple):
     - ``throttled``: True where the reported heat is not the delivered heat (valve
       throttling). Such windows count for the heating-contrast check (the heat *signal*
       is what the check is about) but are never fitted. ``None`` = no window throttled.
+    - ``recomputed``: True for archive hours whose ``q`` was recomputed from ``u_mean``
+      (:func:`windows_from_archive`; an hour with its stored ``q_mean`` and every ring
+      window is False); ``None`` = none. The neighbour exchange ``k_n`` is fitted on the
+      windows that are not recomputed only (:func:`rtm_core.estimate.fit_zone`).
 
     ``Inb`` / ``Isun`` are NaN where the neighbour mean / solar index is unknown: such a
     window is only dropped when the fit uses that term.
@@ -139,6 +347,7 @@ class Windows(NamedTuple):
     w: np.ndarray
     ts: np.ndarray
     throttled: np.ndarray | None = None
+    recomputed: np.ndarray | None = None
 
 
 class RingPrep(NamedTuple):
@@ -289,6 +498,35 @@ def archive_weights(ts: np.ndarray, valid_min: np.ndarray) -> np.ndarray:
     return decay * np.clip(np.asarray(valid_min, dtype=float) / 60.0, 0.0, 1.0)
 
 
+def recompute_error(full_u: np.ndarray, tau_h_min: float, d_min: float) -> np.ndarray:
+    """Bound on the error of the hour mean of ``q`` recomputed from hourly ``u`` means
+    (consecutive-hour grid, NaN = unknown).
+
+    Only the hour means of ``u`` are known, not when inside the hour the heat was on. The
+    bound is the spread of the hour mean of ``q`` between the two extreme placements:
+    every hour's ``u`` delivered as one block at the start of the hour (``[0, u]``) or
+    at its end (``[1 − u, 1]``), each run through the emitter lag ``(τ_h, d)`` on the
+    5-minute grid (:func:`rtm_core.lag.lowpass`). 0 where ``u`` is 0 or 1 over every
+    hour that reaches the hour through the lag; NaN where the state is unknown.
+    """
+    u = np.asarray(full_u, dtype=float)
+    n = len(u)
+    if n == 0:
+        return np.empty(0)
+    lo = np.arange(_SUB) / _SUB
+    p = u[:, None]
+    early = np.clip((p - lo) * _SUB, 0.0, 1.0)  # on during [0, u]
+    late = np.clip((lo + 1.0 / _SUB - (1.0 - p)) * _SUB, 0.0, 1.0)  # on during [1 − u, 1]
+    d_rows = int(round(float(d_min) / _SUB_MIN))
+    q = [
+        lowpass(np.where(np.isfinite(p), x, np.nan).reshape(-1), tau_h_min, d_rows, _SUB_MIN)
+        .reshape(n, _SUB)
+        .mean(axis=1)
+        for x in (early, late)
+    ]
+    return np.abs(q[0] - q[1])
+
+
 def windows_from_archive(
     cols: dict[str, np.ndarray],
     out: np.ndarray | None = None,
@@ -297,6 +535,7 @@ def windows_from_archive(
     tau_h_min: float | None = None,
     d_min: float = 0.0,
     switch_weight: float = SWITCH_WEIGHT,
+    sigma_q: float = RECOMPUTE_SIGMA_Q,
 ) -> Windows:
     """One window per archive hour (``H`` = 1 h, ``y = t_end − t_start``).
 
@@ -314,7 +553,13 @@ def windows_from_archive(
     of the hour; a missing hour is unknown heat and taints the next 3·τ_h — on a gappy
     archive a slow emitter pays for it: with τ_h 360 min every missing hour costs the 18
     hours after it). Recomputing
-    takes ``u`` constant inside the hour: on the synthetic radiator ``a`` +3–6 %.
+    takes ``u`` constant inside the hour: on the synthetic radiator ``a`` +3–6 %. Where
+    ``u`` changes between the hours a recomputed hour depends on, the switch time inside
+    the hour is unknown and that error follows the heating schedule, which ``k_n`` and
+    ``c`` absorb (``k_n`` ≈ 2× on the coupled synthetic room with ``d`` = 20 min). Each
+    recomputed hour is weighted by ``1 / (1 + (err / σ_q)²)``, ``err`` the bound of
+    :func:`recompute_error` at the lag asked for and ``σ_q`` = ``sigma_q``
+    (:data:`RECOMPUTE_SIGMA_Q`; ``inf`` = no error weighting).
 
     Rows flagged ``F_EXCLUDED`` / ``F_WINDOW`` / ``F_GLITCH``, rows with no valid minutes
     and rows missing ``t_start`` / ``t_end`` / ``t_mean`` / outdoor / ``q`` are dropped;
@@ -322,6 +567,11 @@ def windows_from_archive(
     neighbour mean or sun index stays NaN. Hour rows carry no switch timing: an hour whose
     ``u_mean`` is strictly between 0.05 and 0.95 is taken to contain a switch and gets
     ``switch_weight`` (×0.2), like a ring window with a switch.
+
+    ``archive`` is True for hours whose ``q`` is not the stored one at the asked lag
+    (recomputed, or no lag asked for): ``k_n`` is fitted without them (stage 1 of
+    :func:`rtm_core.estimate.fit_zone`). An hour rolled up with the asked lag has the
+    exact 5-minute ``q`` and joins stage 1 like a ring window.
     """
     ts = np.asarray(cols["ts"])
     if out is None:
@@ -332,16 +582,21 @@ def windows_from_archive(
     weights = np.asarray(weights, dtype=float)
     u = np.asarray(cols["u_mean"], dtype=float)
     qm = np.asarray(cols["q_mean"], dtype=float)
+    recomputed = np.ones(len(ts), dtype=bool)  # q of the hour not known at the asked lag
     if tau_h_min is not None and len(ts):
         n = len(ts)
         q_tau = np.asarray(cols.get("q_tau_min", np.full(n, np.nan)), dtype=float)
         q_d = np.asarray(cols.get("q_d_min", np.full(n, np.nan)), dtype=float)
         same = (q_tau == float(tau_h_min)) & (q_d == float(d_min))  # NaN: unknown lag
+        recomputed = ~same
         if not same.all():
             pos = ((ts - ts.min()) // HOUR_S).astype(np.int64)
             full = np.full(int(pos.max()) + 1, np.nan)
             full[pos] = u
             qm = np.where(same, qm, hourly_state(full, tau_h_min, d_min)[pos])
+            err = recompute_error(full, tau_h_min, d_min)[pos]
+            w_err = 1.0 / (1.0 + (err / sigma_q) ** 2)  # NaN: unknown state
+            weights = np.where(same, weights, weights * np.nan_to_num(w_err))
     lo, hi = SWITCH_HOUR_U
     weights = np.where((u > lo) & (u < hi), weights * switch_weight, weights)
     t0, t1, tm = cols["t_start"], cols["t_end"], cols["t_mean"]
@@ -367,22 +622,29 @@ def windows_from_archive(
         w=weights[keep],
         ts=ts[keep].astype(float),
         throttled=(cols["flags"][keep] & F_THROTTLE) != 0,
+        recomputed=recomputed[keep],
     )
 
 
 def concat_windows(*parts: Windows) -> Windows:
     """Windows of several sources (archive hours, ring windows) in one set, in order.
 
-    A part without ``throttled`` counts as not throttled.
+    A part without ``throttled`` counts as not throttled, one without ``archive`` as ring
+    windows.
     """
-    fields = [f for f in Windows._fields if f != "throttled"]
+    fields = [f for f in Windows._fields if f not in ("throttled", "recomputed")]
     cols = {
         f: np.concatenate([np.asarray(getattr(p, f), dtype=float) for p in parts]) for f in fields
     }
-    thr = np.concatenate(
-        [
-            np.zeros(len(p.y), dtype=bool) if p.throttled is None else np.asarray(p.throttled, bool)
-            for p in parts
-        ]
-    )
-    return Windows(**cols, throttled=thr)
+
+    def flags(name: str) -> np.ndarray:
+        return np.concatenate(
+            [
+                np.zeros(len(p.y), dtype=bool)
+                if getattr(p, name) is None
+                else np.asarray(getattr(p, name), bool)
+                for p in parts
+            ]
+        )
+
+    return Windows(**cols, throttled=flags("throttled"), recomputed=flags("recomputed"))

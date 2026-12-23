@@ -59,6 +59,8 @@ class ZoneParams(NamedTuple):
     their data is missing (e.g. ``"neighbor"`` after the neighbour sensor died), and
     ``selection`` = ``(term, gain)`` per candidate term, the relative blocked-CV error
     improvement it brought the last time it was tried (kept when ≥ 3 %).
+    ``neighbor_ring_short`` tells why ``"neighbor"`` is in ``dropped_inputs`` when the
+    sensor works: the fine ring is too short to fit ``k_n`` (not a lost sensor).
     """
 
     a: float
@@ -75,3 +77,32 @@ class ZoneParams(NamedTuple):
     n_windows: int = 0
     dropped_inputs: tuple[str, ...] = ()
     selection: tuple[tuple[str, float], ...] = ()
+    neighbor_ring_short: bool = False
+
+
+class HouseParams(NamedTuple):
+    """Companion node of the rest of the house (spec §3.1), per hour::
+
+        dT_nb/dt = a_h·q_h − b_h·(T_nb − T_out) − k_z·(T_nb − T) + c_h
+
+    ``T_nb`` = the zone's neighbour mean, ``q_h`` = the lagged heat signal of the sibling
+    zones (:mod:`rtm_core.simulate`: this zone's ``q`` under the ``together`` scenario, 0
+    under ``alone``). ``enabled`` = the node beats frozen neighbours on held-out data;
+    ``horizons_ok`` = horizons (h) where it does. Fitted from Task 6.2 on; the simulator
+    already takes it.
+    """
+
+    a_h: float
+    b_h: float
+    k_z: float
+    c_h: float
+    enabled: bool
+    horizons_ok: tuple[int, ...] = ()
+
+
+class Plan(NamedTuple):
+    """Heating plan of a forward simulation: ``u`` (0..1) from ``start_min`` minutes from
+    now on, 0 before. A start inside a 5-minute step heats that step in part."""
+
+    start_min: float
+    u: float = 1.0

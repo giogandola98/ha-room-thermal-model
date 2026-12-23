@@ -111,9 +111,6 @@ SAMPLE_DEBOUNCE_S: Final = 60  # at most one state-change sample per entity per 
 FORECAST_CACHE_MINUTES: Final = 30
 FORECAST_TYPES: Final = ("hourly", "twice_daily", "daily")
 FALLBACK_EFFORT_MARGIN_K: Final = 0.2  # no hvac_action: heating when target > current + this
-LEAD_MAX_ITERATIONS: Final = 10  # fixed-point iterations of the preheat lead time
-LEAD_TOLERANCE_MINUTES: Final = 0.5  # lead time convergence threshold
-UNREACHABLE_MARGIN_K: Final = 0.5  # unreachable target: aim this far below the maximum
 PREHEAT_HOLD_MINUTES: Final = 30  # latch released when the arrival moves this much later
 ARRIVAL_MISSING_UPDATES: Final = 2  # latch released after more updates without an arrival
 

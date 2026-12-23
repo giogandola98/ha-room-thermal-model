@@ -24,6 +24,10 @@ exactly minute by minute::
 - optional TPI/PWM thermostat (``tpi_period_minutes`` > 0): every period it switches on
   for ``duty·period`` minutes, ``duty = clip((setpoint − T) / tpi_band_k, 0, 1)``, and
   reports exactly that on/off state;
+- optional weather compensation (``cold_gain`` = ``a1``): the heating rate is
+  ``a + a1·(20 − T_out)``;
+- :func:`seasonal_archive`: a year of *hourly* archive rows generated directly (annual
+  outdoor cycle), for tests that need the seasonal contrast a short run does not have;
 - optional effort events (``effort_events``): an extra sample (effort only) at every minute
   the reported effort changes between regular samples, like Home Assistant recording a
   state change with its own timestamp;
@@ -46,6 +50,8 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+
+import numpy as np
 
 from .base import Sample, ThermalParameters
 from .sun import elevation_deg
@@ -92,6 +98,7 @@ class RoomSpec:
     effort_events: bool = False  # extra effort-only samples at every reported switch
     sun_index: bool = False  # produce the per-minute solar index (SyntheticRun.sun)
     solar_gain: float = 0.0  # K/h per unit of the solar index (needs sun_index)
+    cold_gain: float = 0.0  # a1: heating rate a + a1·(20 − T_out) (weather compensation)
     seed: int = 1
 
     @property
@@ -411,11 +418,12 @@ def generate(
         if spec.emitter_tau_minutes > 0:
             emitter += em_alpha * (u_del - emitter)
             u_del = emitter
+        a_eff = spec.a + spec.cold_gain * (20.0 - tout) if spec.cold_gain else spec.a
         if spec.k_n > 0 and tnb is not None:
-            teq = (spec.b * tout + spec.k_n * tnb + spec.a * u_del + gain) / (spec.b + spec.k_n)
+            teq = (spec.b * tout + spec.k_n * tnb + a_eff * u_del + gain) / (spec.b + spec.k_n)
             temp = teq + (temp - teq) * decay_n
         else:
-            teq = tout + (spec.a * u_del + gain) / spec.b
+            teq = tout + (a_eff * u_del + gain) / spec.b
             temp = teq + (temp - teq) * decay
         if m in window_at:
             win_left, drop = window_at[m]
@@ -654,3 +662,90 @@ ROOMS: dict[str, Callable[..., RoomSpec]] = {
     "slow_radiator": slow_radiator_room,
     "trv_cycling": trv_cycling_room,
 }
+
+
+def seasonal_archive(
+    spec: RoomSpec,
+    days: int = 365,
+    end_ts: int = 1_735_689_600,
+    *,
+    out_mean: float = 8.0,
+    out_amp: float = 10.0,
+    step_minutes: int = 5,
+) -> dict[str, np.ndarray]:
+    """Hourly archive columns (as :meth:`rtm_core.archive.HourlyArchive.columns`) of
+    ``days`` days of ``spec``'s room ending at ``end_ts`` (UTC epoch s, hour-aligned),
+    simulated on a ``step_minutes`` grid and rolled up to hours.
+
+    Outdoor: ``out_mean − out_amp·cos(2π·(day − 20)/365)`` (coldest around 20 January
+    when the archive ends on 1 January) + the spec's daily sinusoid (minimum at 03:00) +
+    smooth weather fronts (``front_amp``). The room follows the same physics as
+    :func:`generate` (on/off thermostat with hysteresis on the weekday comfort schedule,
+    dead time, emitter lag, ``a + cold_gain·(20 − T_out)``, ``b``, ``c``; no neighbour,
+    sun, windows or gaps), readings with the spec's noise and quantum. ``q_mean`` is the
+    hour mean of ``u`` with an unknown lag (``q_tau_min`` NaN): windows recompute it.
+    """
+    rng = np.random.default_rng(spec.seed * 104729 + 3)
+    step = int(step_minutes)
+    per_h = 60 // step
+    n_h = int(days) * 24
+    n = n_h * per_h
+    t_min = np.arange(n) * float(step)
+    start_ts = int(end_ts) - n_h * 3600
+    day = (start_ts / 86400.0 + t_min / 1440.0) % 365.0
+    hour = ((start_ts % 86400) / 3600.0 + t_min / 60.0) % 24.0
+    knots = rng.uniform(-spec.front_amp, spec.front_amp, int(days) // 3 + 3)
+    fronts = np.interp(t_min / 1440.0, np.arange(len(knots)) * 3.0, knots)
+    out = (
+        out_mean
+        - out_amp * np.cos(2.0 * np.pi * (day - 20.0) / 365.0)
+        + spec.outdoor_daily_amp * np.sin(2.0 * np.pi * (hour - 9.0) / 24.0)
+        + 0.5 * fronts
+    )
+    comfort = np.zeros(n, dtype=bool)
+    for lo, hi in spec.weekday_comfort:
+        comfort |= (hour >= lo) & (hour < hi)
+    sp = np.where(comfort, spec.comfort_c, spec.eco_c)
+    d_steps = int(round(spec.dead_time_minutes / step))
+    em_alpha = (
+        1.0 - math.exp(-step / spec.emitter_tau_minutes) if spec.emitter_tau_minutes > 0 else 1.0
+    )
+    decay = math.exp(-spec.b * step / 60.0)
+    temp = float(spec.eco_c)
+    heating = False
+    emitter = 0.0
+    u = np.zeros(n)
+    T = np.empty(n + 1)
+    T[0] = temp
+    for k in range(n):
+        if temp < sp[k] - spec.hysteresis_k:
+            heating = True
+        elif temp > sp[k] + spec.hysteresis_k:
+            heating = False
+        u[k] = 1.0 if heating else 0.0
+        u_del = u[k - d_steps] if k >= d_steps else 0.0
+        emitter += em_alpha * (u_del - emitter)
+        a_eff = spec.a + spec.cold_gain * (20.0 - out[k])
+        teq = out[k] + (a_eff * emitter + spec.c) / spec.b
+        temp = teq + (temp - teq) * decay
+        T[k + 1] = temp
+    q = spec.quantum
+    meas = np.round((T + rng.normal(0.0, spec.noise_sigma, n + 1)) / q) * q
+    hrs = meas[: n + 1 : per_h]
+    return {
+        "ts": start_ts + np.arange(n_h, dtype=np.int64) * 3600,
+        "t_start": hrs[:-1].copy(),
+        "t_end": hrs[1:].copy(),
+        "t_mean": meas[:n].reshape(n_h, per_h).mean(axis=1),
+        "out_sensor": out.reshape(n_h, per_h).mean(axis=1),
+        "out_weather": out.reshape(n_h, per_h).mean(axis=1),
+        "nb_mean": np.full(n_h, np.nan),
+        "u_mean": u.reshape(n_h, per_h).mean(axis=1),
+        "q_mean": u.reshape(n_h, per_h).mean(axis=1),
+        "q_tau_min": np.full(n_h, np.nan),
+        "q_d_min": np.full(n_h, np.nan),
+        "sun": np.full(n_h, np.nan),
+        "setpoint": sp.reshape(n_h, per_h).mean(axis=1),
+        "valid_min": np.full(n_h, 60, dtype=np.int64),
+        "flags": np.zeros(n_h, dtype=np.int64),
+    }
