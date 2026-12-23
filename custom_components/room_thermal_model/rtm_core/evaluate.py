@@ -18,7 +18,7 @@ import numpy as np
 from .base import ForecastPoint, ModelConfig, Sample, ThermalModel
 from .episodes import (  # noqa: F401  (re-exported: the one heat-up rule)
     EFFORT_ON,
-    MAX_PAUSE_ROWS,
+    MERGE_PAUSE_MINUTES,
     MIN_IDLE_ROWS,
     MIN_RISE_K,
     TARGET_MARGIN_K,

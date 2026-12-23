@@ -19,7 +19,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .episodes import learning_effort, merged_runs
+from .episodes import heat_runs, learning_effort
 from .lag import hourly_state, lowpass
 from .ring import FineRing
 from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
@@ -98,8 +98,9 @@ def ineffective_mask(ring: FineRing) -> list[bool]:
     """Reported heating that delivers no heat (boiler idle, heating season not started
     while the thermostat calls for heat): the reported effort is not the heat delivered.
 
-    Every stretch of ``INEFFECTIVE_ROWS`` (3 h) inside a heating run (effort > 0.5,
-    pauses of known idle rows up to 15 min merged) that starts at least
+    Every stretch of ``INEFFECTIVE_ROWS`` (3 h) inside a heating run
+    (:func:`rtm_core.episodes.heat_runs`: effort > 0.5, pauses up to 15 min bridged) that
+    starts at least
     ``INEFFECTIVE_BELOW_K`` (1.5 K) below the setpoint (rows without a setpoint: any) is a
     full-power climb; its rise is compared with the room's own climbs: a stretch rising
     less than ``INEFFECTIVE_SHARE`` (40 %) of the median over the runs of each run's best
@@ -126,7 +127,7 @@ def ineffective_mask(ring: FineRing) -> list[bool]:
     span = INEFFECTIVE_ROWS
     stretches: list[tuple[int, float, int]] = []
     run_best: list[float] = []
-    for k, j in merged_runs(ring):
+    for k, j in heat_runs(ring):
         best = None
         for i in range(k, j - span + 2):
             t0 = ind[i]

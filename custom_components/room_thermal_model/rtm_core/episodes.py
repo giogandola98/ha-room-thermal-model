@@ -20,9 +20,11 @@ looks like "heating with no effect".
   would miss the throttled eco part. Without a setpoint the detection falls back to
   ``APPROACH_BAND_K`` of the run's top (old history). A real effort sensor (valve
   opening, fractional values) measures the throttling and is kept as is.
-- :func:`detect_heatups` / :func:`heatup_episodes`: the real heat-ups of a ring and their
-  episode-log entries (heating runs with pauses up to ``MERGE_PAUSE_MINUTES`` are one
-  heat-up). Heating runs without effect are :func:`rtm_core.features.ineffective_mask`'s.
+- :func:`heat_runs`: the one heating-run rule (effort > 0.5, pauses up to
+  ``MERGE_PAUSE_MINUTES`` between heating rows bridged, idle or unknown), used by
+  :func:`detect_heatups` / :func:`heatup_episodes` (the real heat-ups of a ring and their
+  episode-log entries) and by :func:`rtm_core.features.ineffective_mask` (heating runs
+  without effect).
 """
 
 from __future__ import annotations
@@ -34,10 +36,7 @@ from typing import Any, NamedTuple
 
 from .ring import FineRing, Grid
 
-ON_EFFORT = 0.5
-PLATEAU_TOLERANCE_K = 0.1
-MIN_EPISODE_RISE_K = 0.3
-MIN_EPISODE_MINUTES = 30.0
+EFFORT_ON = 0.5  # effort above this counts as heating
 # thermostatic valve proportional band (typically 0.5-1 K): reported on/off heating within
 # this distance of the run's top temperature may be throttled and is not learnt from
 APPROACH_BAND_K = 0.7
@@ -45,16 +44,12 @@ APPROACH_BAND_K = 0.7
 # a room within this distance below its current setpoint while "heating" is a throttling
 # valve, so its effort is unknown
 SETPOINT_BAND_K = 0.6
-# without a setpoint the episode climb ends this far below the run's top: a wider band
-# (``APPROACH_BAND_K``) would discard every heat-up smaller than ~1 K
-EPISODE_TOP_BAND_K = 0.3
-MERGE_PAUSE_MINUTES = 15.0  # pauses up to this long inside a heat-up are one episode
-MIN_DUTY = 0.3
+MERGE_PAUSE_MINUTES = 15.0  # pauses up to this long inside a heating run are bridged
 FULL_EFFORT = 0.99
 ON_OFF_FULL_SHARE = 0.5  # share of heating rows at full effort for on/off reporting
 
 
-def heating_runs(grid: Grid, on_effort: float = ON_EFFORT) -> list[tuple[int, int]]:
+def heating_runs(grid: Grid, on_effort: float = EFFORT_ON) -> list[tuple[int, int]]:
     """(first, last) row of every maximal run with effort > ``on_effort``."""
     eff = grid.effort
     n = len(eff)
@@ -73,26 +68,29 @@ def heating_runs(grid: Grid, on_effort: float = ON_EFFORT) -> list[tuple[int, in
     return runs
 
 
-def merged_runs(
-    grid: Grid, on_effort: float = ON_EFFORT, max_pause_minutes: float = MERGE_PAUSE_MINUTES
-) -> list[tuple[int, int]]:
-    """:func:`heating_runs` with runs separated by short known-idle pauses merged.
+def heat_runs(grid: Grid) -> list[tuple[int, int]]:
+    """(first, last) row of every heating run (effort > ``EFFORT_ON``): heating rows
+    separated by at most ``MERGE_PAUSE_MINUTES`` are one run, whether the rows between
+    are idle or unknown.
 
-    Only pauses whose rows all have a known effort are bridged (missing data is not a
-    pause).
-    """
-    max_rows = int(max_pause_minutes / grid.step_minutes + 1e-9)
+    An unknown effort between two heating rows is a dropout inside the run (a sensor or
+    recorder gap during a climb is still the climb: splitting there would cut one heat-up
+    in two, or a 3-h stretch without heat into stretches too short to test); unknown rows
+    at a run's edges are not heating, so they never extend a run. (The detector and the
+    no-heat rule used to differ: one bridged any short pause, the other only known-idle
+    ones.)"""
+    max_rows = int(MERGE_PAUSE_MINUTES / grid.step_minutes + 1e-9)
+    runs: list[list[int]] = []
     eff = grid.effort
-    out: list[tuple[int, int]] = []
-    for k, j in heating_runs(grid, on_effort):
-        if out:
-            k0, j0 = out[-1]
-            gap = range(j0 + 1, k)
-            if len(gap) <= max_rows and all(eff[i] is not None for i in gap):
-                out[-1] = (k0, j)
-                continue
-        out.append((k, j))
-    return out
+    for k in range(len(eff)):
+        e = eff[k]
+        if e is None or e <= EFFORT_ON:
+            continue
+        if runs and k - runs[-1][1] - 1 <= max_rows:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    return [(a, b) for a, b in runs]
 
 
 def on_off_effort(effort: list[float | None]) -> bool:
@@ -121,13 +119,11 @@ def _setpoint_column(grid: Grid) -> list[float | None]:
 
 def learning_effort(
     grid: Grid,
-    regulation: list[bool] | None = None,
     band_k: float = APPROACH_BAND_K,
     setpoint_band_k: float = SETPOINT_BAND_K,
 ) -> list[float | None]:
     """Effort to learn from, None where the reported effort is not the heat delivered.
 
-    - ``regulation`` rows (caller-supplied, e.g. regulation plateaus);
     - with on/off effort, every reported-heating row (any effort > 0, so short blips too)
       that is throttling. A row with a *known* setpoint throttles when the room is within
       ``setpoint_band_k`` below that setpoint; a row without one falls back to ``band_k``
@@ -138,10 +134,6 @@ def learning_effort(
     ``k`` itself; an unknown (None) effort does exactly that for every dead-time candidate.
     """
     effort = list(grid.effort)
-    if regulation is not None:
-        for i, skip in enumerate(regulation):
-            if skip:
-                effort[i] = None
     if not on_off_effort(grid.effort):
         return effort
     ind = grid.indoor
@@ -301,9 +293,7 @@ class EpisodeLog:
 
 
 # ----- heat-up detector (spec §3.6) ---------------------------------------------------
-EFFORT_ON = 0.5  # effort above this counts as heating
 MIN_IDLE_ROWS = 12  # idle rows needed before a heat-up (1 h at 5 min)
-MAX_PAUSE_ROWS = 3  # heating pauses up to this long are merged into one heat-up
 MIN_RISE_K = 0.8  # the heat-up must lift the room at least this much
 TARGET_MARGIN_K = 0.3  # target = min(setpoint max, top) - margin
 TOP_LOOKAHEAD_ROWS = 6  # indoor keeps rising a little after the effort stops
@@ -323,19 +313,6 @@ def heating_row(ring: FineRing, k: int) -> bool:
     return e is not None and e > EFFORT_ON
 
 
-def _heat_runs(ring: FineRing) -> list[tuple[int, int]]:
-    """(first, last) heating rows of each run, pauses of <= MAX_PAUSE_ROWS merged."""
-    runs: list[list[int]] = []
-    for k in range(len(ring)):
-        if not heating_row(ring, k):
-            continue
-        if runs and k - runs[-1][1] - 1 <= MAX_PAUSE_ROWS:
-            runs[-1][1] = k
-        else:
-            runs.append([k, k])
-    return [(a, b) for a, b in runs]
-
-
 def detect_heatups(ring: FineRing) -> list[HeatUp]:
     """Real heat-ups with their reference target and the time taken to reach it (spec
     §3.6: off ≥ 1 h, rise ≥ 0.8 K, pauses ≤ 15 min merged; the episode log and the
@@ -350,7 +327,7 @@ def detect_heatups(ring: FineRing) -> list[HeatUp]:
     out: list[HeatUp] = []
     n = len(ring)
     prev_end = -1  # rows before the ring count as idle only as far as they exist
-    for first, last in _heat_runs(ring):
+    for first, last in heat_runs(ring):
         idle_before = first - prev_end - 1
         prev_end = last
         if idle_before < MIN_IDLE_ROWS or first == 0:

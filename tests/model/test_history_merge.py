@@ -9,7 +9,7 @@ import pytest
 
 from rtm_core import ModelConfig, ZoneModel
 from rtm_core import synthetic as syn
-from rtm_core.episodes import detect_heatups, heating_runs, merged_runs
+from rtm_core.episodes import detect_heatups, heat_runs, heating_runs
 from rtm_core.grid import Grid
 
 
@@ -35,7 +35,7 @@ def test_short_pauses_are_one_episode(pause_rows):
     indoor, effort = _paused_episode(pause_rows)
     g = _grid(indoor, effort)
     assert len(heating_runs(g)) == 2
-    assert len(merged_runs(g)) == 1
+    assert len(heat_runs(g)) == 1
     ups = detect_heatups(g)
     assert len(ups) == 1  # one heat-up across the pause
     assert ups[0].k0 == 12
@@ -44,7 +44,7 @@ def test_short_pauses_are_one_episode(pause_rows):
 def test_long_pause_splits_the_episode():
     indoor, effort = _paused_episode(6)  # 30 min
     g = _grid(indoor, effort)
-    assert len(merged_runs(g)) == 2
+    assert len(heat_runs(g)) == 2
 
 
 def test_small_rises_are_not_heat_ups():
@@ -104,3 +104,19 @@ def test_reset_parameters_keeps_data():
     assert model.parameters() is None
     assert len(model.ring) == rows
     assert model.fit_due(run.samples[-1].ts)
+
+
+def test_one_heat_run_rule_bridges_unknown_rows_only_inside_heating(monkeypatch):
+    """Phase 3 review M1: the heat-up detector and ineffective_mask use one merger,
+    :func:`heat_runs`: pauses up to 15 min between heating rows are bridged whether the
+    pause rows are idle or unknown (a dropout inside a climb is still the climb); unknown
+    rows at a run's edges are not heating."""
+    import rtm_core.features as features
+
+    effort = [0.0] * 12 + [1.0] * 8 + [None, None] + [1.0] * 8 + [None] * 3 + [0.0] * 20
+    g = _grid([18.0] * len(effort), effort)
+    assert heat_runs(g) == [(12, 29)]
+    calls = []
+    monkeypatch.setattr(features, "heat_runs", lambda grid: calls.append(1) or heat_runs(grid))
+    features.ineffective_mask(g)
+    assert calls
