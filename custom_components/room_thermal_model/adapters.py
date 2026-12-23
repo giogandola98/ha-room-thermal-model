@@ -96,6 +96,13 @@ class Adapter:
     def _climate(self, states: States) -> State | None:
         return states.get(self.inputs.climate) if self.inputs.climate else None
 
+    def state(self) -> dict[str, Any]:
+        """What the adapter learnt, to persist (``name`` + adapter-specific keys)."""
+        return {"name": self.name}
+
+    def restore(self, data: Any) -> None:
+        """Adopt a :meth:`state` of the same adapter (anything else is ignored)."""
+
 
 class ClimateAction(Adapter):
     """Climate reporting ``hvac_action``: heating = 1, idle/off = 0."""
@@ -180,6 +187,21 @@ class SourcePower(Adapter):
             old = self._order.popleft()
             del self._history[bisect_left(self._history, old)]
 
+    def state(self) -> dict[str, Any]:
+        """The power samples in arrival order (the oldest first)."""
+        return {"name": self.name, "power": [round(p, 3) for p in self._order]}
+
+    def restore(self, data: Any) -> None:
+        if not isinstance(data, dict) or data.get("name") != self.name:
+            return
+        raw = data.get("power")
+        if not isinstance(raw, list):
+            return
+        for value in raw[-POWER_HISTORY:]:
+            power = to_float(value)
+            if power is not None and power > 0:
+                self._record(power, None)
+
     def _normalised(self, power: float) -> float | None:
         """power / running p95; None while the history is shorter than MIN_POWER_SAMPLES."""
         if len(self._history) < MIN_POWER_SAMPLES:
@@ -237,3 +259,47 @@ def resolve_adapter(inputs: ZoneInputs, states: States) -> Adapter:
     if is_valid_state(state) and "hvac_action" not in attrs:
         return ClimateFallback(inputs)
     return ClimateAction(inputs)
+
+
+# adapters whose choice does not depend on the climate's attributes
+_STATIC_ADAPTERS = (Unheated, SourceOnly, SourcePower, DemandPercent)
+
+
+class AdapterCache:
+    """The zone's adapter, resolved once (ledger ruling for the Phase 5 wiring).
+
+    Until the climate entity has a valid state the choice is provisional (it cannot tell a
+    Versatile Thermostat from a plain one); at the first valid state it is resolved again
+    and then kept. An option change reloads the entry, so a new cache resolves afresh.
+    The cached instance keeps what it learns (SourcePower's power history); ``state``
+    restores it after a restart when the same adapter is chosen.
+    """
+
+    def __init__(self, inputs: ZoneInputs, state: Any = None) -> None:
+        self.inputs = inputs
+        self.adapter: Adapter | None = None
+        self._final = False
+        self._pending = state if isinstance(state, dict) else None
+
+    def get(self, states: States) -> Adapter:
+        """The adapter for these states (resolved while not final)."""
+        if self._final and self.adapter is not None:
+            return self.adapter
+        new = resolve_adapter(self.inputs, states)
+        climate = states.get(self.inputs.climate) if self.inputs.climate else None
+        self._final = isinstance(new, _STATIC_ADAPTERS) or is_valid_state(climate)
+        if self.adapter is None or type(new) is not type(self.adapter):
+            if self.adapter is not None:
+                new.restore(self.adapter.state())
+            if self._pending is not None:
+                new.restore(self._pending)
+            self.adapter = new
+        if self._final:
+            self._pending = None
+        return self.adapter
+
+    def state(self) -> dict[str, Any] | None:
+        """The state to persist (the restored one while no adapter was resolved)."""
+        if self.adapter is None:
+            return self._pending
+        return self.adapter.state()

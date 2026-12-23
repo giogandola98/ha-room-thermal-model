@@ -9,8 +9,12 @@ Only standard Home Assistant attributes are used:
 
 Rules:
 
+* the climate is optional (a zone has a room sensor, a climate or both);
 * indoor temperature: the room sensor when configured (no mixing: an unavailable room
   sensor gives no indoor value), else the climate ``current_temperature``;
+* heating effort in the live and history paths: the zone's heat-signal adapter
+  (:mod:`.adapters`, passed to :func:`build_sample`); the rules below are those of
+  :func:`heating_effort`, the fallback without an adapter. An unheated zone has 0;
 * heat source (optional): the boiler / heat pump really producing heat (on/off entity,
   or a numeric sensor such as the burner power: > 0 = on). The effort counts only while
   it is on: off → 0, unknown → not observed;
@@ -54,7 +58,7 @@ import math
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
@@ -77,14 +81,20 @@ from .const import (
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_EFFORT_SENSOR,
+    CONF_EMITTER_TYPE,
     CONF_HEAT_SOURCE,
     CONF_NEIGHBOR_SENSORS,
     CONF_OUTDOOR_MODE,
     CONF_OUTDOOR_SENSOR,
     CONF_ROOM_SENSOR,
+    CONF_SOURCE_POWER,
     CONF_WEATHER,
+    CONF_WINDOW_SENSORS,
     COOLING_ACTIONS,
+    DEFAULT_EMITTER_TYPE,
     DEFAULT_OUTDOOR_MODE,
+    EMITTER_TYPES,
+    EMITTER_UNHEATED,
     FALLBACK_EFFORT_MARGIN_K,
     HEATING_ACTIONS,
     NON_HEATING_ACTIONS,
@@ -94,6 +104,9 @@ from .const import (
 )
 from .rtm_core.base import Sample
 from .rtm_core.features import neighbor_mean
+
+if TYPE_CHECKING:
+    from .adapters import Adapter
 
 INVALID_STATES = frozenset({STATE_UNAVAILABLE, STATE_UNKNOWN, ""})
 ATTR_WEATHER_TEMPERATURE_UNIT = "temperature_unit"
@@ -170,9 +183,12 @@ def _age_limit(entity_id: str, max_age: timedelta, gaps: GapTracker | None) -> t
 
 @dataclass(frozen=True, slots=True)
 class ZoneInputs:
-    """Entity ids of one zone (from the config entry data)."""
+    """Entity ids of one zone (from the config entry data).
 
-    climate: str
+    ``climate`` is optional (spec §3.7): a zone needs a room sensor or a climate. The
+    indoor temperature comes from the room sensor, else the climate."""
+
+    climate: str | None = None
     room_sensor: str | None = None
     effort_sensor: str | None = None
     heat_source: str | None = None
@@ -183,25 +199,38 @@ class ZoneInputs:
     outdoor_mode: str = DEFAULT_OUTDOOR_MODE
     heat_source_power: str | None = None  # numeric power sensor of the heat source
     unheated: bool = False  # room without its own heat source (u ≡ 0)
+    emitter_type: str = DEFAULT_EMITTER_TYPE
+    window_sensors: tuple[str, ...] = ()  # stored for the window detection (Task 7.x)
 
     @classmethod
     def from_data(cls, data: Any) -> ZoneInputs:
         """Build from config entry data."""
-        neighbors = data.get(CONF_NEIGHBOR_SENSORS) or ()
-        if isinstance(neighbors, str):
-            neighbors = (neighbors,)
         mode = data.get(CONF_OUTDOOR_MODE) or DEFAULT_OUTDOOR_MODE
+        emitter = data.get(CONF_EMITTER_TYPE) or DEFAULT_EMITTER_TYPE
+        if emitter not in EMITTER_TYPES:
+            emitter = DEFAULT_EMITTER_TYPE
+        unheated = emitter == EMITTER_UNHEATED
         return cls(
-            climate=data[CONF_CLIMATE],
+            climate=data.get(CONF_CLIMATE) or None,
             room_sensor=data.get(CONF_ROOM_SENSOR) or None,
-            effort_sensor=data.get(CONF_EFFORT_SENSOR) or None,
-            heat_source=data.get(CONF_HEAT_SOURCE) or None,
+            # an unheated zone has no heat signal: its heating inputs are ignored
+            effort_sensor=None if unheated else data.get(CONF_EFFORT_SENSOR) or None,
+            heat_source=None if unheated else data.get(CONF_HEAT_SOURCE) or None,
             outdoor_sensor=data.get(CONF_OUTDOOR_SENSOR) or None,
             weather=data.get(CONF_WEATHER) or None,
             arrival_sensor=data.get(CONF_ARRIVAL_SENSOR) or None,
-            neighbor_sensors=tuple(dict.fromkeys(e for e in neighbors if e)),
+            neighbor_sensors=_entity_tuple(data.get(CONF_NEIGHBOR_SENSORS)),
             outdoor_mode=mode if mode in OUTDOOR_MODES else DEFAULT_OUTDOOR_MODE,
+            heat_source_power=None if unheated else data.get(CONF_SOURCE_POWER) or None,
+            unheated=unheated,
+            emitter_type=emitter,
+            window_sensors=_entity_tuple(data.get(CONF_WINDOW_SENSORS)),
         )
+
+    @property
+    def indoor_entity(self) -> str | None:
+        """The entity giving the indoor temperature."""
+        return self.room_sensor or self.climate
 
     @property
     def sample_entities(self) -> list[str]:
@@ -233,12 +262,29 @@ class ZoneInputs:
             if self.outdoor_mode == DEFAULT_OUTDOOR_MODE
             else [f"@outdoor_mode={self.outdoor_mode}"]
         )
+        if self.emitter_type != DEFAULT_EMITTER_TYPE:
+            # another emitter type has another lag grid and prior: the data stay, the
+            # parameters are refitted
+            extra.append(f"@emitter={self.emitter_type}")
         return sorted(self.sample_entities) + extra
 
     @property
     def all_entities(self) -> list[str]:
         """Every configured input entity."""
-        return [*self.sample_entities, *([self.arrival_sensor] if self.arrival_sensor else [])]
+        return [
+            *self.sample_entities,
+            *([self.arrival_sensor] if self.arrival_sensor else []),
+            *self.window_sensors,
+        ]
+
+
+def _entity_tuple(value: Any) -> tuple[str, ...]:
+    """A list of entity ids (or a single one) as a tuple without duplicates."""
+    if not value:
+        return ()
+    if isinstance(value, str):
+        value = (value,)
+    return tuple(dict.fromkeys(e for e in value if isinstance(e, str) and e))
 
 
 def to_float(value: Any) -> float | None:
@@ -397,7 +443,9 @@ def indoor_temperature(
 ) -> float | None:
     """Indoor temperature in °C (None when its state is older than its age limit at ``ts``:
     the learnt reporting interval when ``gaps`` knows it, never above ``max_age``)."""
-    entity = inputs.room_sensor or inputs.climate
+    entity = inputs.indoor_entity
+    if entity is None:
+        return None
     state = states.get(entity)
     if ts is not None and max_age is not None:
         age = state_age(state, ts)
@@ -483,7 +531,7 @@ def _room_effort(
         value = effort_from_sensor(states.get(inputs.effort_sensor))
         if value is not None:
             return value
-    return effort_from_climate(states.get(inputs.climate), system_unit)
+    return effort_from_climate(states.get(inputs.climate) if inputs.climate else None, system_unit)
 
 
 def build_sample(
@@ -494,15 +542,26 @@ def build_sample(
     max_age: timedelta | None = None,
     gaps: GapTracker | None = None,
     neighbor_offsets: dict[str, float] | None = None,
+    adapter: Adapter | None = None,
 ) -> Sample:
-    """Build one model sample from the current states of the zone's inputs."""
-    climate = states.get(inputs.climate)
+    """Build one model sample from the current states of the zone's inputs.
+
+    ``adapter``: the zone's heat-signal adapter (:class:`~.adapters.AdapterCache`); without
+    one the effort is :func:`heating_effort`. A sample is excluded while the climate (when
+    there is one) is invalid or cooling."""
+    climate = states.get(inputs.climate) if inputs.climate else None
+    if adapter is not None:
+        effort = adapter.read(states, system_unit, ts).u
+    elif inputs.unheated:
+        effort = 0.0
+    else:
+        effort = heating_effort(inputs, states, system_unit)
     return Sample(
         ts=ts,
         indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age, gaps),
         outdoor_c=outdoor_temperature(inputs, states, system_unit),
-        effort=heating_effort(inputs, states, system_unit),
-        excluded=not _valid(climate) or climate_cooling(climate),
+        effort=effort,
+        excluded=(inputs.climate is not None and not _valid(climate)) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),
         neighbor_c=neighbor_temperature(inputs, states, ts, max_age, gaps, neighbor_offsets),
     )

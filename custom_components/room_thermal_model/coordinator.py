@@ -44,15 +44,18 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .adapters import Adapter, AdapterCache
 from .const import (
     ARCHIVE_SAVE_DELAY_SECONDS,
     ARCHIVE_SAVE_MARGIN_SECONDS,
     ARRIVAL_MISSING_UPDATES,
     BACKFILL_DAYS,
     BACKUP_KEEP_HOURS,
+    CONF_ARCHIVE_DAYS,
     CONF_ARRIVAL_HOLD_MINUTES,
     CONF_HALF_LIFE_DAYS,
     CONF_HISTORY_DAYS,
+    CONF_HOUSE_SCENARIO,
     CONF_LEAD_QUANTILE,
     CONF_MAX_PREHEAT_MINUTES,
     CONF_MAX_SENSOR_AGE_MINUTES,
@@ -62,9 +65,11 @@ from .const import (
     CONF_TARGET_TEMPERATURE,
     CONF_UPDATE_INTERVAL_MINUTES,
     CONF_ZONE_NAME,
+    DEFAULT_ARCHIVE_DAYS,
     DEFAULT_ARRIVAL_HOLD_MINUTES,
     DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_HISTORY_DAYS,
+    DEFAULT_HOUSE_SCENARIO,
     DEFAULT_LEAD_QUANTILE,
     DEFAULT_MAX_SENSOR_AGE_MINUTES,
     DEFAULT_PREHEAT_PRESET,
@@ -89,6 +94,7 @@ from .const import (
     STATUS_NO_TEMPERATURE,
     STATUS_OK,
     STATUS_SETPOINT_BELOW_CURRENT,
+    STATUS_UNHEATED,
     STATUS_UNREACHABLE,
     STATUS_UNRELIABLE,
     TARGET_MODE_CLIMATE,
@@ -302,7 +308,15 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             minutes=float(options.get(CONF_MAX_SENSOR_AGE_MINUTES, DEFAULT_MAX_SENSOR_AGE_MINUTES))
         )
         self._gap_entities = frozenset(
-            (self.inputs.room_sensor or self.inputs.climate, *self.inputs.neighbor_sensors)
+            e for e in (self.inputs.indoor_entity, *self.inputs.neighbor_sensors) if e
+        )
+        # the heat-signal adapter, resolved once the climate is valid (state restored
+        # from the store in _async_setup)
+        self.adapters = AdapterCache(self.inputs)
+        self.house_scenario: str = str(
+            options.get(CONF_HOUSE_SCENARIO)
+            or entry.data.get(CONF_HOUSE_SCENARIO)
+            or DEFAULT_HOUSE_SCENARIO
         )
         self.gaps = GapTracker()  # learnt reporting interval of the indoor / neighbour sensors
         # neighbour offsets (30-day mean minus the all-valid mean): persisted and rebuilt
@@ -316,6 +330,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             half_life_days=float(options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)),
             history_days=self.history_days,
             max_preheat_minutes=_float_or_none(options.get(CONF_MAX_PREHEAT_MINUTES)),
+            emitter_type=self.inputs.emitter_type,
+            archive_days=float(options.get(CONF_ARCHIVE_DAYS) or DEFAULT_ARCHIVE_DAYS),
         )
         self.model: ThermalModel = create_model(self.model_config)
         self.forecast: WeatherForecast | None = (
@@ -360,16 +376,26 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     def _states(self) -> dict[str, State | None]:
         return {e: self.hass.states.get(e) for e in self.inputs.sample_entities}
 
+    def _climate_state(self) -> State | None:
+        return self.hass.states.get(self.inputs.climate) if self.inputs.climate else None
+
+    @property
+    def adapter(self) -> Adapter:
+        """The zone's heat-signal adapter (resolved from the current states if needed)."""
+        return self.adapters.get(self._states())
+
     def current_sample(self, ts: datetime | None = None) -> Sample:
         """Sample built from the current states of the inputs."""
+        states = self._states()
         return build_sample(
             self.inputs,
-            self._states(),
+            states,
             ts or dt_util.utcnow(),
             self.system_unit,
             self.max_age,
             self.gaps,
             self.neighbor_offsets,
+            self.adapters.get(states),
         )
 
     async def _async_model_job(self, func: Any, *args: Any) -> Any:
@@ -427,6 +453,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._store_extra = {k: v for k, v in stored.items() if k not in self._store_data()}
         self.backfill_end_ts = _float_or_none(stored.get("backfill_end_ts"))
         self._restore_neighbor_offsets(stored.get("neighbor_offsets"))
+        self.adapters = AdapterCache(self.inputs, stored.get("adapter"))
         self.v1_backup_at = _parse_dt(stored.get("v1_backup_at"))
         ok = stored.get("backup_ok_hours")
         self.backup_ok_hours = ok if isinstance(ok, int) and not isinstance(ok, bool) else None
@@ -728,12 +755,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
 
     def _target(self) -> tuple[float, str]:
         if self.target_mode == TARGET_MODE_CLIMATE:
-            target = climate_target(self.hass.states.get(self.inputs.climate), self.system_unit)
+            target = climate_target(self._climate_state(), self.system_unit)
             if target is not None:
                 return target, TARGET_MODE_CLIMATE
         if self.target_mode == TARGET_MODE_CLIMATE_PRESET:
             target = climate_preset_temperature(
-                self.hass.states.get(self.inputs.climate), self.preheat_preset, self.system_unit
+                self._climate_state(), self.preheat_preset, self.system_unit
             )
             if target is not None:
                 return target, TARGET_MODE_CLIMATE_PRESET
@@ -816,7 +843,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         arrival = parse_arrival(arrival_state, now)
         indoor = current.indoor_c
         outdoor = current.outdoor_c
-        climate_state = self.hass.states.get(self.inputs.climate)
+        climate_state = self._climate_state()
         # the climate's max setpoint caps the maximum reachable temperature
         max_c = climate_max_temp(climate_state, self.system_unit)
         # a setback setpoint below the room: the thermostat holds it, the room does not
@@ -830,6 +857,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             else None
         )
         lead_quantile = self.lead_quantile
+        unheated = self.inputs.unheated
 
         def predict() -> tuple[Any, ...]:
             """The model's predictions (CPU work: run in the executor, under the lock)."""
@@ -840,12 +868,15 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             coast_c: float | None = None
             lead: float | None = None
             if indoor is not None and parameters is not None:
-                estimate = self.model.preheat(now, indoor, target_c, outdoor, forecast, max_c)
+                # an unheated zone (no heat source) only coasts: never a preheat
+                if not unheated:
+                    estimate = self.model.preheat(now, indoor, target_c, outdoor, forecast, max_c)
                 if arrival is not None:
                     minutes = (arrival - now).total_seconds() / 60.0
                     coast_c = self.model.coast(
                         now, indoor, minutes, outdoor, forecast, floor_c=floor_c
                     )
+                if arrival is not None and not unheated:
                     start = self.model.latest_start(
                         now,
                         indoor,
@@ -875,6 +906,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             ) from err
         if indoor is None:
             status = STATUS_NO_TEMPERATURE
+        elif unheated:
+            status = STATUS_UNHEATED
         elif parameters is None or estimate is None:
             status = STATUS_LEARNING
         elif estimate.reason.get("status") == "no_outdoor":
@@ -1056,6 +1089,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "v1_backup_at": self.v1_backup_at.isoformat() if self.v1_backup_at else None,
             "backup_ok_hours": self.backup_ok_hours,
             "neighbor_offsets": self.neighbor_offsets,
+            "adapter": self.adapters.state(),
         }
 
     # ------------------------------------------------------------------ actions

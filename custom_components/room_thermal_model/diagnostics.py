@@ -50,6 +50,7 @@ async def async_get_config_entry_diagnostics(
             for entity_id in coordinator.inputs.all_entities
         },
         "model_config": asdict(coordinator.model_config),
+        "adapter": coordinator.adapters.adapter.name if coordinator.adapters.adapter else None,
         "bootstrapped": coordinator.bootstrapped,
         "bootstrapping": coordinator.bootstrapping,
         "last_fit": coordinator.last_fit,

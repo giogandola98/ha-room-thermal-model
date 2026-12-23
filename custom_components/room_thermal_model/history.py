@@ -33,6 +33,7 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
+from .adapters import AdapterCache
 from .const import (
     HISTORY_CHUNK_DAYS,
     HISTORY_MAX_CARRY_MINUTES,
@@ -62,6 +63,9 @@ class HistoryReducer:
         self.max_age = max_age
         self.neighbor_offsets = neighbor_offsets
         self.gaps = GapTracker()  # learnt as the rows are replayed, like live
+        # the replay's own adapter, chosen like the live one (a SourcePower replay learns
+        # its own scale and never touches the live instance's history)
+        self.adapters = AdapterCache(inputs)
         self.samples: list[Sample] = []
         self._current: dict[str, State | None] = dict.fromkeys(inputs.sample_entities)
         self._last_ts: datetime | None = None
@@ -79,6 +83,7 @@ class HistoryReducer:
             self.max_age,
             self.gaps,
             self.neighbor_offsets,
+            self.adapters.get(self._current),
         )
         if self.samples and self._last_ts is not None and ts - self._last_ts < self._spacing:
             # Coalesce bursts: keep the timestamp of the first change, latest values.
@@ -101,7 +106,10 @@ class HistoryReducer:
 
         Never further than ``HISTORY_MAX_CARRY_MINUTES`` past the last recorder row.
         """
-        if self._last_ts is None or self._current.get(self.inputs.climate) is None:
+        # carried forward once the entity the zone depends on is known: the climate (it
+        # marks samples excluded while invalid), else the indoor sensor
+        key = self.inputs.climate or self.inputs.indoor_entity
+        if self._last_ts is None or key is None or self._current.get(key) is None:
             return
         assert self._last_row_ts is not None
         limit = self._last_row_ts + self._max_carry
@@ -213,7 +221,9 @@ async def async_load_zone_history(
     ``gaps``: the live tracker; the reporting gaps learnt during the replay are merged
     into it afterwards (the replay itself runs on a private tracker in the executor)."""
     if "recorder" not in hass.config.components:
-        _LOGGER.debug("Recorder not loaded, skipping history bootstrap for %s", inputs.climate)
+        _LOGGER.debug(
+            "Recorder not loaded, skipping history bootstrap for %s", inputs.indoor_entity
+        )
         return []
     from homeassistant.components.recorder import get_instance
     from sqlalchemy.exc import SQLAlchemyError
@@ -230,7 +240,7 @@ async def async_load_zone_history(
             gaps.merge(replay)
         return samples
     except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
-        _LOGGER.warning("Could not read history for %s: %s", inputs.climate, err)
+        _LOGGER.warning("Could not read history for %s: %s", inputs.indoor_entity, err)
         return []
 
 
@@ -313,7 +323,7 @@ async def _async_statistics(
         _LOGGER.warning(
             "Could not read %s statistics for %s: %s",
             what,
-            inputs.room_sensor or inputs.climate,
+            inputs.indoor_entity,
             err,
         )
         return {}
@@ -534,13 +544,14 @@ def _build_statistics_rows(
     outdoor = _hour_values(stats.get(inputs.outdoor_sensor or ""), "mean")
     neighbors = _hourly_neighbor_means(_neighbor_series(stats, inputs.neighbor_sensors), offsets)
     effort = _effort_by_hour(stats.get(effort_id), percent, scale_rows) if effort_id else {}
+    unheated = inputs.unheated  # no heat source of its own: u ≡ 0 in every hour
     rows: list[HourRow] = []
     for ts in sorted(indoor):
         mean = indoor[ts]
         before, after = indoor.get(ts - 3600), indoor.get(ts + 3600)
         if before is None:
             continue
-        u = effort.get(ts)
+        u = 0.0 if unheated else effort.get(ts)
         rows.append(
             HourRow(
                 ts=ts,
