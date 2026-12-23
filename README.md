@@ -156,7 +156,7 @@ sensors the limit is learnt from the sensor's last 50 reporting gaps: the larger
 age, which stays the cap (and the limit until enough gaps are known). The gaps learnt from
 the recorder history at start-up are adopted, so a restart leaves no blind period. Sensors
 that report only on change (quiet for hours, then a burst), or that re-report an unchanged
-value rarely, look slow to the tracker and fall back towards the cap.
+value rarely, look slow to the tracker and fall back towards the cap. A long outage inside the last 50 gaps also widens the limit to the cap.
 
 **Neighbour mean.** The neighbour temperature is the mean of the neighbours that have a
 current value, each minus its offset (its 30-day mean minus the mean of all neighbours over

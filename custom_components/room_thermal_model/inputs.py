@@ -137,16 +137,13 @@ class GapTracker:
 
     def merge(self, other: GapTracker) -> None:
         """Adopt the gaps ``other`` learnt (a history replay) where it knows more than
-        this tracker; the last report time becomes the later of the two."""
+        this tracker. The last report times are never imported: only live events set
+        ``_last``, so the downtime across a restart is not recorded as a gap."""
         for entity_id, gaps in other._gaps.items():
             mine = self._gaps.get(entity_id)
             if mine is None or len(mine) < len(gaps):
                 self._gaps[entity_id] = deque(gaps, maxlen=GAP_KEEP)
                 self._cache.pop(entity_id, None)
-        for entity_id, last in other._last.items():
-            if last > self._last.get(entity_id, last):
-                continue
-            self._last[entity_id] = last
 
     def max_age(self, entity_id: str, cap: timedelta) -> timedelta:
         """``clamp(max(3 × p90, 1.5 × the longest of the last 50 gaps), 30 min, cap)``

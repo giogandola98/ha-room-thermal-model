@@ -437,15 +437,34 @@ def test_on_change_sensor_with_a_long_quiet_night_is_not_stale() -> None:
     assert mild.max_age(ROOM, cap) == timedelta(minutes=180)
 
 
-def test_gap_tracker_merge_keeps_the_richer_history() -> None:
-    live, replay = GapTracker(), GapTracker()
+def test_gap_tracker_merge_adopts_gaps_but_not_the_last_report_time() -> None:
+    """Only live events set the live ``_last``: downtime across a restart is no gap."""
+    cap = timedelta(minutes=360)
+
+    def replayed() -> GapTracker:
+        replay = GapTracker()
+        for i in range(10):
+            replay.update(ROOM, T0 + timedelta(hours=i))
+        return replay
+
+    live = GapTracker()
+    live.merge(replayed())
+    assert live.max_age(ROOM, cap) == timedelta(minutes=180)
+    live.update(ROOM, T0 + timedelta(hours=9 + 24))  # first live report, a day later
+    assert live.max_age(ROOM, cap) == timedelta(minutes=180)  # no 24 h gap recorded
+    live.update(ROOM, T0 + timedelta(hours=9 + 25))
+    assert live.max_age(ROOM, cap) == timedelta(minutes=180)
+
+
+def test_gap_tracker_merge_does_not_move_a_later_live_report_back() -> None:
+    cap = timedelta(minutes=360)
+    replay = GapTracker()
     for i in range(10):
         replay.update(ROOM, T0 + timedelta(hours=i))
-    live.update(ROOM, T0 + timedelta(hours=10))  # one report since the restart
+    live = GapTracker()
+    live.update(ROOM, T0 + timedelta(hours=20))  # live report later than the replay's last
     live.merge(replay)
-    cap = timedelta(minutes=360)
-    assert live.max_age(ROOM, cap) == timedelta(minutes=180)
-    live.update(ROOM, T0 + timedelta(hours=11))  # continues after the replay
+    live.update(ROOM, T0 + timedelta(hours=21))  # a 1 h gap, not 12 h from the replay's last
     assert live.max_age(ROOM, cap) == timedelta(minutes=180)
 
 
