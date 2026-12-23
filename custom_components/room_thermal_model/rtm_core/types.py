@@ -92,6 +92,10 @@ class HouseParams(NamedTuple):
     :func:`rtm_core.estimate.fit_house`; ``enabled`` / ``horizons_ok`` (h) set by
     :func:`rtm_core.estimate.validate_house`: the horizons where its held-out error is
     not above frozen neighbours, enabled when one of them is ≥ 3 % better.
+    ``alone_rate``: ``(horizon h, factor ≥ 1)`` pairs, the held-out ratio of simulated
+    to true temperature rise on `alone`-like runs (the zone heats, the siblings do not);
+    the published `alone` minutes are the simulated ones times this factor, so a node
+    that heats too fast there does not publish short heat-ups (Task 6.2 review I1).
     """
 
     a_h: float
@@ -100,6 +104,7 @@ class HouseParams(NamedTuple):
     c_h: float
     enabled: bool
     horizons_ok: tuple[int, ...] = ()
+    alone_rate: tuple[tuple[int, float], ...] = ()
 
 
 class Plan(NamedTuple):
