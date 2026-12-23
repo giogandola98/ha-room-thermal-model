@@ -732,3 +732,31 @@ async def test_the_readme_restore_procedure_gives_v05_its_data_back(
     restored = await Store(hass, 1, main_key, minor_version=3).async_load()
     assert restored == original["data"]
     assert archive_key in hass_storage and backup_key in hass_storage  # both stay
+
+
+# -- Phase 4 whole-branch review fixes ---------------------------------------------------
+
+
+async def test_the_upgrade_runs_in_the_executor(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """Review I1: the v0.5 → v2 migration takes 0.1–0.5 s (more on a Pi): never on the
+    event loop."""
+    import threading
+    from unittest.mock import patch
+
+    from custom_components.room_thermal_model import storage
+
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 4)
+    threads: list[str] = []
+    real = storage.upgrade_store_v1
+
+    def spy(*args: Any) -> Any:
+        threads.append(threading.current_thread().name)
+        return real(*args)
+
+    with patch.object(storage, "upgrade_store_v1", spy):
+        assert await _setup(hass, entry)
+    assert threads and threading.main_thread().name not in threads

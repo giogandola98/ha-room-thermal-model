@@ -200,7 +200,10 @@ class RTMStorage:
             return None
         archive = await self._async_read_archive()
         try:
-            main, archive_doc, new_backup = upgrade_store_v1(doc, backup_doc, archive)
+            # CPU work (0.1-0.5 s for 30-90 days of 5-minute grid): never on the loop
+            main, archive_doc, new_backup = await self.hass.async_add_executor_job(
+                upgrade_store_v1, doc, backup_doc, archive
+            )
         except UnsupportedStateError as err:
             raise StorageNewerVersionError(self.key, str(err)) from err
         if new_backup is not None:
