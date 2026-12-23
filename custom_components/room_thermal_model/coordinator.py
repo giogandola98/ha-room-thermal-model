@@ -3,9 +3,11 @@
 Concurrency rules:
 
 * the model is never used concurrently: every model call holds ``self._lock``. Cheap
-  calls (``add_sample``, ``fit_due``, ``parameters``, ``quality``, ``preheat``,
-  ``coast``) run in the event loop; CPU work (``fit``, ``load_history``, ``to_dict``,
-  ``from_dict``, ``reset``) runs in the executor while the lock is held;
+  calls (``add_sample``, ``fit_due``) run in the event loop; CPU work (``fit``,
+  ``load_history``, the predictions, ``to_dict``, ``from_dict``, ``reset``) runs in the
+  executor while the lock is held. A cancelled caller (an update or a retrain cancelled
+  at unload) keeps the lock until its executor job has finished, so two jobs never
+  touch the model at once;
 * the lock is held only around model calls (never around recorder reads or service
   calls such as the weather forecast);
 * live samples are queued by state listeners (callbacks) and flushed into the model by
@@ -322,7 +324,27 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     async def _async_model_job(self, func: Any, *args: Any) -> Any:
         """Run one CPU-bound model call in the executor under the lock."""
         async with self._lock:
-            return await self.hass.async_add_executor_job(func, *args)
+            return await self._async_locked_job(func, *args)
+
+    async def _async_locked_job(self, func: Any, *args: Any) -> Any:
+        """Run ``func`` in the executor; the caller holds ``self._lock``.
+
+        The executor job cannot be stopped: when the calling task is cancelled, this
+        still waits for the job to finish before the cancellation goes on (and the lock
+        is released), so no other model call starts while it touches the model.
+        """
+        job = self.hass.async_add_executor_job(func, *args)
+        cancelled = False
+        while not job.done():
+            try:
+                await asyncio.shield(job)
+            except asyncio.CancelledError:
+                cancelled = True  # the caller was cancelled: wait for the job first
+            except BaseException:  # noqa: BLE001 - the job's own error, raised below
+                break
+        if cancelled:
+            raise asyncio.CancelledError
+        return job.result()
 
     # ------------------------------------------------------------------ setup
 
@@ -573,7 +595,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             if not force and not self.model.fit_due(now):
                 return False
             try:
-                summary = await self.hass.async_add_executor_job(self.model.fit, now)
+                summary = await self._async_locked_job(self.model.fit, now)
             except MODEL_ERRORS:
                 _LOGGER.warning("Fit of %s failed", self.zone_name, exc_info=True)
                 return False
