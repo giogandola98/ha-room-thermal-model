@@ -122,10 +122,17 @@ def test_maturity_is_monotone_in_each_input():
         ({"heatups": 9, "data_age_s": 7 * 86400.0 - 1}, _p(), Status.READY),
         ({"heatups": 9, "window_open": True}, _p(), Status.WINDOW_OPEN),
         ({"heatups": 9, "has_outdoor": False}, _p(), Status.NO_OUTDOOR),
-        # precedence: no temperature > stale > window_open > no_outdoor > unreliable
+        # precedence: stale (had data) > no temperature > window_open > no_outdoor >
+        # unreliable (Phase 3 review M9 ruling: stale was unreachable behind
+        # no_temperature, which is for a zone that never had any data)
         (
             {"has_temperature": False, "data_age_s": 1e9, "window_open": True},
             _p(reliable=False, reason="implausible"),
+            Status.STALE,
+        ),
+        (
+            {"has_temperature": False, "had_temperature": False, "data_age_s": 1e9},
+            _p(),
             Status.NO_TEMPERATURE,
         ),
         ({"data_age_s": 1e9, "window_open": True}, _p(), Status.STALE),

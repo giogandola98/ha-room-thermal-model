@@ -62,8 +62,11 @@ def test_status_values(trained, run_of):
     m = trained("radiator", 14)
     now = run_of("radiator", 14).samples[-1].ts
     assert m.status(now) == Status.READY
-    # eight days without a sample: no temperature (checked before "stale")
-    assert m.status(now + timedelta(days=8)) == Status.NO_TEMPERATURE
+    # eight days without a sample: stale (it had temperature data, none for 7 days);
+    # no_temperature is for a zone that never had any (Phase 3 review M9 ruling)
+    assert m.status(now + timedelta(days=8)) == Status.STALE
+    # a short gap in the room sensor is no_temperature
+    assert m.status(now + timedelta(hours=2)) == Status.NO_TEMPERATURE
     assert ZoneModel(ModelConfig()).status(now) in (Status.LEARNING, Status.NO_TEMPERATURE)
     assert trained("radiator", 1).status() in (Status.LEARNING, Status.PROVISIONAL)
 

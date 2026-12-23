@@ -127,8 +127,13 @@ def test_v1_heat_up_mae_is_within_the_acceptance_bound(name, seed):
     res = evaluate_model(_factory(name), _run(name, seed), "rolling")
     base = _stored("baseline_v05.json")[f"{name}/{seed}"]
     assert res["n"] > 0
+    # as many heat-ups scored as v0.5 (a lower MAE on fewer heat-ups proves nothing)
+    assert res["n"] >= base["n"], (res["n"], base["n"])
     bound, which = _bound(base["mae"], _oracle("mae", name, seed)["mae"])
-    print(f"\n{name}/{seed} MAE {res['mae']:.3f} <= {bound:.3f}: {which}")
+    print(
+        f"\n{name}/{seed} MAE {res['mae']:.3f} <= {bound:.3f}: {which}; n {res['n']}/"
+        f"{base['n']}, late30 {res['late30_share']:.2f} (v0.5 {base['late30_share']:.2f})"
+    )
     assert res["mae"] <= bound, (res, which)
     if name == "radiator_room":
         assert res["rel_mae"] <= RADIATOR_REL_MAE, res
@@ -142,6 +147,7 @@ def test_v1_six_hour_open_loop_rmse_is_within_the_acceptance_bound(name, seed):
         assert res["n"] == 0, res
         return
     assert res["n"] > 0
+    assert res["n"] >= base["n"], (res["n"], base["n"])
     bound, which = _bound(base["rmse"], _oracle("rmse", name, seed)["rmse"])
     print(f"\n{name}/{seed} RMSE {res['rmse']:.3f} <= {bound:.3f}: {which}")
     assert res["rmse"] <= bound, (res, which)

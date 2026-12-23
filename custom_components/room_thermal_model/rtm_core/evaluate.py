@@ -547,13 +547,16 @@ def derive_status(
     heatups: int,
     rolling: Mapping[str, Any],
     has_temperature: bool = True,
+    had_temperature: bool = True,
     has_outdoor: bool = True,
     window_open: bool = False,
     data_age_s: float = 0.0,
 ) -> Status:
     """The zone's status (spec §3.6), first match wins:
 
-    ``no_temperature`` (no room sensor value) → ``stale`` (no usable data for 7 days) →
+    ``stale`` (the zone had room temperature data, but no usable data for 7 days) →
+    ``no_temperature`` (no room sensor value now, or never had one: ``had_temperature``
+    False) →
     ``window_open`` → ``no_outdoor`` (neither outdoor sensor nor weather) →
     ``unreliable`` (the plausibility check failed: reason ``implausible``, or
     ``neighbor_lost`` = implausible after the neighbour sensor died) → ``learning`` (no reliable
@@ -563,10 +566,10 @@ def derive_status(
     The 10-origin minimum (``READY_MIN_SCORED``) is a deliberate addition to the spec: one
     or two held-out origins cannot show "better than persistence".
     """
-    if not has_temperature:
-        return Status.NO_TEMPERATURE
-    if data_age_s >= STALE_AFTER_S:
+    if had_temperature and data_age_s >= STALE_AFTER_S:
         return Status.STALE
+    if not has_temperature or not had_temperature:
+        return Status.NO_TEMPERATURE
     if window_open:
         return Status.WINDOW_OPEN
     if not has_outdoor:

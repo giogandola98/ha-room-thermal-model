@@ -995,6 +995,7 @@ class ZoneModel(ThermalModel):
             heatups=self._heatups,
             rolling=self._rolling,
             has_temperature=has_temp,
+            had_temperature=self._last_indoor_ts is not None,
             has_outdoor=has_out,
             data_age_s=age,
         )
