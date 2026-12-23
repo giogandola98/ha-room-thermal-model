@@ -26,6 +26,11 @@ what is migrated and how to go back.
   two stored for later releases). New options: house scenario, archive retention
   (90–730 days). The outdoor mode `auto` is the default for new zones (for now it reads
   like `sensor`); existing zones keep theirs.
+- Upgrade: the recorder history is merged once more through the zone's adapter (for a
+  Versatile Thermostat its power percentage replaces the on/off `hvac_action`), then the
+  parameters are refitted once without the 20 %/day limit; the latch and the maturity
+  evidence stay. Hours older than the recorder retention keep their previous on/off
+  effort.
 - Floor heating: the floor emitter-lag grid and a longest preheat of 720 min by default.
   Left at its default, the longest preheat follows the emitter type.
 - `scripts/check_translations.py` (run in CI): identical keys and placeholders in

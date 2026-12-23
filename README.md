@@ -152,8 +152,14 @@ sensor, preheat quantile (0.8), house scenario (`auto`, `together`, `alone`; use
 house model of a later release), longest preheat (60–2880 min; left at its default it
 follows the emitter type: 360 min, 720 for floor heating), archive retention (730 days,
 90–730), data half-life (21 days), history window (30 days), update interval (5 min),
-hold after the arrival time (30 min), maximum sensor age (360 min). Options the form does
-not show are kept.
+hold after the arrival time (30 min), maximum sensor age (360 min), outdoor temperature
+source (also in reconfigure). Options the form does not show are kept. Lowering the
+archive retention deletes the older hours.
+
+**Heat signal of existing data.** At the upgrade the recorder history (10 days by
+default) is merged again through the zone's adapter, so a Versatile Thermostat zone
+learns from its power percentage; the parameters are refitted once. Hours older than the
+recorder retention keep the on/off `hvac_action` effort they were recorded with.
 
 **Target modes and setback schedules.** "Follow the climate's target" uses the setpoint
 the climate has *right now*. With a schedule that lowers the setpoint while nobody is
