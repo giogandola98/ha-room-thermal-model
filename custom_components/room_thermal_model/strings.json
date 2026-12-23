@@ -29,7 +29,7 @@
           "outdoor_temperature_sensor": "Optional. Current outdoor temperature (history is used for learning).",
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
           "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree.",
-          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
+          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions. A sensor that stops reporting is left out of the mean (corrected for its usual offset), so the others keep it going.",
           "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Homeward): enables the preheat start and preheat now entities.",
           "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
           "target_temperature": "Target used in fixed mode (also the fallback when the thermostat has no set temperature).",
@@ -59,7 +59,7 @@
           "outdoor_temperature_sensor": "Optional. Current outdoor temperature (history is used for learning).",
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
           "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree.",
-          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions.",
+          "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions. A sensor that stops reporting is left out of the mean (corrected for its usual offset), so the others keep it going.",
           "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Homeward): enables the preheat start and preheat now entities."
         }
       }
@@ -97,7 +97,7 @@
           "update_interval_minutes": "How often the estimate is recomputed, in minutes.",
           "arrival_hold_minutes": "With an arrival sensor: how long preheat now stays on after the expected arrival time when it was on and nobody has arrived yet (a static arrival time that has passed). 0 = off at the arrival time.",
           "preheat_preset": "With the preset target mode: preset whose temperature (preset_temperatures.PRESET_temp (PRESET = this preset)) is the preheat target, e.g. comfort. Falls back to the fixed target when the thermostat does not expose it.",
-          "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature.",
+          "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature. Heatcast learns how often each indoor and neighbour sensor reports and uses 3 times that, so this is the upper limit for slow sensors.",
           "lead_quantile": "How cautious the preheat start is: the start uses the heat-up time that real heat-ups of this zone met this often (0.8 = ready in time about 4 times out of 5; 0.5 = central estimate).",
           "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable.",
           "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes (default 360). A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon."

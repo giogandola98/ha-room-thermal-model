@@ -119,7 +119,7 @@ One config entry per zone. Settings → Devices & services → Add integration �
 | Outdoor temperature sensor | no | current value and history |
 | Weather entity | no | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
 | Outdoor temperature source | no | `sensor` (default: the sensor, the weather as fallback), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high in the afternoon (never too low), which makes the room look far better insulated than it is: use `min` or `weather` then. After a change, the data older than the recorder history (10 days by default) is kept, but keeps its outdoor value only at night (sun below −3°), when a sun-warmed sensor and the weather agree |
-| Neighbouring room sensors | no | temperature sensors of the adjacent rooms (all of them must have a value; their mean is used). See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
+| Neighbouring room sensors | no | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
 | Arrival sensor | no | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward)); enables preheat start / preheat now |
 
 Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
@@ -150,7 +150,17 @@ temperature rather than from a room that has cooled towards the outdoor temperat
 **Dead sensors.** The indoor temperature counts as missing when the entity providing it
 has not reported for longer than the maximum sensor age (`last_reported`, which also
 moves when an unchanged value is reported); the zone then reports `no_temperature`. The
-same limit applies, per entity, to the history import.
+same limit applies, per entity, to the history import. For the indoor and the neighbour
+sensors the limit is learnt: 3 × the 90th percentile of the sensor's last 50 reporting
+gaps (at least 15 min), never above the maximum sensor age, which stays the cap (and the
+limit until enough gaps are known, e.g. right after a restart).
+
+**Neighbour mean.** The neighbour temperature is the mean of the neighbours that have a
+current value, each minus its offset (its 30-day mean minus the mean of all neighbours over
+the hours where every one reported), so a sensor dropping out neither shifts the mean nor
+disables the coupling; it is missing only when no neighbour is current. The offsets are
+stored and rebuilt daily from the long-term statistics, and the statistics back-fill uses
+the same rule, so live and back-filled hours agree.
 
 The history import replays the recorder: between state changes the last states are
 carried forward for at most 15 minutes. Longer silences (Home Assistant down, recorder
@@ -340,10 +350,8 @@ selection follows Bacher & Madsen (2011).
 
 - **Beta.** 0.6.0 replaces the model and the storage of 0.5. Keep the backup (see
   [Upgrade from 0.5](#upgrade-from-05)) until you are happy with it.
-- **Inputs.** A `climate` entity is still required, and every neighbour sensor must have a
-  value for the neighbour mean to count (a dead battery disables the coupling). Rooms
-  without a thermostat, partial neighbour means and heat-source adapters for floor heating
-  arrive with 1.0.
+- **Inputs.** A `climate` entity is still required. Rooms without a thermostat and
+  heat-source adapters for floor heating arrive with 1.0.
 - **Emitters.** The emitter lag is searched on the radiator grid (`τ_h` up to 60 min,
   dead time up to 20 min). Floor heating is not configurable yet; its slab lag of hours
   needs the emitter type that arrives with 1.0.

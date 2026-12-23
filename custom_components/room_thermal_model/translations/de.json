@@ -29,7 +29,7 @@
           "outdoor_temperature_sensor": "Optional. Aktuelle Außentemperatur (der Verlauf wird zum Lernen verwendet).",
           "weather_entity": "Optional. Vorhersage für das Vorheizfenster (stündlich, sonst zweimal täglich, sonst täglich) und Außentemperatur, wenn kein Außensensor gesetzt ist.",
           "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen.",
-          "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur.",
+          "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur. Ein Sensor, der nichts mehr meldet, wird aus dem Mittelwert ausgelassen (korrigiert um seine übliche Abweichung), die übrigen halten ihn aufrecht.",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Homeward): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen.",
           "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
           "target_temperature": "Ziel im festen Modus (auch Rückfallwert, wenn das Thermostat keine Solltemperatur hat).",
@@ -59,7 +59,7 @@
           "outdoor_temperature_sensor": "Optional. Aktuelle Außentemperatur (der Verlauf wird zum Lernen verwendet).",
           "weather_entity": "Optional. Vorhersage für das Vorheizfenster (stündlich, sonst zweimal täglich, sonst täglich) und Außentemperatur, wenn kein Außensensor gesetzt ist.",
           "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen.",
-          "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur.",
+          "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur. Ein Sensor, der nichts mehr meldet, wird aus dem Mittelwert ausgelassen (korrigiert um seine übliche Abweichung), die übrigen halten ihn aufrecht.",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Homeward): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen."
         }
       }
@@ -97,7 +97,7 @@
           "update_interval_minutes": "Wie oft die Schätzung neu berechnet wird, in Minuten.",
           "arrival_hold_minutes": "Mit Ankunftssensor: wie lange „Jetzt vorheizen“ nach der erwarteten Ankunftszeit eingeschaltet bleibt, wenn es an war und noch niemand angekommen ist (eine statische, bereits vergangene Ankunftszeit). 0 = aus zur Ankunftszeit.",
           "preheat_preset": "Im Preset-Modus: Preset, dessen Temperatur (preset_temperatures.PRESET_temp (PRESET = this preset)) das Vorheizziel ist, z. B. comfort. Ohne diese Angabe wird das feste Ziel verwendet.",
-          "max_sensor_age_minutes": "Die Innentemperatur gilt als fehlend, wenn ihr Sensor so lange nichts gemeldet hat (defekter Sensor oder leere Batterie); die Zone meldet dann no_temperature.",
+          "max_sensor_age_minutes": "Die Innentemperatur gilt als fehlend, wenn ihr Sensor so lange nichts gemeldet hat (defekter Sensor oder leere Batterie); die Zone meldet dann no_temperature. Heatcast lernt, wie oft jeder Innen- und Nachbarsensor meldet, und nutzt das Dreifache davon; dieser Wert ist die Obergrenze für langsame Sensoren.",
           "lead_quantile": "Wie vorsichtig der Vorheizbeginn ist: verwendet die Aufheizzeit, die reale Aufheizvorgänge der Zone so oft eingehalten haben (0,8 = etwa 4 von 5 Mal rechtzeitig; 0,5 = zentrale Schätzung).",
           "target_entity": "Im Modus Sensor-Ziel: numerischer Sensor oder input_number (°C), dessen Wert das Vorheizziel ist, z. B. ein Template mit der Zeitplan-Temperatur zur erwarteten Ankunft. Solange er nicht verfügbar ist, gilt das feste Ziel.",
           "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten (Standard 360). Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon."

@@ -29,7 +29,7 @@
           "outdoor_temperature_sensor": "Facultatif. Température extérieure actuelle (l'historique sert à l'apprentissage).",
           "weather_entity": "Facultatif. Prévisions pour la fenêtre de préchauffage (horaires, sinon biquotidiennes, sinon quotidiennes) et température extérieure en l'absence de capteur extérieur.",
           "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent.",
-          "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions.",
+          "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions. Un capteur qui cesse de transmettre est exclu de la moyenne (corrigée de son écart habituel), les autres la maintiennent.",
           "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Homeward) : active les entités début du préchauffage et préchauffer maintenant.",
           "target_mode": "Utiliser une consigne fixe ou suivre la consigne du thermostat.",
           "target_temperature": "Consigne utilisée en mode fixe (également la valeur de repli si le thermostat n'a pas de consigne).",
@@ -59,7 +59,7 @@
           "outdoor_temperature_sensor": "Facultatif. Température extérieure actuelle (l'historique sert à l'apprentissage).",
           "weather_entity": "Facultatif. Prévisions pour la fenêtre de préchauffage (horaires, sinon biquotidiennes, sinon quotidiennes) et température extérieure en l'absence de capteur extérieur.",
           "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent.",
-          "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions.",
+          "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions. Un capteur qui cesse de transmettre est exclu de la moyenne (corrigée de son écart habituel), les autres la maintiennent.",
           "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Homeward) : active les entités début du préchauffage et préchauffer maintenant."
         }
       }
@@ -97,7 +97,7 @@
           "update_interval_minutes": "Fréquence de recalcul de l'estimation, en minutes.",
           "arrival_hold_minutes": "Avec un capteur d'arrivée : durée pendant laquelle « préchauffer maintenant » reste activé après l'heure d'arrivée prévue s'il était activé et que personne n'est encore arrivé (heure d'arrivée statique déjà passée). 0 = désactivé à l'heure d'arrivée.",
           "preheat_preset": "En mode préréglage : préréglage dont la température (preset_temperatures.PRESET_temp (PRESET = this preset)) est la cible du préchauffage, ex. comfort. À défaut, la cible fixe est utilisée.",
-          "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature.",
+          "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature. Heatcast apprend à quelle fréquence chaque capteur intérieur et de pièce voisine transmet et utilise 3 fois cet intervalle : cette valeur est la limite maximale pour les capteurs lents.",
           "lead_quantile": "Prudence du début de préchauffage : utilise la durée de montée respectée aussi souvent par les montées réelles de la zone (0,8 = prêt à temps environ 4 fois sur 5 ; 0,5 = estimation centrale).",
           "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible.",
           "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes (360 par défaut). Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon."

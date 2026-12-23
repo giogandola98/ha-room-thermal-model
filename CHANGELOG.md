@@ -12,6 +12,10 @@ what is migrated and how to go back.
 
 ### Added
 
+- **Adaptive sensor staleness and partial neighbour mean**: the indoor and neighbour
+  sensors count as current for 3 × their own reporting interval (bounded by the maximum
+  sensor age); the neighbour mean uses the neighbours that are current, each corrected
+  for its usual offset, live and in the statistics back-fill.
 - **Hourly archive** of up to 730 days next to a 14-day, 5-minute record, so old seasons
   keep counting after the recorder has purged them.
 - **Long-term statistics back-fill**: on the first setup and after the upgrade, the
