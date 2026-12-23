@@ -180,3 +180,31 @@ def test_block_protocol_never_trains_inside_the_predicted_block():
     assert any(
         min(train) < min(asked) and max(train) > max(asked) for train, asked in _SpyModel.log
     )
+
+
+def test_evaluate_reexports_no_private_name():
+    """M12 (Task 3.4 fix round 1): the module's namespace holds no private name of
+    another module, and the facade imports no private name from it."""
+    import inspect
+
+    import rtm_core.evaluate as ev
+    import rtm_core.model as model_mod
+
+    foreign = [
+        name
+        for name, obj in vars(ev).items()
+        if name.startswith("_")
+        and not name.startswith("__")
+        and (inspect.isfunction(obj) or inspect.isclass(obj))
+        and obj.__module__ != ev.__name__
+    ]
+    assert foreign == []
+    private = [
+        name
+        for name, obj in vars(model_mod).items()
+        if name.startswith("_")
+        and not name.startswith("__")
+        and inspect.isfunction(obj)
+        and obj.__module__ == ev.__name__
+    ]
+    assert private == []

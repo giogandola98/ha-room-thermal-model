@@ -317,7 +317,8 @@ class HeatUp:
     t0_c: float  # indoor temperature at row k0
 
 
-def _heating(ring: FineRing, k: int) -> bool:
+def heating_row(ring: FineRing, k: int) -> bool:
+    """Whether row ``k`` of ``ring`` reports heating (effort > ``EFFORT_ON``)."""
     e = ring.effort[k]
     return e is not None and e > EFFORT_ON
 
@@ -326,7 +327,7 @@ def _heat_runs(ring: FineRing) -> list[tuple[int, int]]:
     """(first, last) heating rows of each run, pauses of <= MAX_PAUSE_ROWS merged."""
     runs: list[list[int]] = []
     for k in range(len(ring)):
-        if not _heating(ring, k):
+        if not heating_row(ring, k):
             continue
         if runs and k - runs[-1][1] - 1 <= MAX_PAUSE_ROWS:
             runs[-1][1] = k

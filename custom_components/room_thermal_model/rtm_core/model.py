@@ -67,9 +67,9 @@ from .episodes import (
 from .estimate import C_MAX, fit_zone, limit_step, select_model
 from .evaluate import (
     Status,
-    _empty_rolling,
     cooling_exposure,
     derive_status,
+    empty_rolling,
     maturity,
     rolling_origin,
     status_reasons,
@@ -260,7 +260,7 @@ class ZoneModel(ThermalModel):
         self._last_fit_ts: float | None = None
         self._data_end_at_fit: float | None = None
         self._summary: dict[str, Any] = {}
-        self._rolling: dict[str, Any] = _empty_rolling()
+        self._rolling: dict[str, Any] = empty_rolling()
         self._exposure: tuple[float, int] = (0.0, 0)
         self._heatups = 0
         self._was_ready = False
@@ -742,7 +742,7 @@ class ZoneModel(ThermalModel):
         self._rolling = (
             rolling_origin(cols, ring, self._rolling_fit(new, quantum), self._rolling_sim)
             if new.reliable
-            else _empty_rolling()
+            else empty_rolling()
         )
         self._calibration = Calibration.from_log(self.log, now_ts)
         self._exposure = cooling_exposure(ring)
@@ -1428,7 +1428,7 @@ class ZoneModel(ThermalModel):
         )
         rolling = data.get("rolling")
         model._rolling = (
-            {**_empty_rolling(), **rolling} if isinstance(rolling, dict) else (_empty_rolling())
+            {**empty_rolling(), **rolling} if isinstance(rolling, dict) else (empty_rolling())
         )
         try:
             off_h, nights = data.get("exposure") or (0.0, 0)

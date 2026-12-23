@@ -24,9 +24,8 @@ from .episodes import (  # noqa: F401  (re-exported: the one heat-up rule)
     TARGET_MARGIN_K,
     TOP_LOOKAHEAD_ROWS,
     HeatUp,
-    _heat_runs,
-    _heating,
     detect_heatups,
+    heating_row,
 )
 from .ring import Grid, dt_of, resample
 from .simulate import crossing
@@ -105,9 +104,9 @@ def open_loop_errors(
             now, then = ring.indoor[k], ring.indoor[k + steps]
             if now is None or then is None:
                 continue
-            if _heating(ring, k):
+            if heating_row(ring, k):
                 kind = "heat"
-            elif not any(_heating(ring, i) for i in range(k, k + steps + 1)):
+            elif not any(heating_row(ring, i) for i in range(k, k + steps + 1)):
                 kind = "coast"
             else:
                 continue
@@ -216,7 +215,7 @@ def evaluate_open_loop(
             then_k = k + steps
             if t0 is None or then_k >= len(ring) or (t1 := ring.indoor[then_k]) is None:
                 continue
-            if any(_heating(ring, i) for i in range(k, then_k + 1)):
+            if any(heating_row(ring, i) for i in range(k, then_k + 1)):
                 continue
             fc = [
                 ForecastPoint(dt_of(ring.ts(j)), v)
@@ -323,7 +322,7 @@ _DAY_S = 86400.0
 RollingSim = Callable[[ZoneParams, Grid, int, float, "Plan | None"], np.ndarray]
 
 
-def _empty_rolling() -> dict[str, Any]:
+def empty_rolling() -> dict[str, Any]:
     return {
         "rmse_3h": None,
         "persistence_rmse_3h": None,
@@ -369,7 +368,7 @@ def rolling_origin(
     scored. Origins with an excluded or window-open row in their 3 h are skipped. Archive
     rows enter a block's fit only when their hour ended before the block started.
     """
-    res = _empty_rolling()
+    res = empty_rolling()
     n = len(ring)
     if ring.start_ts is None or n == 0 or blocks < 1:
         return res
@@ -409,7 +408,7 @@ def rolling_origin(
                 continue
             if any(ring.excluded[k : k + steps + 1]) or any(ring.window[k : k + steps + 1]):
                 continue
-            hot = [_heating(ring, j) for j in range(k, k + steps + 1)]
+            hot = [heating_row(ring, j) for j in range(k, k + steps + 1)]
             if all(hot[:steps]):
                 effort = [ring.effort[j] for j in range(k, k + steps)]
                 plan: Plan | None = Plan(0.0, float(np.mean([e for e in effort if e is not None])))
@@ -498,7 +497,7 @@ def cooling_exposure(ring: Grid) -> tuple[float, int]:
     off = [
         ring.indoor[k] is not None
         and ring.effort[k] is not None
-        and not _heating(ring, k)
+        and not heating_row(ring, k)
         and not ring.excluded[k]
         and not ring.window[k]
         for k in range(n)
