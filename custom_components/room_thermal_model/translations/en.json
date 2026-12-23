@@ -39,7 +39,7 @@
       },
       "reconfigure": {
         "title": "Reconfigure zone",
-        "description": "Thermostat: {climate}. Remove and add the zone again to use another thermostat.",
+        "description": "Thermostat: {climate}. Remove and add the zone again to use another thermostat. The stored data are kept; older hours keep the previous outdoor and neighbour values until you run the \"Back-fill statistics\" action.",
         "data": {
           "zone_name": "Zone name",
           "room_temperature_sensor": "Room temperature sensor",
@@ -159,7 +159,7 @@
   "services": {
     "retrain": {
       "name": "Retrain",
-      "description": "Merge the recorder history and the long-term statistics into the stored data and refit the model of the selected zones (all zones without a target).",
+      "description": "Merge the recorder history and the long-term statistics into the stored data and refit the model of the selected zones (all zones without a target). It also re-reads up to 730 days of long-term statistics per zone, which can take a while on a large database.",
       "fields": {
         "entity_id": {
           "name": "Entities",

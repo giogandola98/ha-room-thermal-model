@@ -39,7 +39,7 @@
       },
       "reconfigure": {
         "title": "Zone neu konfigurieren",
-        "description": "Thermostat: {climate}. Entferne die Zone und füge sie erneut hinzu, um ein anderes Thermostat zu verwenden.",
+        "description": "Thermostat: {climate}. Entferne die Zone und füge sie erneut hinzu, um ein anderes Thermostat zu verwenden. Die gespeicherten Daten bleiben erhalten; ältere Stunden behalten die bisherigen Außen- und Nachbarwerte, bis du die Aktion „Statistiken nachladen“ ausführst.",
         "data": {
           "zone_name": "Zonenname",
           "room_temperature_sensor": "Raumtemperatursensor",
@@ -159,7 +159,7 @@
   "services": {
     "retrain": {
       "name": "Neu trainieren",
-      "description": "Führt den Recorder-Verlauf und die Langzeitstatistiken mit den gespeicherten Daten zusammen und passt das Modell der ausgewählten Zonen neu an (alle Zonen ohne Ziel).",
+      "description": "Führt den Recorder-Verlauf und die Langzeitstatistiken mit den gespeicherten Daten zusammen und passt das Modell der ausgewählten Zonen neu an (alle Zonen ohne Ziel). Liest außerdem bis zu 730 Tage Langzeitstatistiken pro Zone, was bei einer großen Datenbank eine Weile dauern kann.",
       "fields": {
         "entity_id": {
           "name": "Entitäten",

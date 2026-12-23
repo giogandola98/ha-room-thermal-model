@@ -39,7 +39,7 @@
       },
       "reconfigure": {
         "title": "Riconfigura la zona",
-        "description": "Termostato: {climate}. Per usare un altro termostato rimuovi e aggiungi di nuovo la zona.",
+        "description": "Termostato: {climate}. Per usare un altro termostato rimuovi e aggiungi di nuovo la zona. I dati salvati restano; le ore più vecchie mantengono i valori esterni e dei vicini precedenti finché non esegui l'azione \"Recupera statistiche\".",
         "data": {
           "zone_name": "Nome della zona",
           "room_temperature_sensor": "Sensore temperatura stanza",
@@ -159,7 +159,7 @@
   "services": {
     "retrain": {
       "name": "Riaddestra",
-      "description": "Unisce lo storico del recorder e le statistiche a lungo termine ai dati salvati e riadatta il modello delle zone selezionate (tutte le zone senza destinazione).",
+      "description": "Unisce lo storico del recorder e le statistiche a lungo termine ai dati salvati e riadatta il modello delle zone selezionate (tutte le zone senza destinazione). Rilegge anche fino a 730 giorni di statistiche a lungo termine per zona, il che può richiedere un po' di tempo con un database grande.",
       "fields": {
         "entity_id": {
           "name": "Entità",

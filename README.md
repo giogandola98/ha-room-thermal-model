@@ -191,7 +191,9 @@ also supported.
 
 `retrain` merges the recorder history into the stored data (the recorder wins where it
 has data, so data older than the recorder retention is kept), back-fills the archive
-from the long-term statistics and refits; `replace: true` discards the stored 5-minute
+from the long-term statistics and refits (the back-fill re-reads up to 730 days of
+hourly statistics per zone: one database query, which can take a while on a large
+database); `replace: true` discards the stored 5-minute
 data and rebuilds it from the recorder only (the hourly archive stays). After an upgrade
 the history is merged once automatically.
 
@@ -199,7 +201,9 @@ the history is merged once automatically.
 refits; `days` (1–730, default 730) limits it to the last days. Hours Heatcast observed
 itself are never overwritten (only their missing outdoor or neighbour values are filled);
 hours imported before are replaced, never duplicated. It runs by itself on the first
-setup and after the upgrade from 0.5. Run it after changing the outdoor or neighbour
+setup and after the upgrade from 0.5; when the statistics cannot be read (database
+busy or broken) nothing is imported, a warning is logged and it runs again at the next
+start (the response then has `failed: true`). Run it after changing the outdoor or neighbour
 sensors to rebuild those columns of the older data from the new sensors. The response
 gives, per zone, the hours imported (`rows`) and the hours that were new (`new`).
 
@@ -352,8 +356,11 @@ selection follows Bacher & Madsen (2011).
 - Changing the input sensors via **Reconfigure** keeps the stored data and the archive,
   drops only the learnt parameters and merges the recorder history of the new inputs over
   the stored data (the recorder wins where it has data); the next fit relearns the
-  parameters. Call `room_thermal_model.backfill_statistics` afterwards to rebuild the
-  outdoor or neighbour values of older hours from the new sensors' statistics.
+  parameters. It does not re-import the statistics: older hours keep the outdoor and
+  neighbour data of the previous sensors (daytime outdoor values of hours older than the
+  recorder history are cleared after an outdoor change) until you call
+  `room_thermal_model.backfill_statistics`, which rebuilds them from the new sensors'
+  statistics.
 - To relearn from scratch, call `room_thermal_model.retrain` with `replace: true`, or
   `room_thermal_model.reset`.
 - A diagnostics dump can be refit and scored offline with
