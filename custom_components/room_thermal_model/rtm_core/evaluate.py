@@ -614,7 +614,8 @@ def heat_signal_check(
 
     The fine ring gives its own rows; the archive gives the hours before the ring start
     (the roll-up copies ring hours into the archive: inside the ring the ring wins). A
-    day (UTC, counted back from ``now_ts``) is a *cold day* when it has at least
+    "day" is a rolling 24-hour block counted back from ``now_ts`` (not a calendar day);
+    it is a *cold day* when it has at least
     ``HEAT_SIGNAL_DAY_MIN_HOURS`` hours with a known effort and its mean outdoor is below
     ``cold_c``. ``never_on``: at least ``HEAT_SIGNAL_MIN_COLD_DAYS`` cold days and no effort
     above ``HEAT_SIGNAL_ON`` anywhere in the window. A summer (warm days), a short or

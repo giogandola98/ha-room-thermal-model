@@ -17,6 +17,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.room_thermal_model.const import (
+    CONF_EFFORT_SENSOR,
     CONF_EMITTER_TYPE,
     CONF_NEIGHBOR_SENSORS,
     CONF_OUTDOOR_SENSOR,
@@ -26,7 +27,18 @@ from custom_components.room_thermal_model.const import (
 )
 from custom_components.room_thermal_model.rtm_core.base import Sample
 
-from .conftest import OUTDOOR, ROOM, SLUG, ZONE, make_entry, set_inputs, setup_entry
+from .conftest import (
+    CLIMATE,
+    MISSING,
+    OUTDOOR,
+    ROOM,
+    SLUG,
+    ZONE,
+    climate_attrs,
+    make_entry,
+    set_inputs,
+    setup_entry,
+)
 
 NEIGHBOR = "sensor.kitchen_temperature"
 C = "°C"
@@ -295,3 +307,54 @@ async def test_removing_the_zone_deletes_the_heat_signal_issue(hass: HomeAssista
     assert await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert not _issues(hass, "heat_signal_never_on")
+
+
+# ----- fix round 1 ------------------------------------------------------------------------
+
+
+async def test_heat_signal_check_skipped_while_the_climate_is_off(hass: HomeAssistant) -> None:
+    """A deliberate shutdown (holiday, heating switched off) is not a broken signal: no
+    issue while the climate's HVAC mode is off; checked again once it is back on."""
+    set_inputs(hass, full=True)
+    hass.states.async_set(CLIMATE, "off", climate_attrs())
+    entry = await _setup_with_history(hass, _history(outdoor=4.0), make_entry(hass, full=True))
+    assert not _issues(hass, "heat_signal_never_on")
+    status = hass.states.get(f"sensor.{SLUG}_model_status")
+    assert status is not None and status.attributes["heat_signal_never_on"] is False
+    hass.states.async_set(CLIMATE, "heat", climate_attrs())
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await _refresh(hass, entry)
+    assert _issues(hass, "heat_signal_never_on")
+    hass.states.async_set(CLIMATE, "off", climate_attrs())
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await _refresh(hass, entry)
+    assert not _issues(hass, "heat_signal_never_on")  # switched off again: deleted
+
+
+async def test_heat_signal_check_skipped_for_an_inferred_effort(hass: HomeAssistant) -> None:
+    """ClimateFallback (no hvac_action): the effort is inferred from target vs room, so a
+    silent signal proves nothing."""
+    set_inputs(hass, full=True)
+    hass.states.async_set(CLIMATE, "heat", climate_attrs(action=MISSING))
+    entry = make_entry(hass, full=True)
+    data = {k: v for k, v in entry.data.items() if k != CONF_EFFORT_SENSOR}
+    hass.config_entries.async_update_entry(entry, data=data)
+    entry = await _setup_with_history(hass, _history(outdoor=4.0), entry)
+    assert entry.runtime_data.adapters.adapter.name == "climate_fallback"
+    assert not _issues(hass, "heat_signal_never_on")
+
+
+async def test_input_state_added_again_clears_the_issue_at_once(
+    hass: HomeAssistant, fake_model: None
+) -> None:
+    """An input integration reloading removes and re-adds its states: the re-added state
+    clears the issue at once, without waiting for the next poll."""
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    _remove(hass, OUTDOOR)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert _issues(hass, "input_missing")
+    hass.states.async_set(OUTDOOR, "4.0", {"unit_of_measurement": C})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not _issues(hass, "input_missing")
+    assert entry.runtime_data.missing_inputs == ()

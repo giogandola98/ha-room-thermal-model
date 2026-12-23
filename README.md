@@ -256,7 +256,9 @@ a newer version), a zone raises:
   zone no longer uses it, or the zone is removed.
 - *heat signal never on*: in the last 14 days at least 12 cold days (daily mean outdoor
   below 12 °C) and the heat signal never on (from the fine data and the hourly archive).
-  Never for an unheated zone and never in summer. It goes away once heating is seen.
+  Never for an unheated zone, never in summer, not while the thermostat's HVAC mode is
+  `off` (heating switched off on purpose) and not for a thermostat without `hvac_action`
+  (its effort is only inferred). It goes away once heating is seen.
 
 ## Services
 

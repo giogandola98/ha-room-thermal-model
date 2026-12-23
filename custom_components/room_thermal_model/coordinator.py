@@ -774,6 +774,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if event.data["new_state"] is None:
             self._async_refresh_soon()  # an input removed: the input_missing check
             return
+        if event.data["old_state"] is None:
+            self._async_refresh_soon()  # an input (re)added, e.g. its integration reloaded
         entity_id = event.data["entity_id"]
         if entity_id in self._gap_entities:
             self.gaps.update(entity_id, event.data["new_state"].last_updated)  # O(1)
@@ -898,6 +900,19 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             if self.hass.states.get(e) is None and registry.async_get(e) is None
         )
 
+    def _heat_check_applies(self, climate_state: State | None) -> bool:
+        """heat_signal_never_on is checked only where silence means a broken signal: not
+        for an unheated zone, not while the climate's HVAC mode is ``off`` (a holiday, the
+        heating switched off on purpose: only the current mode, the ring keeps no HVAC
+        mode), not with the ``climate_fallback`` adapter (the effort is inferred from the
+        target against the room, so it proves nothing)."""
+        if self.inputs.unheated:
+            return False
+        if climate_state is not None and climate_state.state == "off":
+            return False
+        adapter = self.adapters.adapter
+        return adapter is None or adapter.name != "climate_fallback"
+
     def _outdoor_sensor_c(self) -> float | None:
         sensor = self.inputs.outdoor_sensor
         return sensor_celsius(self.hass.states.get(sensor)) if sensor else None
@@ -973,8 +988,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         lead_quantile = self.lead_quantile
         unheated = self.inputs.unheated
         hour = int(now.timestamp() // 3600)
-        # never for an unheated zone (no heat signal by design)
-        heat_check_due = not unheated and hour != self._heat_check_hour
+        # never for an unheated zone (no heat signal by design), nor while it cannot
+        # tell anything (heating switched off on purpose, an inferred effort)
+        heat_check_on = self._heat_check_applies(climate_state)
+        if not heat_check_on:
+            self._heat_check_hour, self.heat_signal = None, None
+        heat_check_due = heat_check_on and hour != self._heat_check_hour
 
         def predict() -> tuple[Any, ...]:
             """The model's predictions (CPU work: run in the executor, under the lock)."""
@@ -1143,7 +1162,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.hass,
             self.config_entry.entry_id,
             self.zone_name,
-            heat_signal if not unheated else None,
+            heat_signal if heat_check_on else None,
         )
         await self._async_snapshot(force=fitted)
         return data

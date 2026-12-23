@@ -320,7 +320,7 @@
     },
     "heat_signal_never_on": {
       "title": "{zone}: the heating was never seen on",
-      "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn how fast it heats up and shows no preheat. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on."
+      "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn how fast it heats up and shows no preheat. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on. If you switched the heating off on purpose, ignore this: it clears once heating resumes."
     }
   }
 }

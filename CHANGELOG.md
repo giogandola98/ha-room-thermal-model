@@ -69,7 +69,8 @@ what is migrated and how to go back.
 - **Repairs**: *input missing* (one per input entity deleted or renamed; the zone keeps
   working with the others, nothing is reported while Home Assistant starts) and *heat
   signal never on* (14 days with at least 12 cold days and no heating seen; never for
-  unheated zones or in summer).
+  unheated zones, in summer, while the thermostat is off or when its effort is only
+  inferred).
 
 ### Changed
 

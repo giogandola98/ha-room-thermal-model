@@ -250,3 +250,21 @@ async def test_outdoor_used_attributes(hass: HomeAssistant, fake_model: None) ->
     assert state.attributes["outdoor_mode"] == "sensor"
     for attr in ("offset_k", "sun_excess_k"):
         assert attr in state.attributes
+
+
+async def test_unheated_zone_without_arrival_drops_a_stale_arrival_temperature(
+    hass: HomeAssistant, fake_model: None
+) -> None:
+    """The arrival sensor removed from an unheated zone: its arrival temperature entry
+    goes too (an unheated zone has it only with an arrival sensor)."""
+    hass.states.async_set(ROOM, "19.0", {"unit_of_measurement": C, "device_class": "temperature"})
+    _arrival(hass)
+    entry = await setup_entry(hass, _unheated_entry(hass))
+    assert f"sensor.{SLUG}_arrival_temperature" in _keys(hass, entry)
+    data = {k: v for k, v in entry.data.items() if k != CONF_ARRIVAL_SENSOR}
+    hass.config_entries.async_update_entry(entry, data=data)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert _keys(hass, entry) == {
+        f"sensor.{SLUG}_{k}" for k in ("time_constant", "model_status", "model_maturity")
+    }

@@ -320,7 +320,7 @@
     },
     "heat_signal_never_on": {
       "title": "{zone}: il riscaldamento non risulta mai acceso",
-      "description": "Negli ultimi 14 giorni ({days} giorni freddi sotto i 12 °C) il segnale di riscaldamento della zona {zone} non è mai stato acceso, quindi Heatcast non può imparare quanto velocemente si scalda e non mostra alcun preriscaldamento. Controlla il segnale di riscaldamento della zona (termostato, fonte di calore, sensore di richiesta): la causa abituale è un termostato che non segnala mai il riscaldamento o un'entità della fonte di calore mai accesa. Se la stanza non ha un riscaldamento proprio, imposta il tipo di emettitore su non riscaldata. Questo messaggio sparisce da solo quando il riscaldamento risulta acceso."
+      "description": "Negli ultimi 14 giorni ({days} giorni freddi sotto i 12 °C) il segnale di riscaldamento della zona {zone} non è mai stato acceso, quindi Heatcast non può imparare quanto velocemente si scalda e non mostra alcun preriscaldamento. Controlla il segnale di riscaldamento della zona (termostato, fonte di calore, sensore di richiesta): la causa abituale è un termostato che non segnala mai il riscaldamento o un'entità della fonte di calore mai accesa. Se la stanza non ha un riscaldamento proprio, imposta il tipo di emettitore su non riscaldata. Questo messaggio sparisce da solo quando il riscaldamento risulta acceso. Se hai spento il riscaldamento di proposito, ignora questo messaggio: sparisce quando il riscaldamento riprende."
     }
   }
 }

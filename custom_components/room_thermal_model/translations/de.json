@@ -320,7 +320,7 @@
     },
     "heat_signal_never_on": {
       "title": "{zone}: Heizung nie eingeschaltet gesehen",
-      "description": "In den letzten 14 Tagen ({days} kalte Tage unter 12 °C) war das Heizsignal der Zone {zone} nie aktiv, daher kann Heatcast nicht lernen, wie schnell sie aufheizt, und zeigt kein Vorheizen an. Prüfe das Heizsignal der Zone (Thermostat, Wärmequelle, Anforderungssensor): meist meldet der Thermostat nie Heizen oder die Wärmequellen-Entität ist nie an. Hat der Raum keine eigene Heizung, stelle den Heizkörpertyp auf unbeheizt. Diese Meldung verschwindet von selbst, sobald die Heizung eingeschaltet gesehen wird."
+      "description": "In den letzten 14 Tagen ({days} kalte Tage unter 12 °C) war das Heizsignal der Zone {zone} nie aktiv, daher kann Heatcast nicht lernen, wie schnell sie aufheizt, und zeigt kein Vorheizen an. Prüfe das Heizsignal der Zone (Thermostat, Wärmequelle, Anforderungssensor): meist meldet der Thermostat nie Heizen oder die Wärmequellen-Entität ist nie an. Hat der Raum keine eigene Heizung, stelle den Heizkörpertyp auf unbeheizt. Diese Meldung verschwindet von selbst, sobald die Heizung eingeschaltet gesehen wird. Wenn du die Heizung absichtlich ausgeschaltet hast, ignoriere diese Meldung: sie verschwindet, sobald wieder geheizt wird."
     }
   }
 }

@@ -320,7 +320,7 @@
     },
     "heat_signal_never_on": {
       "title": "{zone} : le chauffage n'a jamais été vu allumé",
-      "description": "Au cours des 14 derniers jours ({days} jours froids sous 12 °C), le signal de chauffage de la zone {zone} n'a jamais été actif : Heatcast ne peut pas apprendre à quelle vitesse elle chauffe et n'affiche aucun préchauffage. Vérifiez le signal de chauffage de la zone (thermostat, source de chaleur, capteur de demande) : un thermostat qui ne signale jamais le chauffage, ou une entité de source de chaleur jamais active, en est la cause habituelle. Si la pièce n'a pas de chauffage propre, réglez son type d'émetteur sur non chauffée. Ce message disparaît de lui-même dès que le chauffage est vu allumé."
+      "description": "Au cours des 14 derniers jours ({days} jours froids sous 12 °C), le signal de chauffage de la zone {zone} n'a jamais été actif : Heatcast ne peut pas apprendre à quelle vitesse elle chauffe et n'affiche aucun préchauffage. Vérifiez le signal de chauffage de la zone (thermostat, source de chaleur, capteur de demande) : un thermostat qui ne signale jamais le chauffage, ou une entité de source de chaleur jamais active, en est la cause habituelle. Si la pièce n'a pas de chauffage propre, réglez son type d'émetteur sur non chauffée. Ce message disparaît de lui-même dès que le chauffage est vu allumé. Si vous avez éteint le chauffage volontairement, ignorez ce message : il disparaît dès que le chauffage reprend."
     }
   }
 }
