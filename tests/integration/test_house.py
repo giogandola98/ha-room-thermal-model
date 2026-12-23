@@ -15,6 +15,7 @@ from custom_components.room_thermal_model.const import (
     CONF_NEIGHBOR_SENSORS,
     CONF_OUTDOOR_MODE,
     CONF_OUTDOOR_SENSOR,
+    CONF_ROOM_SENSOR,
     CONF_WEATHER,
     CONF_ZONE_NAME,
     DOMAIN,
@@ -31,6 +32,7 @@ from custom_components.room_thermal_model.rtm_core.base import Sample
 from .conftest import (
     CLIMATE,
     OUTDOOR,
+    ROOM,
     WEATHER,
     FakeModel,
     climate_attrs,
@@ -133,30 +135,36 @@ def test_history_carries_neighbors() -> None:
     assert samples[-1].neighbor_c == pytest.approx(20.5)
 
 
+async def _reconfigure(hass: HomeAssistant, entry: Any, surroundings: dict[str, Any]) -> Any:
+    flow = hass.config_entries.flow
+    result = await entry.start_reconfigure_flow(hass)
+    room = {CONF_ZONE_NAME: "Lounge", CONF_CLIMATE: CLIMATE, CONF_ROOM_SENSOR: ROOM}
+    result = await flow.async_configure(result["flow_id"], room)
+    result = await flow.async_configure(result["flow_id"], {CONF_CLIMATE: CLIMATE})
+    result = await flow.async_configure(result["flow_id"], surroundings)
+    await hass.async_block_till_done()
+    return result
+
+
 async def test_reconfigure_stores_mode_and_neighbors(hass: HomeAssistant) -> None:
     """The reconfigure step stores the neighbours and a non-default outdoor mode."""
     set_inputs(hass, full=True)
     entry = await setup_entry(hass, make_entry(hass, full=True))
-    result = await entry.start_reconfigure_flow(hass)
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"],
+    # Task 5.3: three steps (room → heating → surroundings); the assertions are unchanged
+    result = await _reconfigure(
+        hass,
+        entry,
         {
-            CONF_ZONE_NAME: "Lounge",
             CONF_OUTDOOR_SENSOR: OUTDOOR,
             CONF_WEATHER: WEATHER,
             CONF_OUTDOOR_MODE: "min",
             CONF_NEIGHBOR_SENSORS: [NB1],
         },
     )
-    await hass.async_block_till_done()
     assert result["type"] is FlowResultType.ABORT
     assert entry.data[CONF_OUTDOOR_MODE] == "min"
     assert entry.data[CONF_NEIGHBOR_SENSORS] == [NB1]
-    result = await entry.start_reconfigure_flow(hass)
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_ZONE_NAME: "Lounge", CONF_OUTDOOR_MODE: "sensor"}
-    )
-    await hass.async_block_till_done()
+    await _reconfigure(hass, entry, {CONF_OUTDOOR_MODE: "sensor"})
     assert CONF_OUTDOOR_MODE not in entry.data  # the default is not stored
     assert CONF_NEIGHBOR_SENSORS not in entry.data
 

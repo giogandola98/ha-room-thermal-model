@@ -162,19 +162,23 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
-    """Config entry 1.1 (v0.5) → 1.2 (spec §3.8): the new keys take their defaults
-    (``emitter_type`` radiator, ``house_scenario`` auto); the outdoor mode, the inputs
-    and the entity registry are unchanged. A newer entry is refused."""
+    """Config entry 1.1 (v0.5) → 1.2 (spec §3.8): ``climate_entity`` becomes optional and
+    the new keys take their defaults: ``emitter_type`` radiator (data), ``house_scenario``
+    auto (option). The outdoor mode, the inputs, every existing option and the entity
+    registry are unchanged. A newer entry is refused."""
     if entry.version > CONFIG_VERSION:
         return False
     if entry.version == 1 and entry.minor_version < 2:
-        data = {
-            CONF_EMITTER_TYPE: DEFAULT_EMITTER_TYPE,
-            CONF_HOUSE_SCENARIO: DEFAULT_HOUSE_SCENARIO,
-            **entry.data,
-        }
+        data = {**entry.data}
+        data.setdefault(CONF_EMITTER_TYPE, DEFAULT_EMITTER_TYPE)
+        options = {**entry.options}
+        options.setdefault(CONF_HOUSE_SCENARIO, DEFAULT_HOUSE_SCENARIO)
         hass.config_entries.async_update_entry(
-            entry, data=data, version=CONFIG_VERSION, minor_version=CONFIG_MINOR_VERSION
+            entry,
+            data=data,
+            options=options,
+            version=CONFIG_VERSION,
+            minor_version=CONFIG_MINOR_VERSION,
         )
     return True
 

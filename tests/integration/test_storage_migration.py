@@ -435,7 +435,8 @@ async def test_a_v05_config_entry_is_migrated_to_1_2(
     assert await _setup(hass, entry)
     assert (entry.version, entry.minor_version) == (1, 2)
     assert entry.data["emitter_type"] == "radiator"
-    assert entry.data["house_scenario"] == "auto"
+    assert entry.options["house_scenario"] == "auto"  # an option since Task 5.3
+    assert entry.options[CONF_TARGET_MODE] == "fixed"  # the existing options are kept
     assert "outdoor_mode" not in entry.data  # unchanged (the default: sensor)
     assert entry.data[CONF_CLIMATE] == CLIMATE
 
