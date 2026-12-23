@@ -142,3 +142,22 @@ def test_migrated_v05_zone_without_outdoor_keeps_a_preheat():
     # the refit stays in the mode
     m.fit(now + timedelta(hours=1))
     assert m.zone_params().reliable and m.seasonal_outdoor_c is not None
+
+
+def test_a_no_outdoor_zone_with_the_evidence_gets_the_stability_rule():
+    """Fix round 2: status no_outdoor comes before ready, so the zone was never READY and
+    its refits were never rate-limited. With the readiness evidence (heat-ups, held-out
+    error) apart from outdoor data, ``limit_step`` applies."""
+    run = _run()
+    now = run.samples[-1].ts
+    m = ZoneModel(ModelConfig())
+    m.load_history(run.samples, replace=True)
+    m.fit(now)
+    assert m.status(now) == Status.NO_OUTDOOR
+    assert m._was_ready
+    free_a = m.zone_params().a
+    m._params = m._params._replace(a=free_a * 0.98)
+    m._params_fit_ts = now.timestamp() - 0.05 * 86400.0
+    m.fit(now)
+    assert m.last_fit_summary()["better_by"] < 0.10
+    assert m.zone_params().a == pytest.approx(free_a * 0.98 * 1.01, rel=1e-6)

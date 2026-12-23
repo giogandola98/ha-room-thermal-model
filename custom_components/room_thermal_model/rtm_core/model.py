@@ -572,17 +572,17 @@ class ZoneModel(ThermalModel):
         fronts): the windows' weighted mean residual of the day / ``b``, refitted
         :data:`DAY_LEVEL_ITERATIONS` times. Without the daily cycle and the day levels the
         unmeasured outdoor biases ``b`` (0.235 vs 0.12 on the synthetic room, seed 1).
-        All at the incumbent lag, else the emitter grid's middle. The first ``T_c`` is the
-        previous one, else a mid-latitude seasonal curve (it only sets where the iteration
-        starts)."""
-        tc0 = self._seasonal_c
-        if tc0 is None:
-            doy = (now_ts / 86400.0) % 365.25
-            tc0 = SEASONAL_MEAN_C - SEASONAL_AMP_K * math.cos(
-                2.0 * math.pi * (doy - SEASONAL_COLDEST_DOY) / 365.25
-            )
+        All at the emitter grid's middle lag, from a mid-latitude seasonal curve: a
+        function of the data and the date only. With the incumbent lag and the previous
+        ``T_c`` as the start, a refit on the same data landed elsewhere on the poorly
+        identified ``b``/``T_c`` ridge (no_outdoor_room: b 0.148 → 0.082, T_c 10.9 →
+        4.1), which the post-selection shift then carried."""
+        doy = (now_ts / 86400.0) % 365.25
+        tc0 = SEASONAL_MEAN_C - SEASONAL_AMP_K * math.cos(
+            2.0 * math.pi * (doy - SEASONAL_COLDEST_DOY) / 365.25
+        )
         cands = lag_candidates(self.emitter)
-        tau, d = self._lag() or cands[len(cands) // 2]
+        tau, d = cands[len(cands) // 2]
         q = self._q(ring, (tau, d))
         prep = prepare_ring(ring)
         ts = self._ring_ts(ring)
@@ -785,7 +785,13 @@ class ZoneModel(ThermalModel):
         self._exposure = cooling_exposure(ring)
         self._heatups = max(len(detect_heatups(ring)), len(self.log))
         status = self.status(now)
-        self._was_ready = status == Status.READY
+        # the 20 %/day rule needs the readiness evidence; a zone on the seasonal profile
+        # (status no_outdoor, which comes first) has it when it would be ready otherwise
+        self._was_ready = status == Status.READY or (
+            status == Status.NO_OUTDOOR
+            and self._seasonal_c is not None
+            and self._status(now, outdoor_known=True) == Status.READY
+        )
         mat, limiting = self._maturity()
         self._summary = {
             "status": "ok",
@@ -912,6 +918,11 @@ class ZoneModel(ThermalModel):
     def status(self, now: datetime | None = None) -> Status:
         """The zone's status (spec §3.6, :func:`rtm_core.evaluate.derive_status`); ``now``
         defaults to the newest sample."""
+        return self._status(now)
+
+    def _status(self, now: datetime | None = None, *, outdoor_known: bool = False) -> Status:
+        """:meth:`status`; ``outdoor_known`` = as if outdoor data existed (the readiness
+        evidence of a zone on the seasonal profile)."""
         ref = ts_of(now) if now is not None else self._last_sample_ts
         cfg = self.config
         # the room sensor has a value now (the newest samples carry one)
@@ -927,8 +938,14 @@ class ZoneModel(ThermalModel):
             and ref - self._last_outdoor_ts <= max(cfg.outdoor_max_gap_minutes * 60.0, 86400.0)
         )
         # (a zone on the seasonal constant has none: status no_outdoor)
-        has_out = recent_out or (
-            self._params is not None and self._outdoor_ref is not None and self._seasonal_c is None
+        has_out = (
+            outdoor_known
+            or recent_out
+            or (
+                self._params is not None
+                and self._outdoor_ref is not None
+                and self._seasonal_c is None
+            )
         )
         # usable data = a ring row with an indoor value that is not excluded
         last_ok = None
