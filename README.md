@@ -202,11 +202,11 @@ refits; `days` (1–730, default 730) limits it to the last days. Hours Heatcast
 itself are never overwritten (only their missing outdoor or neighbour values are filled);
 hours imported before are replaced, never duplicated. It runs by itself on the first
 setup and after the upgrade from 0.5; when the statistics cannot be read (database
-busy or broken) nothing is imported, a warning is logged and a full back-fill stays pending: it runs
-again at the next
-start (the response then has `failed: true`). Run it after changing the outdoor or neighbour
-sensors to rebuild those columns of the older data from the new sensors. The response
-gives, per zone, the hours imported (`rows`) and the hours that were new (`new`).
+busy or broken) nothing is imported, a warning is logged and a full back-fill stays
+pending: it runs again at the next start (the response then has `failed: true`). Run it
+after changing the outdoor or neighbour sensors to rebuild those columns of the older
+data from the new sensors. The response gives, per zone, the hours imported (`rows`) and
+the hours that were new (`new`).
 
 ### Example: start heating in time
 
