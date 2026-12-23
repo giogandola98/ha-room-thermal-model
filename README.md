@@ -126,7 +126,7 @@ Options: target temperature (fixed, default 20.5 °C; follow the climate's targe
 climate preset temperature; or the value of a sensor), preheat preset (`comfort`), target
 sensor, data half-life (21 days),
 history window (30 days), update interval (5 min), hold after the arrival time (30 min),
-maximum sensor age (360 min), preheat quantile (0.8).
+maximum sensor age (360 min), preheat quantile (0.8), longest preheat (360 min, 60–2880).
 
 **Target modes and setback schedules.** "Follow the climate's target" uses the setpoint
 the climate has *right now*. With a schedule that lowers the setpoint while nobody is
@@ -176,10 +176,20 @@ Per zone:
 When the target is unreachable, `sensor.<zone>_preheat_minutes` stays unknown with reason
 `unreachable`, while preheat start and preheat now still work as described above.
 
+**Longest preheat.** Preheat start never comes more than the *longest preheat* option
+(360 minutes by default) before the arrival. A slow room that needs more still shows its
+computed minutes in `sensor.<zone>_preheat_minutes` (attribute `capped: true`) and
+starts exactly that long before the arrival, with reason `beyond_horizon`; raise the
+option for such a room. The simulation itself looks 48 hours ahead: a target the room
+only reaches later than that also gives `beyond_horizon` (minutes unknown) rather than
+`unreachable`, which is kept for a target above the maximum reachable temperature.
+
 The `reason` attribute of the preheat sensors explains why there is no value: for example
 `setpoint_below_current` (target followed from the climate, whose current setpoint is
 below the room temperature: no preheat; see the setback note above),
-`unreachable` (the target is above the max reachable temperature), `no_neighbor` (the
+`unreachable` (the target is above the max reachable temperature), `beyond_horizon`
+(the heat-up needs more than the longest preheat option, or more than 48 hours; see
+above), `no_neighbor` (the
 zone is coupled to its neighbours but none of their temperatures is known), `no_outdoor` (the
 model needs outdoor data but none is available: no sensor, no forecast and no reference
 learnt yet) or `unreliable` (the learnt parameters failed the plausibility check; the
@@ -294,8 +304,9 @@ forecasts clearly better.
 
 - **preheat minutes**: heating at full effort from now until the room crosses the
   target, using the weather forecast along the way (hourly → twice daily → daily →
-  current outdoor → the archive's seasonal mean); unreachable when the target is not
-  reached within 360 minutes, or is above the climate's `max_temp` (30 °C when unknown);
+  current outdoor → the archive's seasonal mean), simulated up to 48 hours; unreachable
+  when the target is above the climate's `max_temp` (30 °C when unknown) or the maximum
+  reachable temperature, `beyond_horizon` when it is not reached within 48 hours;
 - **coast**: the room cooling with the heating off, not below a setback setpoint the
   thermostat holds;
 - **preheat start**: the latest start time, found by bisection over the coast

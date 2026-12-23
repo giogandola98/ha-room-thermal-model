@@ -37,6 +37,7 @@ import numpy as np
 
 from .archive import HourlyArchive
 from .base import (
+    SIM_HORIZON_MINUTES,
     UNREACHABLE_MARGIN_K,
     ForecastPoint,
     ModelConfig,
@@ -989,8 +990,9 @@ class ZoneModel(ThermalModel):
             if o is None:
                 return None
             inp = Inputs(lambda _m, o=o: o, ring.neighbor[up.k0], None, q0, None, h or None)
-            cap = self.config.preheat_cap_minutes
-            m = time_to_target(p, None, up.t0_c, inp, Plan(0.0), "frozen", up.target_c, cap)
+            m = time_to_target(
+                p, None, up.t0_c, inp, Plan(0.0), "frozen", up.target_c, SIM_HORIZON_MINUTES
+            )
             return None if m is None or m <= 0 else (m, "frozen", o)
 
         self.log.merge(heatup_episodes(ring, predict, since_ts=since))
@@ -1376,7 +1378,9 @@ class ZoneModel(ThermalModel):
 
         def raw(s: Scenario) -> float | None:
             sc = effective_scenario(self.house, cap, s)
-            return time_to_target(p, self.house, start_c, inp, Plan(0.0), sc, target_c, cap)
+            return time_to_target(
+                p, self.house, start_c, inp, Plan(0.0), sc, target_c, SIM_HORIZON_MINUTES
+            )
 
         full = raw(scen)
         alone = together = None
@@ -1398,11 +1402,20 @@ class ZoneModel(ThermalModel):
             minutes = full * self._mult(quantile, wide) if quantile is not None else p50
             if together is not None and quantile is not None and quantile >= P80:
                 minutes = max(minutes, together)
-        reason["status"] = "ok" if minutes is not None else "unreachable"
+        # "unreachable" only above the maximum reachable temperature; a target the room
+        # reaches only after the 48-hour simulation is "beyond_horizon"; minutes above
+        # the lead cap are published with "capped" (the start is limited, not them)
+        above = t_max is not None and target_c > t_max + 1e-9
+        if minutes is not None:
+            reason["status"] = "ok"
+        else:
+            reason["status"] = "unreachable" if above else "beyond_horizon"
+        reason["capped"] = minutes is not None and minutes > cap
+        reason["lead_cap_minutes"] = cap
         status = self.status()
         return PreheatEstimate(
             minutes=minutes,
-            reachable=minutes is not None,
+            reachable=not above,
             target_c=target_c,
             start_c=start_c,
             outdoor_used_c=out_used,
@@ -1468,7 +1481,12 @@ class ZoneModel(ThermalModel):
         heat-up should already have started, the lead is the calibrated heat-up from
         now and the start is ``arrival − lead``, which is in the past. The caller's lead
         (``arrival − start``) is then the full heat-up from now, as in v0.5, instead of
-        the shorter time left until the arrival."""
+        the shorter time left until the arrival.
+
+        The lead never exceeds ``config.preheat_cap_minutes`` (the ``max_preheat_minutes``
+        option): a heat-up that needs more starts at ``arrival − cap`` (the caller reports
+        ``beyond_horizon``); ``None`` when heating would not reach the target within the
+        48-hour simulation (``SIM_HORIZON_MINUTES``) either."""
         p = self._params
         if p is None or not p.reliable:
             return None
@@ -1491,13 +1509,20 @@ class ZoneModel(ThermalModel):
         if start is None:
             if t_max is not None and goal < target_c:
                 return 0.0  # already near the maximum: start now
-            return None
+            # more heat-up than the lead cap: start at arrival − cap (beyond_horizon),
+            # provided heating reaches the goal at all within the 48-hour simulation
+            now_min = time_to_target(
+                p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
+            )
+            return None if now_min is None else total - cap
         if start <= 0.0 or total <= 0.0:
-            now_min = time_to_target(p, self.house, start_c, inp, Plan(0.0), scen, goal, cap)
+            now_min = time_to_target(
+                p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
+            )
             if now_min is None:
                 return None
-            return total - now_min * mult
-        lead = (max(0.0, total) - start) * mult
+            return total - min(now_min * mult, cap)
+        lead = min((max(0.0, total) - start) * mult, cap)
         return total - lead
 
     def hold_cost(self, target_c: float, outdoor_c: float | None) -> tuple[float, float] | None:

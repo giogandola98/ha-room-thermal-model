@@ -58,6 +58,11 @@ class ModelConfig:
         return 720.0 if self.emitter_type == "floor" else 360.0
 
 
+# How far the pre-heat simulations look (v0.5 used 48 h too). ``preheat_cap_minutes``
+# is not a horizon: it only limits the lead of preheat_start / preheat_now.
+SIM_HORIZON_MINUTES = 48 * 60.0
+
+
 @dataclass(frozen=True)
 class Sample:
     """One observation, already resampled on the model grid by the caller or the model.

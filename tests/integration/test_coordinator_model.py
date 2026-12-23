@@ -109,3 +109,57 @@ async def test_a_cancelled_model_job_keeps_the_lock_until_it_finishes(
         await first
     assert seen == [0]  # never ran next to the slow job
     assert not coordinator._lock.locked()
+
+
+# -- Phase 4 review: a slow room beyond the lead cap still pre-heats ---------------------
+
+SLOW = dict(
+    a=0.4, b_o=0.014, k_n=0.0, c=0.05, s=0.0, a1=0.0, tau_h_min=0.0, d_min=50,
+    terms=(), reliable=True, reason=None,
+)  # fmt: skip
+PREHEAT = f"sensor.{SLUG}_preheat_minutes"
+
+
+async def _slow_zone(hass: HomeAssistant, no_history: Any, **options: Any):
+    run = await hass.async_add_executor_job(
+        lambda: generate(
+            radiator_room(), days=10, start=dt_util.utcnow() - timedelta(days=10), sample_minutes=5
+        )
+    )
+    no_history.return_value = run.samples
+    set_inputs(hass)
+    arrival = dt_util.utcnow() + timedelta(hours=14)
+    hass.states.async_set(ARRIVAL, arrival.isoformat(), {"device_class": "timestamp"})
+    entry = await setup_entry(
+        hass, make_entry(hass, arrival=True, target_temperature=21.5, **options)
+    )
+    coordinator = entry.runtime_data
+    model = coordinator.model
+    model._params = model._params._replace(**SLOW)
+    model.fit_due = lambda _now: False  # keep the slow parameters
+    await coordinator.async_refresh()
+    return coordinator, arrival
+
+
+async def test_a_slow_room_starts_at_the_cap_with_beyond_horizon(
+    hass: HomeAssistant, no_history: Any
+) -> None:
+    """~10 h needed, cap 360 min: preheat_minutes keeps the computed minutes (capped),
+    the start is arrival − 360 min, the reason is beyond_horizon, not unreachable."""
+    coordinator, arrival = await _slow_zone(hass, no_history)
+    data = coordinator.data
+    assert data.status == "beyond_horizon"
+    assert data.lead_minutes == pytest.approx(360.0)
+    assert data.preheat_start == arrival - timedelta(minutes=360)
+    state = hass.states.get(PREHEAT)
+    assert float(state.state) > 360.0
+    assert state.attributes["capped"] is True
+    assert state.attributes["reason"] == "beyond_horizon"
+
+
+async def test_the_max_preheat_option_widens_the_lead(hass: HomeAssistant, no_history: Any) -> None:
+    coordinator, _ = await _slow_zone(hass, no_history, max_preheat_minutes=1440)
+    data = coordinator.data
+    assert coordinator.model_config.preheat_cap_minutes == 1440
+    assert data.status == "ok"
+    assert 360.0 < data.lead_minutes < 1440.0

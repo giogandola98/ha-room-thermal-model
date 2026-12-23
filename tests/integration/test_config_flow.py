@@ -154,6 +154,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
         "preheat_preset": "comfort",
         "max_sensor_age_minutes": 360,
         "lead_quantile": 0.8,
+        "max_preheat_minutes": 360,  # Phase 4 review: new option (default)
     }
     coordinator = entry.runtime_data
     assert coordinator.target_mode == "climate"

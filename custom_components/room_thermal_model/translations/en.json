@@ -86,7 +86,8 @@
           "preheat_preset": "Preheat preset",
           "max_sensor_age_minutes": "Maximum sensor age",
           "lead_quantile": "Preheat quantile",
-          "target_entity": "Target sensor"
+          "target_entity": "Target sensor",
+          "max_preheat_minutes": "Longest preheat"
         },
         "data_description": {
           "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
@@ -98,7 +99,8 @@
           "preheat_preset": "With the preset target mode: preset whose temperature (preset_temperatures.PRESET_temp (PRESET = this preset)) is the preheat target, e.g. comfort. Falls back to the fixed target when the thermostat does not expose it.",
           "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature.",
           "lead_quantile": "How cautious the preheat start is: the start uses the heat-up time that real heat-ups of this zone met this often (0.8 = ready in time about 4 times out of 5; 0.5 = central estimate).",
-          "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable."
+          "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable.",
+          "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes (default 360). A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon."
         }
       }
     }

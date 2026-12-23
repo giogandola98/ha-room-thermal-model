@@ -54,6 +54,7 @@ from .const import (
     CONF_HALF_LIFE_DAYS,
     CONF_HISTORY_DAYS,
     CONF_LEAD_QUANTILE,
+    CONF_MAX_PREHEAT_MINUTES,
     CONF_MAX_SENSOR_AGE_MINUTES,
     CONF_PREHEAT_PRESET,
     CONF_TARGET_ENTITY,
@@ -82,6 +83,7 @@ from .const import (
     SAVE_DELAY_SECONDS,
     SNAPSHOT_MIN_INTERVAL_S,
     STATUS_AT_TARGET,
+    STATUS_BEYOND_HORIZON,
     STATUS_LEARNING,
     STATUS_NO_OUTDOOR,
     STATUS_NO_TEMPERATURE,
@@ -303,6 +305,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             step_minutes=float(SAMPLE_INTERVAL_MINUTES),
             half_life_days=float(options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)),
             history_days=self.history_days,
+            max_preheat_minutes=_float_or_none(options.get(CONF_MAX_PREHEAT_MINUTES)),
         )
         self.model: ThermalModel = create_model(self.model_config)
         self.forecast: WeatherForecast | None = (
@@ -817,7 +820,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         elif estimate.reason.get("status") == "unreliable":
             status = STATUS_UNRELIABLE
         elif not estimate.reachable:
-            status = STATUS_UNREACHABLE
+            status = STATUS_UNREACHABLE  # above the maximum reachable temperature
+        elif estimate.reason.get("status") == STATUS_BEYOND_HORIZON:
+            status = STATUS_BEYOND_HORIZON  # not even within the 48-hour simulation
         elif estimate.minutes is None:
             status = STATUS_LEARNING
         elif target_source == TARGET_MODE_CLIMATE and indoor > target_c:
@@ -825,6 +830,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             status = STATUS_SETPOINT_BELOW_CURRENT
         elif estimate.minutes <= 0 or indoor >= target_c:
             status = STATUS_AT_TARGET
+        elif estimate.reason.get("capped") or (
+            lead is not None and lead >= self.model_config.preheat_cap_minutes - 1e-6
+        ):
+            # more heat-up than max_preheat_minutes: the start is arrival − the cap
+            status = STATUS_BEYOND_HORIZON
         else:
             status = STATUS_OK
         preheat_start = arrival - timedelta(minutes=lead) if arrival and lead is not None else None

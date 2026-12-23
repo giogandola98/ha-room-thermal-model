@@ -22,6 +22,10 @@ what is migrated and how to go back.
   runs it.
 - **Emitter lag**: the radiator's warm-up and afterglow (time constant and dead time) are
   learnt from the 3-hour forecast error instead of a pure dead time.
+- **Longest preheat** option (`max_preheat_minutes`, 360 min by default, 60–2880) and
+  the status `beyond_horizon`: a slow room whose heat-up needs more than the option starts
+  that long before the arrival and still shows its computed minutes (attribute `capped`),
+  instead of never pre-heating as `unreachable`. Predictions simulate up to 48 hours.
 - **Downgrade guard**: data written by a newer release make the setup fail with a repair
   issue instead of being overwritten.
 

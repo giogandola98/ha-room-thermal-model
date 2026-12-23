@@ -34,6 +34,8 @@ CONF_PREHEAT_PRESET: Final = "preheat_preset"
 CONF_TARGET_ENTITY: Final = "target_entity"
 CONF_MAX_SENSOR_AGE_MINUTES: Final = "max_sensor_age_minutes"
 CONF_LEAD_QUANTILE: Final = "lead_quantile"
+# longest lead of preheat_start / preheat_now (spec §3.3; None = 360 min, 720 for floor)
+CONF_MAX_PREHEAT_MINUTES: Final = "max_preheat_minutes"
 CONF_TARGET_TEMPERATURE: Final = "target_temperature"
 CONF_HALF_LIFE_DAYS: Final = "half_life_days"
 CONF_HISTORY_DAYS: Final = "history_days"
@@ -118,6 +120,9 @@ ARRIVAL_HOLD_MAX: Final = 180
 MAX_SENSOR_AGE_MIN: Final = 30
 MAX_SENSOR_AGE_MAX: Final = 1440
 LEAD_QUANTILE_MIN: Final = 0.5
+MAX_PREHEAT_MIN: Final = 60
+MAX_PREHEAT_MAX: Final = 2880
+DEFAULT_MAX_PREHEAT_MINUTES: Final = 360
 LEAD_QUANTILE_MAX: Final = 0.95
 
 # Runtime tuning
@@ -146,6 +151,9 @@ STATUS_OK: Final = "ok"
 STATUS_LEARNING: Final = "learning"
 STATUS_NO_TEMPERATURE: Final = "no_temperature"
 STATUS_UNREACHABLE: Final = "unreachable"
+# the heat-up needs more than max_preheat_minutes (or more than the 48-hour simulation):
+# the start is arrival − max_preheat_minutes
+STATUS_BEYOND_HORIZON: Final = "beyond_horizon"
 STATUS_NO_OUTDOOR: Final = "no_outdoor"
 STATUS_AT_TARGET: Final = "at_target"
 STATUS_UNRELIABLE: Final = "unreliable"  # learnt parameters are physically implausible

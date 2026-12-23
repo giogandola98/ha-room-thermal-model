@@ -109,6 +109,7 @@ class PreheatMinutesSensor(RTMSensor):
             "minutes_p50": _round(estimate.minutes_p50 if estimate else None, 1),
             "minutes_p80": _round(estimate.minutes_p80 if estimate else None, 1),
             "minutes_full_power": _round(estimate.minutes_full_power if estimate else None, 1),
+            "capped": bool(estimate.reason.get("capped")) if estimate else None,
             "band_correction_minutes": (
                 _round(estimate.minutes_p50 - estimate.minutes_full_power, 1)
                 if estimate
