@@ -1,15 +1,16 @@
 """Migration of v0.5 model states (versions 1–4) to the v1 state (version 5).
 
-Pure functions, no I/O (spec §3.8). Task 3.4 needs :func:`migrate_state_v4` so that
-:meth:`rtm_core.model.ZoneModel.from_dict` loads v0.5 states; Task 4.1 adds the store
-migration (``migrate_store_v1``) and the fixtures of every historical version.
+Pure functions, no I/O (spec §3.8): :func:`migrate_state_v4` (model state) and
+:func:`migrate_store_v1` (a whole v0.5 Store document: store 1.1–1.3, fixtures of every
+historical version in ``tests/fixtures``).
 
 v0.5 state → v1 state:
 
-1. the stored 5-minute grid becomes the fine ring (its last 14 days); the hours before
-   are rolled up into archive rows flagged ``F_LEGACY`` (emitter lag unknown, so the
-   archive windows recompute ``q`` from ``u_mean`` at fit time); the pending raw samples
-   are kept;
+1. every complete hour of the stored 5-minute grid (all of it, up to 30 days) is rolled
+   up into archive rows flagged ``F_LEGACY`` (emitter lag unknown, so the archive
+   windows recompute ``q`` from ``u_mean`` at fit time); the grid's last 14 days become
+   the fine ring. The fit never uses an archive hour the ring covers, and the ring's
+   own roll-up later replaces those legacy hours. The pending raw samples are kept;
 2. ``episode_errors`` (``[ts, predicted, measured, duty]``) become legacy episode-log
    entries;
 3. the v0.5 parameters are mapped to the new form until the first refit, so entities
@@ -22,6 +23,7 @@ v0.5 state → v1 state:
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
@@ -33,6 +35,18 @@ from .model import RING_DAYS
 from .ring import FineRing
 from .rollup import rollup
 from .types import F_LEGACY, ZoneParams
+
+V05_STATE_VERSIONS = (1, 2, 3, 4)
+STATE_VERSION = 5  # rtm_core.model.STATE_VERSION (not imported: model imports this module)
+V05_STORE_VERSION = 1
+MAIN_SCHEMA = 2
+ARCHIVE_SCHEMA = 1
+
+
+class UnsupportedStateError(ValueError):
+    """A document this code cannot migrate: a store major or a model state version that
+    is newer than it knows (written by a later release), or not a store document. The
+    caller must keep the file untouched (downgrade guard, Review Focus 5)."""
 
 
 def _legacy_params(params: Any) -> ZoneParams | None:
@@ -106,8 +120,9 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
     (an unreadable grid gives an empty ring, broken episode rows are skipped) instead of
     failing the load.
     """
-    if not isinstance(state, dict) or state.get("version") not in (1, 2, 3, 4):
-        raise ValueError("not a v0.5 model state")
+    if not isinstance(state, dict) or state.get("version") not in V05_STATE_VERSIONS:
+        version = state.get("version") if isinstance(state, dict) else None
+        raise UnsupportedStateError(f"not a v0.5 model state (version {version!r})")
     ring: FineRing | None = None
     try:
         grid = state.get("grid")
@@ -120,14 +135,14 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
     last_outdoor: float | None = None  # no outdoor value in the grid: none known
     if ring is not None and ring.start_ts is not None and len(ring):
         end = ring.end_ts or ring.start_ts
+        u = nan_array(ring.effort)
+        try:
+            rows = rollup(ring, u, None, math.floor(end / 3600.0) * 3600.0, u, None)
+        except ValueError:  # grid start off the step grid: nothing to keep
+            rows = []
+        archive_rows = [r._replace(flags=r.flags | F_LEGACY) for r in rows]
         cut = math.floor((end - RING_DAYS * 86400.0) / 3600.0) * 3600.0
         if ring.start_ts < cut:
-            u = nan_array(ring.effort)
-            try:
-                rows = rollup(ring, u, None, cut, u, None)
-            except ValueError:  # grid start off the step grid: nothing to keep
-                rows = []
-            archive_rows = [r._replace(flags=r.flags | F_LEGACY) for r in rows]
             ring.trim_before(cut)
         ring_dict = ring.to_dict()
         for k in range(len(ring) - 1, -1, -1):
@@ -145,7 +160,7 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
         p_dict["selection"] = []
     out_ref = state.get("outdoor_ref")
     return {
-        "version": 5,
+        "version": STATE_VERSION,
         "model": "ib",
         "migrated_from": int(state["version"]),
         "config": state.get("config") or {},
@@ -167,4 +182,59 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-__all__ = ["migrate_state_v4"]
+def migrate_store_v1(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """``(main_v2, archive_v1, backup)`` from a v0.5 Store document.
+
+    ``doc`` is the whole Store file (``{"version": 1, "minor_version": 1–3, "key",
+    "data"}``); it is not modified. Returned:
+
+    * ``main_v2`` — the data of the main store v2.1: the zone's store keys (``last_fit``,
+      ``bootstrapped``, ``inputs``, ``history_merged`` (0 for store 1.1), ``latch``
+      (unchanged, ``None`` before store 1.3) and any other key kept), ``schema`` 2, the
+      model state version 5 *without* its archive, and ``backfill_end_ts`` (the grid
+      start: the long-term statistics back-fill covers the days before it, spec §3.8
+      step 5; ``None`` without a grid);
+    * ``archive_v1`` — the data of the archive store v1: ``{"schema": 1, "archive": …}``
+      (``HourlyArchive.to_dict()``; ``ZoneModel.from_dict`` reads the main model state
+      with this ``archive`` key added);
+    * ``backup`` — a deep copy of the untouched v1 document, for the ``v1_backup``
+      store (a downgrade can restore it; migrating it again gives the same result).
+
+    Raises :class:`UnsupportedStateError` for a store major other than 1 (a newer
+    document must never be overwritten) or a model state newer than v0.5's. A model
+    state v0.5 itself could not read (no dict, version < 1) gives ``model: None`` (v0.5
+    started such a zone afresh too); the backup keeps it.
+    """
+    if not isinstance(doc, dict) or not isinstance(doc.get("data"), dict):
+        raise UnsupportedStateError("not a store document")
+    if doc.get("version") != V05_STORE_VERSION:
+        raise UnsupportedStateError(f"store version {doc.get('version')!r} is not 1")
+    backup = copy.deepcopy(doc)
+    data = copy.deepcopy(doc["data"])
+    old_model = data.get("model")
+    state: dict[str, Any] | None = None
+    archive: dict[str, Any] = HourlyArchive().to_dict()
+    backfill_end: float | None = None
+    version = old_model.get("version") if isinstance(old_model, dict) else None
+    if isinstance(version, int) and not isinstance(version, bool) and version > 4:
+        raise UnsupportedStateError(f"model state version {version} is newer than v0.5")
+    if version in V05_STATE_VERSIONS:
+        assert isinstance(old_model, dict)
+        state = migrate_state_v4(old_model)
+        archive = state.pop("archive")
+        grid = old_model.get("grid")
+        start = grid.get("start_ts") if isinstance(grid, dict) else None
+        if isinstance(start, (int, float)) and math.isfinite(start):
+            backfill_end = float(start)
+    main = {
+        **data,
+        "schema": MAIN_SCHEMA,
+        "model": state,
+        "history_merged": data.get("history_merged", 0),
+        "latch": data.get("latch"),
+        "backfill_end_ts": backfill_end,
+    }
+    return main, {"schema": ARCHIVE_SCHEMA, "archive": archive}, backup
+
+
+__all__ = ["UnsupportedStateError", "migrate_state_v4", "migrate_store_v1"]
