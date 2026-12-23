@@ -13,7 +13,9 @@ the v1 pipeline:
   rule with the last good set (:func:`~rtm_core.estimate.select_model`) → stability rule
   once ``ready`` (:func:`~rtm_core.estimate.limit_step`) → plausibility → rolling-origin
   evaluation (:func:`~rtm_core.evaluate.rolling_origin`) → calibration
-  (:class:`~rtm_core.calibrate.Calibration`).
+  (:class:`~rtm_core.calibrate.Calibration`) → with the neighbour term, the companion
+  node of the rest of the house (:func:`~rtm_core.estimate.fit_house` on 6-hour
+  windows, switched on per horizon by :func:`~rtm_core.estimate.validate_house`).
 - **predictions**: one forward simulator (:mod:`rtm_core.simulate`) for ``preheat``,
   ``coast`` and ``latest_start``; the minutes are calibrated by the logged
   ``actual / predicted`` ratios.
@@ -67,7 +69,15 @@ from .episodes import (
     detect_heatups,
     heatup_episodes,
 )
-from .estimate import C_MAX, fit_zone, limit_step, select_model
+from .estimate import (
+    C_MAX,
+    HOUSE_HORIZONS_H,
+    fit_house,
+    fit_zone,
+    limit_step,
+    select_model,
+    validate_house,
+)
 from .evaluate import (
     Status,
     cooling_exposure,
@@ -79,10 +89,16 @@ from .evaluate import (
     status_reasons,
 )
 from .features import (
+    ARCHIVE_DROP_FLAGS,
     COLD_REF_C,
+    HouseData,
+    RingPrep,
     Windows,
+    archive_q,
+    archive_weights,
     archive_window_mask,
     concat_windows,
+    house_windows,
     nan_array,
     prepare_ring,
     window_drop_mask,
@@ -112,7 +128,6 @@ OUTDOOR_REF_HOURS = 24.0
 SEASON_DAYS = 15  # archive seasonal outdoor mean: rows within ± this many days of year
 NEIGHBOR_CURRENT_MAX_AGE_S = 3 * 3600.0
 PARAM_HISTORY = 24  # fits kept to predict a heat-up with the data before it
-HOUSE_HORIZONS_H = (3, 6, 12, 24)  # horizons the companion node is validated on
 P50, P80, P90 = 0.5, 0.8, 0.9
 # no outdoor sensor and no weather entity (spec §3.5 "Neither: seasonal constant; status
 # no_outdoor, wider band"): the outdoor temperature is a level the fit learns ...
@@ -176,6 +191,34 @@ def _params_from_dict(d: Any) -> ZoneParams | None:
         return None
 
 
+def _house_to_dict(h: HouseParams | None) -> dict[str, Any] | None:
+    if h is None:
+        return None
+    return {
+        "a_h": h.a_h,
+        "b_h": h.b_h,
+        "k_z": h.k_z,
+        "c_h": h.c_h,
+        "enabled": bool(h.enabled),
+        "horizons_ok": [int(x) for x in h.horizons_ok],
+    }
+
+
+def _house_from_dict(d: Any) -> HouseParams | None:
+    """The persisted companion node (state key ``"house"``, written from Task 6.2 on;
+    older cores ignore the key, so a downgrade drops the node, never the state)."""
+    if not isinstance(d, dict):
+        return None
+    try:
+        vals = [float(d[k]) for k in ("a_h", "b_h", "k_z", "c_h")]
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        ok = tuple(int(x) for x in d.get("horizons_ok", ()) if int(x) in HOUSE_HORIZONS_H)
+        return HouseParams(*vals, bool(d.get("enabled", False)), ok)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _curve(
     now_ts: float, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
 ) -> list[tuple[float, float]]:
@@ -227,7 +270,8 @@ class ZoneModel(ThermalModel):
 
     def __init__(self, config: ModelConfig | None = None) -> None:
         self.config = config or ModelConfig()
-        self.house: HouseParams | None = None  # companion node (fitted from Task 6.2 on)
+        # the house signal q_h of the sibling zones (set_house_signal), not persisted
+        self._house_signal: np.ndarray | None = None
         self.reset()
 
     # -- state ----------------------------------------------------------------------------
@@ -309,6 +353,25 @@ class ZoneModel(ThermalModel):
         # the profile the running fit works with (published with its parameters)
         self._fit_season: tuple[float | None, float, dict[int, float]] | None = None
         self._calibration = Calibration.from_log(self.log, 0.0)
+        self.house: HouseParams | None = None  # companion node of the rest of the house
+        self._house_scores: dict[str, Any] = {}
+
+    def set_house_signal(self, q_h: np.ndarray | None) -> None:
+        """The house signal ``q_h`` of the companion node (spec §3.1): the lagged mean heat
+        signal of the zone's *heated* sibling zones (other zones whose room sensor is
+        among this zone's neighbours; unheated siblings, whose signal is always 0, are left
+        out of the mean so that ``together`` — the siblings heat with this zone — is
+        ``q_h = q``), as ``(n, 2)`` rows ``(UTC epoch s of the hour start, hour mean
+        0..1)``, e.g. the siblings' archive ``q_mean``. ``None``: no heated sibling or
+        unknown, ``q_h = 0``. Used by the next fits; not persisted (the caller sets it
+        before each fit). The only coupling between zones."""
+        if q_h is None:
+            self._house_signal = None
+            return
+        arr = np.asarray(q_h, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError("set_house_signal: expected (n, 2) rows of (ts, q_h)")
+        self._house_signal = arr[np.argsort(arr[:, 0], kind="stable")].copy()
 
     # -- data ingestion -------------------------------------------------------------------
     def load_history(self, samples: Iterable[Sample], replace: bool = False) -> None:
@@ -868,7 +931,9 @@ class ZoneModel(ThermalModel):
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
+        house, house_scores = self._fit_house(ring, cols, new, nb, prep)
         self._published = (new, self._fit_season)
+        self.house, self._house_scores = house, house_scores
         self._params_fit_ts = now_ts
         if new.reliable:
             self._last_good = new
@@ -929,9 +994,134 @@ class ZoneModel(ThermalModel):
             "model_status": str(status),
             "ring_rows": len(ring),
             "archive_rows": len(cols["ts"]) if "ts" in cols else 0,
+            "house": self._house_summary(),
             "fit_seconds": round(time.perf_counter() - t_start, 3),
         }
         return dict(self._summary)
+
+    # -- companion node -------------------------------------------------------------------
+    def _house_data(
+        self,
+        ring: FineRing,
+        cols: dict[str, np.ndarray],
+        p: ZoneParams,
+        prep: RingPrep | None = None,
+    ) -> HouseData | None:
+        """The zone's hours for the companion node: the archive hours before the ring and
+        the ring's complete hours (hour means of the change-point-interpolated room, the
+        neighbour and outdoor readings and ``q`` at the lag of ``p``; an hour with an
+        excluded, glitch or window row has no room value), on one consecutive-hour grid,
+        with the house signal aligned to it. ``None`` without measured outdoor (a zone on
+        the seasonal profile has no companion node). ``prep``: the fit's
+        :func:`~rtm_core.features.prepare_ring` of ``ring``."""
+        lag = (p.tau_h_min, p.d_min)
+        parts: list[dict[str, np.ndarray]] = []
+        if len(cols.get("ts", ())):
+            q, _, _ = archive_q(cols, *lag, error=False)
+            bad = (np.asarray(cols["flags"], dtype=np.int64) & ARCHIVE_DROP_FLAGS) != 0
+            o_s = np.asarray(cols["out_sensor"], dtype=float)
+            parts.append(
+                {
+                    "ts": np.asarray(cols["ts"], dtype=float),
+                    "t": np.where(bad, np.nan, np.asarray(cols["t_mean"], dtype=float)),
+                    "nb": np.asarray(cols["nb_mean"], dtype=float),
+                    "out": np.where(np.isfinite(o_s), o_s, np.asarray(cols["out_weather"], float)),
+                    "q": q,
+                    "sun": np.asarray(cols["sun"], dtype=float),
+                    "valid_min": np.asarray(cols["valid_min"], dtype=float),
+                }
+            )
+        per = int(round(60.0 / ring.step_minutes))
+        if ring.start_ts is not None and len(ring) >= per and 60.0 % ring.step_minutes == 0:
+            prep = prep or prepare_ring(ring)
+            ts = self._ring_ts(ring)
+            k0 = int((-ring.start_ts % 3600.0) // ring.step_s)  # first row of a full hour
+            hours = (len(ring) - k0) // per
+            if hours > 0:
+                sl = slice(k0, k0 + hours * per)
+
+                def mean(x: np.ndarray) -> np.ndarray:
+                    x = np.asarray(x, dtype=float)[sl].reshape(hours, per)
+                    cnt = np.isfinite(x).sum(axis=1)
+                    with np.errstate(invalid="ignore"):
+                        return np.where(cnt > 0, np.nansum(x, axis=1) / np.maximum(cnt, 1), np.nan)
+
+                t_rows = np.where(prep.point_bad | prep.window, np.nan, prep.t)
+                bad = (prep.point_bad | prep.window)[sl].reshape(hours, per).any(axis=1)
+                o_s, o_w = mean(nan_array(ring.outdoor)), mean(nan_array(ring.weather))
+                valid = np.isfinite(nan_array(ring.indoor)[sl].reshape(hours, per)).sum(axis=1)
+                parts.append(
+                    {
+                        "ts": ts[sl][::per],
+                        "t": np.where(bad, np.nan, mean(t_rows)),
+                        "nb": mean(nan_array(ring.neighbor)),
+                        "out": np.where(np.isfinite(o_s), o_s, o_w),
+                        "q": mean(self._q(ring, lag)),
+                        "sun": np.full(hours, np.nan),
+                        "valid_min": valid * ring.step_minutes,
+                    }
+                )
+        if not parts:
+            return None
+        cat = {k: np.concatenate([d[k] for d in parts]) for k in parts[0]}
+        if not np.isfinite(cat["out"]).any():
+            return None
+        t0 = float(cat["ts"].min())
+        pos = np.round((cat["ts"] - t0) / 3600.0).astype(np.int64)
+        n = int(pos.max()) + 1
+        grid = {k: np.full(n, np.nan) for k in cat if k != "ts"}
+        for k, v in grid.items():
+            v[pos] = cat[k]
+        w = np.zeros(n)
+        w[pos] = archive_weights(cat["ts"], cat["valid_min"])
+        if self._house_signal is None:
+            q_h = np.zeros(n)
+        else:
+            sig = self._house_signal
+            q_h = np.full(n, np.nan)
+            hp = np.round((sig[:, 0] - t0) / 3600.0).astype(np.int64)
+            on = (hp >= 0) & (hp < n) & (np.abs(sig[:, 0] - (t0 + hp * 3600.0)) < 1.0)
+            q_h[hp[on]] = sig[on, 1]
+        return HouseData(
+            ts=t0 + np.arange(n) * 3600.0,
+            t=grid["t"],
+            nb=grid["nb"],
+            out=grid["out"],
+            q=grid["q"],
+            q_h=q_h,
+            sun=np.nan_to_num(grid["sun"]),
+            w=w,
+        )
+
+    def _fit_house(
+        self,
+        ring: FineRing,
+        cols: dict[str, np.ndarray],
+        p: ZoneParams,
+        nb: np.ndarray | None,
+        prep: RingPrep | None = None,
+    ) -> tuple[HouseParams | None, dict[str, Any]]:
+        """The companion node for the parameters ``p`` about to be published: ``None``
+        when there is nothing to choose (no neighbour term or sensor, ``p`` not reliable,
+        no measured outdoor), else the fitted node, switched on per horizon by the
+        held-out comparison."""
+        if nb is None or not p.reliable or room_terms(p)[0] <= 0:
+            return None, {}
+        if self._fit_season is not None and self._fit_season[0] is not None:
+            return None, {"reason": "no_outdoor"}  # the archive carries the seasonal profile
+        data = self._house_data(ring, cols, p, prep)
+        if data is None:
+            return None, {"reason": "no_outdoor"}
+        win = house_windows(data)
+        house = fit_house(win)
+        house, scores = validate_house(p, data, win, house)
+        return house, {**scores, "windows": int(len(win.y))}
+
+    def _house_summary(self) -> dict[str, Any] | None:
+        h = self.house
+        if h is None:
+            return None
+        return {**_house_to_dict(h), **self._house_scores, "signal": self._house_signal is not None}
 
     def _rolling_fit(self, chosen: ZoneParams, quantum: float):
         """``fit(cols, ring_before)`` of :func:`rolling_origin`: the selected structure
@@ -1346,8 +1536,13 @@ class ZoneModel(ThermalModel):
         q0, h = self._transit(p, u, len(u))
         return Inputs(out_fn, self._current_neighbor(), None, q0, floor_c, h or None)
 
-    def _max_reachable(self, p: ZoneParams, out_c: float, max_c: float | None) -> float | None:
-        """Steady state at full heat with the outdoor ``out_c`` and the neighbours now."""
+    def _max_reachable(
+        self, p: ZoneParams, out_c: float, max_c: float | None, scenario: Scenario = "frozen"
+    ) -> float | None:
+        """Steady state at full heat with the outdoor ``out_c``: with the neighbours now
+        (``scenario`` ``"frozen"``, or without an enabled companion node), else with the
+        rest of the house at its own steady state under the scenario (``together``: the
+        siblings heat too, ``q_h = 1``; ``alone``: ``q_h = 0``)."""
         k_n, s, a1 = room_terms(p)
         del s
         nb = self._current_neighbor()
@@ -1358,12 +1553,23 @@ class ZoneModel(ThermalModel):
             return None
         a_eff = p.a + a1 * (COLD_REF_C - out_c)
         t_inf = (a_eff + p.b_o * out_c + k_n * (nb or 0.0) + p.c) / loss
+        h = self.house
+        if scenario != "frozen" and h is not None and h.enabled and k_n > 0:
+            # 0 = M·x + g with x = (T, T_nb): the coupled steady state
+            m11, m12, m21, m22 = -loss, k_n, h.k_z, -(h.b_h + h.k_z)
+            g1 = a_eff + p.b_o * out_c + p.c
+            g2 = h.a_h * (1.0 if scenario == "together" else 0.0) + h.c_h + h.b_h * out_c
+            det = m11 * m22 - m12 * m21
+            if det > 1e-12:  # a stable house (else: the neighbours now)
+                t_inf = (-g1 * m22 + m12 * g2) / det
         return min(t_inf, max_c) if max_c is not None else t_inf
 
     def _scenarios(self, scenario: str) -> Scenario:
-        if scenario in ("together", "alone"):
+        if self.house is None or not self.house.enabled:
+            return "frozen"  # nothing to choose without an enabled companion node
+        if scenario in ("together", "alone", "frozen"):
             return scenario  # type: ignore[return-value]
-        return "together" if self.house is not None and self.house.enabled else "frozen"
+        return "together"
 
     def _status_estimate(
         self, start_c: float | None, target_c: float, status: str, reason: dict[str, Any]
@@ -1406,18 +1612,29 @@ class ZoneModel(ThermalModel):
         inp = self._inputs(p, out_fn, now=now)
         scen = self._scenarios(scenario)
 
-        def raw(s: Scenario) -> float | None:
-            sc = effective_scenario(self.house, cap, s)
-            return time_to_target(
-                p, self.house, start_c, inp, Plan(0.0), sc, target_c, SIM_HORIZON_MINUTES
-            )
+        def raw(s: Scenario) -> tuple[float | None, Scenario]:
+            """Minutes under ``s`` and the scenario simulated: the companion node only
+            where it was validated over the horizon the heat-up covers (the time to the
+            target), else frozen neighbours."""
 
-        full = raw(scen)
+            def ttt(sc: Scenario) -> float | None:
+                return time_to_target(
+                    p, self.house, start_c, inp, Plan(0.0), sc, target_c, SIM_HORIZON_MINUTES
+                )
+
+            h = self.house
+            if s != "frozen" and h is not None and h.enabled and h.horizons_ok:
+                m = ttt(s)
+                if m is not None and effective_scenario(h, m, s) == s:
+                    return m, s
+            return ttt("frozen"), "frozen"
+
+        full, used = raw(scen)
         alone = together = None
         if self.house is not None and self.house.enabled:
-            alone, together = raw("alone"), raw("together")
+            alone, together = raw("alone")[0], raw("together")[0]
         out_used = out_fn(0.0)
-        t_max = self._max_reachable(p, out_used, max_c)
+        t_max = self._max_reachable(p, out_used, max_c, used)
         if full is not None and t_max is not None and target_c > t_max + 1e-9 and full > 0:
             full = None  # the cap (max setpoint) holds the room below the target
         wide = source == "seasonal_constant"
@@ -1527,14 +1744,14 @@ class ZoneModel(ThermalModel):
         total = (arrival - now).total_seconds() / 60.0
         cap = self.config.preheat_cap_minutes
         goal = target_c
-        t_max = self._max_reachable(p, out_fn(max(0.0, total)), max_c)
+        # the simulation runs from now to the arrival (coast, then heat-up): that horizon
+        # must be validated for the companion node, not only the pre-heat cap
+        scen = effective_scenario(self.house, max(total, 0.0), self._scenarios(scenario))
+        t_max = self._max_reachable(p, out_fn(max(0.0, total)), max_c, scen)
         if t_max is not None and goal > t_max:
             goal = t_max - margin_k
         floor = floor_c if floor_c is not None and floor_c < start_c else None
         inp = self._inputs(p, out_fn, floor, now)
-        # the simulation runs from now to the arrival (coast, then heat-up): that horizon
-        # must be validated for the companion node, not only the pre-heat cap
-        scen = effective_scenario(self.house, max(total, 0.0), self._scenarios(scenario))
         mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
         start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
         if start is None:
@@ -1582,6 +1799,7 @@ class ZoneModel(ThermalModel):
             "last_outdoor_ts": self._last_outdoor_ts,
             "archive": self.archive.to_dict(),
             "params": _params_to_dict(self._params),
+            "house": _house_to_dict(self.house),
             "last_good": _params_to_dict(self._last_good),
             "params_fit_ts": self._params_fit_ts,
             "history": [[end, _params_to_dict(p)] for end, p in self._history],
@@ -1677,6 +1895,7 @@ class ZoneModel(ThermalModel):
         model._heatups = int(data.get("heatups") or 0)
         model._was_ready = bool(data.get("was_ready", False))
         model._summary = data.get("summary") or {}
+        model.house = _house_from_dict(data.get("house"))
         model._calibration = Calibration.from_log(
             model.log, model._last_fit_ts or model._last_sample_ts or 0.0
         )

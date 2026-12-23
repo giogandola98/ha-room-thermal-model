@@ -85,11 +85,13 @@ class HouseParams(NamedTuple):
 
         dT_nb/dt = a_h·q_h − b_h·(T_nb − T_out) − k_z·(T_nb − T) + c_h
 
-    ``T_nb`` = the zone's neighbour mean, ``q_h`` = the lagged heat signal of the sibling
-    zones (:mod:`rtm_core.simulate`: this zone's ``q`` under the ``together`` scenario, 0
-    under ``alone``). ``enabled`` = the node beats frozen neighbours on held-out data;
-    ``horizons_ok`` = horizons (h) where it does. Fitted from Task 6.2 on; the simulator
-    already takes it.
+    ``T_nb`` = the zone's neighbour mean, ``q_h`` = the lagged mean heat signal of the
+    heated sibling zones (fitted with the recorded one,
+    :meth:`rtm_core.model.ZoneModel.set_house_signal`; simulated as this zone's ``q``
+    under the ``together`` scenario, 0 under ``alone``). Fitted on 6-hour windows by
+    :func:`rtm_core.estimate.fit_house`; ``enabled`` / ``horizons_ok`` (h) set by
+    :func:`rtm_core.estimate.validate_house`: the horizons where its held-out error is
+    not above frozen neighbours, enabled when one of them is ≥ 3 % better.
     """
 
     a_h: float

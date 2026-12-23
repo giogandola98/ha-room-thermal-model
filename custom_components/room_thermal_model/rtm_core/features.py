@@ -531,6 +531,31 @@ def recompute_error(full_u: np.ndarray, tau_h_min: float, d_min: float) -> np.nd
     return np.abs(q[0] - q[1])
 
 
+def archive_q(
+    cols: dict[str, np.ndarray], tau_h_min: float, d_min: float, *, error: bool = True
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(q, same, err)`` of each archive hour at the emitter lag ``(τ_h, d)``: the stored
+    ``q_mean`` where the hour was rolled up with that lag (``same``), else the hour mean
+    of the state recomputed from ``u_mean`` (:func:`rtm_core.lag.hourly_state` on the
+    consecutive-hour grid) with its error bound ``err`` (:func:`recompute_error`; 0 where
+    ``same``; all 0 with ``error`` False, which skips the bound's cost)."""
+    ts = np.asarray(cols["ts"])
+    n = len(ts)
+    qm = np.asarray(cols["q_mean"], dtype=float)
+    q_tau = np.asarray(cols.get("q_tau_min", np.full(n, np.nan)), dtype=float)
+    q_d = np.asarray(cols.get("q_d_min", np.full(n, np.nan)), dtype=float)
+    same = (q_tau == float(tau_h_min)) & (q_d == float(d_min))  # NaN: unknown lag
+    err = np.zeros(n)
+    if n and not same.all():
+        pos = ((ts - ts.min()) // HOUR_S).astype(np.int64)
+        full = np.full(int(pos.max()) + 1, np.nan)
+        full[pos] = np.asarray(cols["u_mean"], dtype=float)
+        qm = np.where(same, qm, hourly_state(full, tau_h_min, d_min)[pos])
+        if error:
+            err = np.where(same, 0.0, recompute_error(full, tau_h_min, d_min)[pos])
+    return qm, same, err
+
+
 def windows_from_archive(
     cols: dict[str, np.ndarray],
     out: np.ndarray | None = None,
@@ -588,17 +613,9 @@ def windows_from_archive(
     qm = np.asarray(cols["q_mean"], dtype=float)
     recomputed = np.ones(len(ts), dtype=bool)  # q of the hour not known at the asked lag
     if tau_h_min is not None and len(ts):
-        n = len(ts)
-        q_tau = np.asarray(cols.get("q_tau_min", np.full(n, np.nan)), dtype=float)
-        q_d = np.asarray(cols.get("q_d_min", np.full(n, np.nan)), dtype=float)
-        same = (q_tau == float(tau_h_min)) & (q_d == float(d_min))  # NaN: unknown lag
+        qm, same, err = archive_q(cols, tau_h_min, d_min)
         recomputed = ~same
         if not same.all():
-            pos = ((ts - ts.min()) // HOUR_S).astype(np.int64)
-            full = np.full(int(pos.max()) + 1, np.nan)
-            full[pos] = u
-            qm = np.where(same, qm, hourly_state(full, tau_h_min, d_min)[pos])
-            err = recompute_error(full, tau_h_min, d_min)[pos]
             w_err = 1.0 / (1.0 + (err / sigma_q) ** 2)  # NaN: unknown state
             weights = np.where(same, weights, weights * np.nan_to_num(w_err))
     lo, hi = SWITCH_HOUR_U
@@ -652,6 +669,71 @@ def concat_windows(*parts: Windows) -> Windows:
         )
 
     return Windows(**cols, throttled=flags("throttled"), recomputed=flags("recomputed"))
+
+
+HOUSE_WINDOW_H = 6  # companion node windows (Task 6.2: 1-hour windows drift at 24 h)
+
+
+class HouseData(NamedTuple):
+    """Hourly data of a zone for its companion node, on a consecutive UTC-hour grid
+    (``ts`` steps of 3600 s; NaN = missing): hour means of the room ``t``, the neighbour
+    mean ``nb``, the outdoor ``out``, the zone's emitter state ``q`` (at the lag of its
+    parameters), the house signal ``q_h`` (the lagged mean heat signal of the heated
+    sibling zones; 0 when unknown), the solar index ``sun`` (0 = none) and the archive
+    weight ``w`` of each hour (:func:`archive_weights`)."""
+
+    ts: np.ndarray
+    t: np.ndarray
+    nb: np.ndarray
+    out: np.ndarray
+    q: np.ndarray
+    q_h: np.ndarray
+    sun: np.ndarray
+    w: np.ndarray
+
+
+def house_windows(data: HouseData, hours: int = HOUSE_WINDOW_H, stride: int = 1) -> Windows:
+    """Integral windows of the companion equation (spec §3.1)::
+
+        dT_nb/dt = a_h·q_h − b_h·(T_nb − T_out) − k_z·(T_nb − T) + c_h
+
+    over ``hours`` (6) hours, one starting every ``stride`` hours, mapped on
+    :class:`Windows` so that the same normal equations fit it (``a``→``a_h``,
+    ``b_o``→``b_h``, ``k_n``→``k_z``, ``c``→``c_h``): ``y = nb[k+H] − nb[k]``, ``Iq`` =
+    ∫q_h, ``Iout`` = ∫(T_nb − T_out), ``Inb`` = ∫(T_nb − T), trapezoid over the ``H + 1``
+    hour means (the difference of two hour means is the mean of the ``H``-hour changes
+    starting inside the first hour, and so are the trapezoid integrals). A window needs
+    every hour ``k..k+H`` with ``t``, ``nb``, ``out``, ``q_h`` and a weight > 0; its
+    weight is the mean of theirs. ``Isun`` / ``Iq_cold`` are NaN (not used)."""
+    n = len(data.ts)
+    if n <= hours:
+        return Windows(*([np.empty(0)] * 9))
+    t, nb, out, qh, w = (
+        np.asarray(x, dtype=float) for x in (data.t, data.nb, data.out, data.q_h, data.w)
+    )
+    ok = np.isfinite(t) & np.isfinite(nb) & np.isfinite(out) & np.isfinite(qh) & (w > 0)
+    c_ok = _csum(~ok)
+    ks = np.arange(0, n - hours, stride)
+    ks = ks[c_ok[ks + hours + 1] - c_ok[ks] == 0]
+    ke = ks + hours
+
+    def trapz(x: np.ndarray) -> np.ndarray:
+        c = _csum(np.where(ok, x, 0.0))
+        return c[ke + 1] - c[ks] - 0.5 * (x[ks] + x[ke])
+
+    m = len(ks)
+    c_w = _csum(np.where(ok, w, 0.0))
+    return Windows(
+        y=nb[ke] - nb[ks],
+        Iq=trapz(qh),
+        Iout=trapz(nb - out),
+        Inb=trapz(nb - t),
+        Isun=np.full(m, np.nan),
+        Iq_cold=np.full(m, np.nan),
+        hours=np.full(m, float(hours)),
+        w=(c_w[ke + 1] - c_w[ks]) / (hours + 1),
+        ts=np.asarray(data.ts, dtype=float)[ks],
+    )
 
 
 OFFSET_DAYS = 30  # neighbour offsets: the mean over this many days of data

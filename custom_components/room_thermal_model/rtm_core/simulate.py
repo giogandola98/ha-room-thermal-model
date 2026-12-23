@@ -117,14 +117,7 @@ def _coupled(
     floor_c: float | None,
 ) -> np.ndarray:
     """``T`` after each step, with ``T_nb`` simulated by the companion node."""
-    k_n, _, _ = room_terms(p)
-    M = np.array([[-(p.b_o + k_n), k_n], [house.k_z, -(house.b_h + house.k_z)]], dtype=float)
-    dt = STEP_MIN / 60.0
-    aug = np.zeros((4, 4))
-    aug[:2, :2] = M * dt
-    aug[:2, 2:] = np.eye(2) * dt
-    E = _expm(aug)
-    phi, gam = E[:2, :2], E[:2, 2:]  # x+ = Φ·x + Γ·g, Γ = ∫₀^dt e^{M s} ds
+    phi, gam = step_matrices(p, house, STEP_MIN)  # x+ = Φ·x + Γ·g, Γ = ∫₀^dt e^{M s} ds
     g_T = room_drive(p, q, out, sun) + p.b_o * out
     g_nb = house.a_h * q_h + house.c_h + house.b_h * out
     x = np.array([t0_c, nb0], dtype=float)
@@ -134,6 +127,62 @@ def _coupled(
         if floor_c is not None and x[0] < floor_c:
             x[0] = floor_c
         res[j] = x[0]
+    return res
+
+
+def step_matrices(
+    p: ZoneParams, house: HouseParams, step_min: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(Φ, Γ)`` of the coupled room / rest-of-house update over ``step_min`` minutes:
+    ``x+ = Φ·x + Γ·g`` with ``x = (T, T_nb)`` and the drives ``g`` held over the step."""
+    k_n, _, _ = room_terms(p)
+    M = np.array([[-(p.b_o + k_n), k_n], [house.k_z, -(house.b_h + house.k_z)]], dtype=float)
+    dt = step_min / 60.0
+    aug = np.zeros((4, 4))
+    aug[:2, :2] = M * dt
+    aug[:2, 2:] = np.eye(2) * dt
+    E = _expm(aug)
+    return E[:2, :2], E[:2, 2:]
+
+
+def hourly_rollouts(
+    p: ZoneParams,
+    house: HouseParams | None,
+    T0: np.ndarray,
+    nb0: np.ndarray,
+    q: np.ndarray,
+    q_h: np.ndarray,
+    out: np.ndarray,
+    sun: np.ndarray,
+) -> np.ndarray:
+    """Room temperature after each 1-hour step of many runs at once (the companion
+    node's held-out comparison, :func:`rtm_core.estimate.validate_house`): ``T0`` /
+    ``nb0`` ``(runs,)``, inputs ``(runs, steps)`` held over each step; ``house`` ``None``
+    = the neighbours frozen at ``nb0``, else ``T_nb`` simulated by the companion node
+    with the house signal ``q_h`` (whatever ``house.enabled`` says: the comparison
+    decides it). Returns ``(runs, steps)``."""
+    k_n, _, _ = room_terms(p)
+    drive = room_drive(p, q, out, sun)
+    T = np.array(T0, dtype=float)
+    res = np.empty(q.shape)
+    if house is None:
+        loss = p.b_o + k_n
+        decay = math.exp(-loss)
+        for j in range(q.shape[1]):
+            teq = (p.b_o * out[:, j] + k_n * nb0 + drive[:, j]) / loss
+            T = teq + (T - teq) * decay
+            res[:, j] = T
+        return res
+    phi, gam = step_matrices(p, house, 60.0)
+    nb = np.array(nb0, dtype=float)
+    g_T = drive + p.b_o * out
+    g_nb = house.a_h * q_h + house.c_h + house.b_h * out
+    for j in range(q.shape[1]):
+        T, nb = (
+            phi[0, 0] * T + phi[0, 1] * nb + gam[0, 0] * g_T[:, j] + gam[0, 1] * g_nb[:, j],
+            phi[1, 0] * T + phi[1, 1] * nb + gam[1, 0] * g_T[:, j] + gam[1, 1] * g_nb[:, j],
+        )
+        res[:, j] = T
     return res
 
 
