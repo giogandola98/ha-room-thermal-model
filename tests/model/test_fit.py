@@ -224,3 +224,30 @@ def test_window_openings_in_the_archive_are_flagged_for_the_fit_only():
     hit = {int(t) for t, k in zip(ts, mask, strict=True) if k}
     assert sum(h in hit or h + 3600 in hit for h in opened) >= 0.75 * len(opened)
     assert len(hit) <= 0.06 * len(ts)  # an opening marks its hour and the next two
+
+
+@pytest.mark.parametrize("name", sorted(syn.ROOMS))
+def test_the_archive_window_mask_spares_a_room_without_openings(name):
+    """Fix round 2: on a year of hours without any opening (``seasonal_archive``), the
+    detector marks under 0.5 % of the heating hours."""
+    from rtm_core.features import archive_window_mask
+
+    cols = syn.seasonal_archive(syn.ROOMS[name](), 365)
+    mask = archive_window_mask(cols)
+    heating = np.asarray(cols["u_mean"], dtype=float) > 0.3
+    assert heating.sum() > 0
+    assert (mask & heating).sum() < 0.005 * heating.sum(), (mask & heating).sum()
+
+
+def test_the_archive_window_hold_follows_the_clock_not_the_array():
+    from rtm_core.features import ARCHIVE_DROP_MIN_HOURS, archive_window_mask
+
+    n = ARCHIVE_DROP_MIN_HOURS + 10
+    ts = np.arange(n, dtype=float) * 3600.0
+    ts[21:] += 10 * 3600.0  # a 10-h gap after hour 20
+    t = np.full(n, 20.0)
+    cols = {"ts": ts, "t_start": t.copy(), "t_end": t.copy(), "t_mean": t.copy()}
+    cols["t_end"][20] = 17.0  # a 3 K fall in hour 20
+    mask = archive_window_mask(cols)
+    assert mask[20]
+    assert not mask[21] and not mask[22]  # 11 and 12 h later: outside the 2-h hold

@@ -208,14 +208,16 @@ def archive_window_mask(cols: dict[str, np.ndarray]) -> np.ndarray:
 
     The hour's drop is its fall ``t_start − t_end``, or twice its dip below both ends
     ``min(t_start, t_end) − t_mean`` (an opening that recovered within the hour),
-    whichever is larger. Hours whose drop exceeds ``DROP_K`` (0.6 K) and the room's own
-    99th-percentile hourly drop are marked, with the ``ARCHIVE_DROP_HOLD_H`` (2) hours
-    after them (the walls cooled less than the air). Fewer than
-    ``ARCHIVE_DROP_MIN_HOURS`` hours with a drop mark nothing."""
+    whichever is larger. Like :func:`window_drop_mask`, an hour is marked when its drop
+    exceeds ``DROP_K`` (0.6 K) and ``DROP_REL`` (1.5) × the room's own 99th-percentile
+    hourly drop; the hours that start within ``ARCHIVE_DROP_HOLD_H`` (2) hours after it
+    are marked too (by timestamp: a gap in the archive ends the hold). With fewer than
+    ``ARCHIVE_DROP_MIN_HOURS`` hours that have a drop value, nothing is marked."""
     n = len(cols.get("ts", ()))
     mark = np.zeros(n, dtype=bool)
     if n == 0:
         return mark
+    ts = np.asarray(cols["ts"], dtype=float)
     t0 = np.asarray(cols["t_start"], dtype=float)
     t1 = np.asarray(cols["t_end"], dtype=float)
     tm = np.asarray(cols["t_mean"], dtype=float)
@@ -223,10 +225,12 @@ def archive_window_mask(cols: dict[str, np.ndarray]) -> np.ndarray:
     fin = drop[np.isfinite(drop)]
     if fin.size < ARCHIVE_DROP_MIN_HOURS:
         return mark
-    hit = np.isfinite(drop) & (drop > max(DROP_K, float(np.percentile(fin, 99))))
-    mark |= hit
-    for h in range(1, ARCHIVE_DROP_HOLD_H + 1):
-        mark[h:] |= hit[:-h]
+    cut = max(DROP_K, DROP_REL * float(np.percentile(fin, 99)))
+    hit = np.flatnonzero(np.isfinite(drop) & (drop > cut))
+    hold = ARCHIVE_DROP_HOLD_H * 3600.0 + 1.0
+    for i in hit:
+        j = int(np.searchsorted(ts, ts[i] + hold, "left"))
+        mark[i:j] = True
     return mark
 
 
