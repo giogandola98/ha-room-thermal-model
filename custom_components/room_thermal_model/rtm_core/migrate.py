@@ -321,7 +321,8 @@ def upgrade_store_v1(
       downgrade period is merged once; the backup is kept as it is
       (``backup_to_write`` ``None``);
     * no main at all (``doc`` ``None``: the main store was lost) is the same case: the
-      zone comes back from the backup;
+      zone comes back from the backup, unlatched (the backup's latch was armed for an
+      arrival that is long past);
     * a main that kept learning under v0.5 (at least as many grid rows) is migrated and
       becomes the new backup, unless the existing backup holds more v0.5 heat-up
       episodes: the backup exists to restore v0.5, and its episode history (calibration
@@ -337,6 +338,7 @@ def upgrade_store_v1(
         if backup is None:
             raise UnsupportedStateError("no main document and no backup")
         main, from_backup, _ = migrate_store_v1(backup)
+        main["latch"] = None
         main["history_merged"] = 0
         return main, _merge_archives(archive, from_backup), None
     if backup is not None and _grid_rows(doc) < _grid_rows(backup):

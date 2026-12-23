@@ -17,7 +17,6 @@ Concurrency rules:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -538,8 +537,13 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         task, self._hourly_task = self._hourly_task, None
         if task is not None and not task.done():
             task.cancel()  # a model job in it finishes first (_async_locked_job)
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                # the hourly job's own cancel is expected; a cancel of the unload is not
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
         await self._async_flush_samples()
         await self._async_snapshot(force=True)
         await self.storage.async_save(self._store_data())

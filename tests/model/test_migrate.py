@@ -411,3 +411,28 @@ def test_a_winning_main_does_not_replace_a_backup_with_more_episodes():
     old_backup["data"]["model"]["episode_errors"] = []
     _, _, to_write = upgrade_store_v1(copy.deepcopy(newer), old_backup, None)
     assert to_write == newer
+
+
+# -- Task 4.3 (routed from the 4.2 re-review) ---------------------------------------------
+
+
+def test_a_zone_restored_from_the_backup_without_a_main_has_no_latch():
+    """Without a main document the only latch is the backup's, armed for an arrival
+    that is long past: the restored zone starts unlatched."""
+    backup = _fixture(3, 1)
+    assert backup["data"]["latch"] is not None
+    main, _, _ = upgrade_store_v1(None, copy.deepcopy(backup), None)
+    assert main["latch"] is None
+
+
+@pytest.mark.parametrize(("minor", "state"), [(m, s) for m in (1, 2, 3) for s in (1, 2, 3, 4)])
+def test_every_fixture_ring_starts_on_the_step_grid(minor, state):
+    """Ledger (Task 1.3 → 4.3): the roll-up refuses a ring that starts off the 5-minute
+    grid (it would keep nothing); every migrated v0.5 ring starts on it and rolls up."""
+    main, _, _ = migrate_store_v1(_fixture(minor, state))
+    model = ZoneModel.from_dict(main["model"], ModelConfig())
+    ring = model._ring
+    if ring.start_ts is None:
+        return
+    assert ring.start_ts % 300 == 0
+    assert model.roll_up() > 0 or not ring.valid_indoor_count()

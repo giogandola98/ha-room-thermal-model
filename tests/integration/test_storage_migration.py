@@ -10,6 +10,7 @@ writes both stores; a restart in the middle of an hour never duplicates an archi
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from datetime import UTC, datetime, timedelta
@@ -556,10 +557,17 @@ async def test_unload_stops_the_hourly_job_and_schedules_no_save(
 
     coordinator.model.roll_up = slow
     coordinator._async_hourly(NOW)
+    hourly = coordinator._hourly_task
+    assert hourly is not None
     assert await hass.async_add_executor_job(started.wait, 5)
     unload = hass.async_create_task(hass.config_entries.async_unload(entry.entry_id))
+    for _ in range(200):  # until the unload has cancelled the running job
+        if hourly.cancelling():
+            break
+        await asyncio.sleep(0)
+    assert hourly.cancelling()
+    release.set()  # before waiting: the job ends now, not at the 10 s timeout
     await hass.async_block_till_done()
-    release.set()
     assert await unload
     await hass.async_block_till_done(wait_background_tasks=True)
     assert coordinator._hourly_task is None or coordinator._hourly_task.done()
@@ -572,6 +580,45 @@ async def test_unload_stops_the_hourly_job_and_schedules_no_save(
     await hass.async_block_till_done(wait_background_tasks=True)
     assert hass_storage[main_key] == saved
     assert archive_key in hass_storage
+
+
+async def test_a_cancelled_unload_is_not_swallowed(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """4.2 re-review: waiting for the cancelled hourly job must not swallow a cancel of
+    the unload itself."""
+    import threading
+
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    assert await _setup(hass, entry)
+    coordinator = entry.runtime_data
+    started, release = threading.Event(), threading.Event()
+    real = coordinator.model.roll_up
+
+    def slow() -> int:
+        started.set()
+        release.wait(10)
+        return real()
+
+    coordinator.model.roll_up = slow
+    coordinator._async_hourly(NOW)
+    hourly = coordinator._hourly_task
+    assert hourly is not None
+    assert await hass.async_add_executor_job(started.wait, 5)
+    unload = hass.async_create_task(coordinator.async_unload())
+    for _ in range(200):
+        if hourly.cancelling():
+            break
+        await asyncio.sleep(0)
+    assert hourly.cancelling()
+    unload.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await unload
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hourly.done()
 
 
 async def test_removing_the_zone_deletes_its_repair_issue(
