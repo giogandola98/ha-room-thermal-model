@@ -18,7 +18,9 @@ what is migrated and how to go back.
   heat source as the signal. An `unheated` zone skips the heating step and never
   predicts a preheat (status `unheated`). Two zones may not share a room sensor or a
   thermostat. Reconfigure runs the same steps and keeps the stored data.
-- **Heat-signal adapters** in use: Versatile Thermostat power percentages, a heating
+- **Heat-signal adapters** in use: Versatile Thermostat power percentages (over_switch:
+  `on_percent`; over_valve: the valve opening; over_climate with valve regulation: its
+  power percentage; a plain over_climate keeps `hvac_action`), a heating
   demand sensor, a heat-source power sensor (scaled by its running 95th percentile,
   kept across restarts), a heat source alone. The adapter is chosen once per zone, when
   the climate is first available, and the history import uses the same one.
@@ -37,8 +39,10 @@ what is migrated and how to go back.
   `strings.json` and the en/it/fr/de translations.
 
 - **Adaptive sensor staleness and partial neighbour mean**: the indoor and neighbour
-  sensors count as current for 3 × their own reporting interval (bounded by the maximum
-  sensor age); the neighbour mean uses the neighbours that are current, each corrected
+  sensors count as current for the larger of 3 × the 90th percentile and 1.5 × the
+  longest of their last 50 reporting gaps (at least 30 min, never above the maximum sensor
+  age, which stays the limit until enough gaps are known); the learnt gaps are kept
+  across restarts; the neighbour mean uses the neighbours that are current, each corrected
   for its usual offset, live and in the statistics back-fill.
 - **Hourly archive** of up to 730 days next to a 14-day, 5-minute record, so old seasons
   keep counting after the recorder has purged them.

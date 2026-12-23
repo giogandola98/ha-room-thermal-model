@@ -292,12 +292,29 @@ class AdapterCache:
         self._final = False
         self._pending = state if isinstance(state, dict) else None
         self._fallback_keys: frozenset[str] | None = None  # attributes seen by the fallback
+        self._vtherm_rechecked = False  # the one late-VTherm re-resolve was used
 
     def get(self, states: States) -> Adapter:
-        """The adapter for these states (resolved while not final)."""
-        if self._final and self.adapter is not None:
-            return self.adapter
+        """The adapter for these states (resolved while not final).
+
+        A final climate adapter (``ClimateAction`` / ``ClimateFallback``) is re-resolved
+        once more when Versatile Thermostat attributes appear later (VTherm restores its
+        attributes after the state): then it is final for good."""
         climate = states.get(self.inputs.climate) if self.inputs.climate else None
+        if self._final and self.adapter is not None:
+            if (
+                self._vtherm_rechecked
+                or not isinstance(self.adapter, (ClimateAction, ClimateFallback))
+                or climate is None
+                or not VTHERM_MARKERS & climate.attributes.keys()
+            ):
+                return self.adapter
+            self._vtherm_rechecked = True
+            new = resolve_adapter(self.inputs, states)
+            if type(new) is not type(self.adapter):
+                new.restore(self.adapter.state())
+                self.adapter = new
+            return self.adapter
         keys = frozenset(climate.attributes) if climate is not None else frozenset()
         if self._fallback_keys is not None and self.adapter is not None:
             if not keys > self._fallback_keys:

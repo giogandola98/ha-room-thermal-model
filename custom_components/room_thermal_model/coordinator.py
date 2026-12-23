@@ -155,6 +155,8 @@ _LOGGER = logging.getLogger(__name__)
 type RTMConfigEntry = ConfigEntry[RTMCoordinator]
 
 MODEL_ERRORS = (ArithmeticError, KeyError, TypeError, ValueError)
+# heat_signal_never_on check (see RTMCoordinator._heat_check_mode)
+HEAT_CHECK_RUN, HEAT_CHECK_HOLD, HEAT_CHECK_SKIP = "run", "hold", "skip"
 
 
 @dataclass
@@ -478,6 +480,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._store_extra = {k: v for k, v in stored.items() if k not in self._store_data()}
         self.backfill_end_ts = _float_or_none(stored.get("backfill_end_ts"))
         self._restore_neighbor_offsets(stored.get("neighbor_offsets"))
+        # the learnt reporting gaps: a restart keeps the adaptive staleness (README)
+        self.gaps = GapTracker.from_dict(stored.get("gaps"), self._gap_entities)
         self.adapters = AdapterCache(self.inputs, stored.get("adapter"))
         self.v1_backup_at = _parse_dt(stored.get("v1_backup_at"))
         ok = stored.get("backup_ok_hours")
@@ -535,7 +539,13 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.history_merged = 0
             self._dirty = True
         self._async_subscribe()
-        if len(self.inputs.neighbor_sensors) > 1 and not self.neighbor_offsets:
+        # a bootstrap or a history merge reads the offsets itself first: only one read
+        retrain_scheduled = not self.bootstrapped or self.history_merged < HISTORY_MERGE_VERSION
+        if (
+            len(self.inputs.neighbor_sensors) > 1
+            and not self.neighbor_offsets
+            and not retrain_scheduled
+        ):
             self.config_entry.async_create_background_task(
                 self.hass, self._async_refresh_neighbor_offsets(), f"{DOMAIN}_nb_offsets"
             )
@@ -900,18 +910,32 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             if self.hass.states.get(e) is None and registry.async_get(e) is None
         )
 
-    def _heat_check_applies(self, climate_state: State | None) -> bool:
-        """heat_signal_never_on is checked only where silence means a broken signal: not
-        for an unheated zone, not while the climate's HVAC mode is ``off`` (a holiday, the
-        heating switched off on purpose: only the current mode, the ring keeps no HVAC
-        mode), not with the ``climate_fallback`` adapter (the effort is inferred from the
-        target against the room, so it proves nothing)."""
+    def _heat_check_mode(self, climate_state: State | None) -> str:
+        """heat_signal_never_on is checked only where silence means a broken signal.
+
+        ``skip`` (no result, issue deleted): an unheated zone; the ``climate_fallback``
+        adapter (the effort is inferred from the target against the room, so it proves
+        nothing); a climate whose HVAC mode the user switched off (a holiday, the heating
+        off on purpose; only the current mode: the ring keeps no HVAC mode).
+        ``hold`` (the last result and its issue stay, nothing is checked): a climate
+        ``off`` by itself while the user's mode is on (Versatile Thermostat auto
+        start/stop: ``requested_state.hvac_mode`` not off, or ``hvac_off_reason``
+        ``auto_start_stop``). ``run`` otherwise."""
         if self.inputs.unheated:
-            return False
-        if climate_state is not None and climate_state.state == "off":
-            return False
+            return HEAT_CHECK_SKIP
         adapter = self.adapters.adapter
-        return adapter is None or adapter.name != "climate_fallback"
+        if adapter is not None and adapter.name == "climate_fallback":
+            return HEAT_CHECK_SKIP
+        if climate_state is None or climate_state.state != "off":
+            return HEAT_CHECK_RUN
+        attrs = climate_state.attributes
+        requested = attrs.get("requested_state")
+        user_mode = requested.get("hvac_mode") if isinstance(requested, dict) else None
+        if isinstance(user_mode, str) and user_mode:
+            return HEAT_CHECK_HOLD if user_mode != "off" else HEAT_CHECK_SKIP
+        if attrs.get("hvac_off_reason") == "auto_start_stop":
+            return HEAT_CHECK_HOLD
+        return HEAT_CHECK_SKIP
 
     def _outdoor_sensor_c(self) -> float | None:
         sensor = self.inputs.outdoor_sensor
@@ -990,10 +1014,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         hour = int(now.timestamp() // 3600)
         # never for an unheated zone (no heat signal by design), nor while it cannot
         # tell anything (heating switched off on purpose, an inferred effort)
-        heat_check_on = self._heat_check_applies(climate_state)
+        heat_mode = self._heat_check_mode(climate_state)
+        heat_check_on = heat_mode != HEAT_CHECK_SKIP
         if not heat_check_on:
             self._heat_check_hour, self.heat_signal = None, None
-        heat_check_due = heat_check_on and hour != self._heat_check_hour
+        # auto-stopped (VTherm): the last result and its issue stay, nothing is checked
+        heat_check_due = heat_mode == HEAT_CHECK_RUN and hour != self._heat_check_hour
 
         def predict() -> tuple[Any, ...]:
             """The model's predictions (CPU work: run in the executor, under the lock)."""
@@ -1264,6 +1290,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "backup_ok_hours": self.backup_ok_hours,
             "neighbor_offsets": self.neighbor_offsets,
             "adapter": self.adapters.state(),
+            "gaps": self.gaps.to_dict(),
         }
 
     # ------------------------------------------------------------------ actions

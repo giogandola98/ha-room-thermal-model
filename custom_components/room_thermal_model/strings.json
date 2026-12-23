@@ -113,7 +113,7 @@
           "update_interval_minutes": "How often the estimate is recomputed, in minutes.",
           "arrival_hold_minutes": "With an arrival sensor: how long preheat now stays on after the expected arrival time when it was on and nobody has arrived yet (a static arrival time that has passed). 0 = off at the arrival time.",
           "preheat_preset": "With the preset target mode: preset whose temperature (preset_temperatures.PRESET_temp (PRESET = this preset)) is the preheat target, e.g. comfort. Falls back to the fixed target when the thermostat does not expose it.",
-          "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature. Heatcast learns how often each indoor and neighbour sensor reports and uses 3 times that, so this is the upper limit for slow sensors.",
+          "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature. Heatcast learns how often each indoor and neighbour sensor reports (its last 50 reporting gaps) and uses the larger of 3 times their 90th percentile and 1.5 times the longest gap, at least 30 minutes; this value is the upper limit, and the limit while too few gaps are known.",
           "lead_quantile": "How cautious the preheat start is: the start uses the heat-up time that real heat-ups of this zone met this often (0.8 = ready in time about 4 times out of 5; 0.5 = central estimate).",
           "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable.",
           "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes. Left at the default (360, 720 for floor heating) it follows the emitter type if that changes; any other value is kept. A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon.",
@@ -320,7 +320,7 @@
     },
     "heat_signal_never_on": {
       "title": "{zone}: the heating was never seen on",
-      "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn how fast it heats up and shows no preheat. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on. If you switched the heating off on purpose, ignore this: it clears once heating resumes."
+      "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn reliably how fast it heats up. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on. If you switched the heating off on purpose, ignore this: it clears once heating resumes."
     }
   }
 }

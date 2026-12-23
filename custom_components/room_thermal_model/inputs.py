@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -157,6 +158,31 @@ class GapTracker:
             if mine is None or len(mine) < len(gaps):
                 self._gaps[entity_id] = deque(gaps, maxlen=GAP_KEEP)
                 self._cache.pop(entity_id, None)
+
+    def to_dict(self) -> dict[str, list[float]]:
+        """The learnt gaps (at most ``GAP_KEEP`` per sensor) for the main store; the last
+        report times are not kept (the downtime across a restart is no gap)."""
+        return {e: [round(g, 1) for g in gaps] for e, gaps in self._gaps.items() if gaps}
+
+    @classmethod
+    def from_dict(cls, data: Any, entities: Iterable[str]) -> GapTracker:
+        """Restore the stored gaps of ``entities`` (the zone's current gap sensors);
+        anything malformed is skipped."""
+        tracker = cls()
+        if not isinstance(data, dict):
+            return tracker
+        for entity_id in entities:
+            raw = data.get(entity_id)
+            if not isinstance(raw, list):
+                continue
+            gaps = [
+                float(g)
+                for g in raw
+                if isinstance(g, (int, float)) and not isinstance(g, bool) and g > 0
+            ]
+            if gaps:
+                tracker._gaps[entity_id] = deque(gaps[-GAP_KEEP:], maxlen=GAP_KEEP)
+        return tracker
 
     def max_age(self, entity_id: str, cap: timedelta) -> timedelta:
         """``clamp(max(3 × p90, 1.5 × the longest of the last 50 gaps), 30 min, cap)``

@@ -124,7 +124,10 @@ data (after an input or emitter change only the parameters are learnt again).
 **2. Heating signal** (skipped for `unheated`). The form shows the signal it detected on
 the thermostat: `climate_action` (`hvac_action`), `climate_fallback` (no `hvac_action`:
 heating while mode on and target > current + 0.2 K), `vtherm_power` (Versatile Thermostat
-power percentage, falling back to `hvac_action`) or `none` (no thermostat: the heat
+power percentage: `on_percent` for over_switch, the valve opening for over_valve, the
+power percentage for over_climate with valve regulation; a plain over_climate has none and
+keeps `climate_action`, i.e. `hvac_action`; Versatile Thermostat attributes that appear
+after the climate's first state switch the zone once) or `none` (no thermostat: the heat
 source is the signal). The choice is made once per zone, when the climate is first
 available.
 
@@ -158,7 +161,8 @@ archive retention deletes the older hours.
 
 **Heat signal of existing data.** At the upgrade the recorder history (10 days by
 default) is merged again through the zone's adapter, so a Versatile Thermostat zone
-learns from its power percentage; the parameters are refitted once. Hours older than the
+with a percentage (over_switch, over_valve, over_climate with valve regulation) learns from
+it; the parameters are refitted once. Hours older than the
 recorder retention keep the on/off `hvac_action` effort they were recorded with.
 
 **Target modes and setback schedules.** "Follow the climate's target" uses the setpoint
@@ -187,7 +191,8 @@ same limit applies, per entity, to the history import. For the indoor and the ne
 sensors the limit is learnt from the sensor's last 50 reporting gaps: the larger of 3 × their
 90th percentile and 1.5 × the longest gap (at least 30 min), never above the maximum sensor
 age, which stays the cap (and the limit until enough gaps are known). The gaps learnt from
-the recorder history at start-up are adopted, so a restart leaves no blind period. Sensors
+the recorder history at start-up are adopted, and the learnt gaps are stored with the
+zone, so a restart leaves no blind period. Sensors
 that report only on change (quiet for hours, then a burst), or that re-report an unchanged
 value rarely, look slow to the tracker and fall back towards the cap. A long outage inside the last 50 gaps also widens the limit to the cap.
 
@@ -258,7 +263,8 @@ a newer version), a zone raises:
   below 12 °C) and the heat signal never on (from the fine data and the hourly archive).
   Never for an unheated zone, never in summer, not while the thermostat's HVAC mode is
   `off` (heating switched off on purpose) and not for a thermostat without `hvac_action`
-  (its effort is only inferred). It goes away once heating is seen.
+  (its effort is only inferred). A Versatile Thermostat stopped by its auto start/stop
+  (state `off`, requested mode still on) keeps the last result. It goes away once heating is seen.
 
 ## Services
 
