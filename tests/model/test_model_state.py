@@ -85,7 +85,8 @@ def test_a_fit_publishes_parameters_and_season_in_one_assignment():
     assert writes.count("_published") == 1
     for name in ("_params", "_seasonal_c", "_seasonal_amp", "_seasonal_days"):
         assert name not in writes
-    params, season = m._published
+    params, season, house = m._published  # the companion node joins them (Task 6.2 M5)
+    assert house == (m.house, m._house_scores)
     assert params is m.zone_params()
     assert season[0] == m.seasonal_outdoor_c and season[0] is not None
     assert season[1] == m.seasonal_outdoor_amp

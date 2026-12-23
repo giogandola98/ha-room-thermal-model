@@ -34,11 +34,12 @@ from rtm_core.types import HouseParams
 DAYS = 42
 TRAIN_DAYS = 30
 TARGET_C = 20.5
-# A's conductances to B and C differ (0.135 vs 0.115 1/h): the exchange is not
-# k_n·(T − mean) as the zone model assumes. The `alone` error grows with that difference
-# (equal: ~6 %, 0.14/0.11: ~14 %, 0.15/0.10: ~21 %; Task 6.2 report)
-COUPLING = [[0.0, 0.135, 0.115], [0.135, 0.0, 0.06], [0.115, 0.06, 0.0]]
+# A's conductances to B and C differ (0.15 vs 0.10 1/h): the exchange is not
+# k_n·(T − mean) as the zone model assumes (the truth is richer than the model)
+COUPLING = [[0.0, 0.15, 0.10], [0.15, 0.0, 0.06], [0.10, 0.06, 0.0]]
+SEEDS = [1, 2, 3]
 REL_MAE_MAX = 0.15  # spec §4.2 "neighbours": together / alone errors each ≤ 15 %
+TRUTH_MIN = 2880  # the truth is followed as far as the model simulates (48 h)
 
 
 def _specs() -> list[syn.RoomSpec]:
@@ -139,38 +140,64 @@ def _rel_mae(pred: list[float], true: list[float]) -> float:
 
 @cache
 def _preheat_case(seed: int) -> dict:
-    """Pre-heat from 03:00 (A at its eco setpoint) to 20.5 °C on every evaluation day:
-    model minutes (full power) under together / alone / frozen against both truths."""
+    """Pre-heat from 03:00 (A at its eco setpoint) to 20.5 °C on every evaluation day
+    (none dropped: a missing prediction is a failure), against both truths. Per row:
+    ``together`` = the scenario's own minutes (``minutes_together``), ``together_pub`` =
+    the published minutes under ``together``, ``alone_pub`` = published under ``alone``
+    (bias-corrected), ``alone_raw`` = the same without the correction, ``frozen``; NaN =
+    no prediction."""
     h = _house(seed)
     m = _trained(seed)
     samples = h.rooms[0].samples
     pos = sum(1 for s in samples if s.ts <= _minute_ts(h, TRAIN_DAYS * 1440))
-    rows: dict[str, list[float]] = {
-        k: [] for k in ("together", "alone", "frozen", "t_true", "a_true")
-    }
+    keys = ("together", "together_pub", "alone_pub", "alone_raw", "frozen", "t_true", "a_true")
+    rows: dict[str, list[float]] = {k: [] for k in keys}
+    hp = m.house
+    assert hp is not None
     for day in range(TRAIN_DAYS, DAYS - 1):
         origin = day * 1440 + 3 * 60
         now = _minute_ts(h, origin)
         pos = _walk(m, samples, now, pos)
         start_c = float(h.temps[origin, 0])
-        t_true = _true_minutes(h.continue_from(origin, (1.0, 1.0, 0.0), 1440)[:, 0], TARGET_C)
-        a_true = _true_minutes(h.continue_from(origin, (1.0, 0.0, 0.0), 1440)[:, 0], TARGET_C)
+        tr = h.continue_from(origin, (1.0, 1.0, 0.0), TRUTH_MIN)[:, 0]
+        ar = h.continue_from(origin, (1.0, 0.0, 0.0), TRUTH_MIN)[:, 0]
         fc = _forecast(h, origin)
-        pred = {
-            s: m.preheat(now, start_c, TARGET_C, float(h.outdoor[origin]), fc, scenario=s)
-            for s in ("together", "alone", "frozen")
-        }
-        if (
-            t_true is None
-            or a_true is None
-            or any(p.minutes_full_power is None for p in pred.values())
-        ):
-            continue
-        for s, p in pred.items():
-            rows[s].append(p.minutes_full_power)
-        rows["t_true"].append(t_true)
-        rows["a_true"].append(a_true)
-    return {"model": m, **rows}
+        out = float(h.outdoor[origin])
+
+        def pre(s: str, now=now, start_c=start_c, out=out, fc=fc):
+            return m.preheat(now, start_c, TARGET_C, out, fc, scenario=s)
+
+        tog, alone, frozen = pre("together"), pre("alone"), pre("frozen")
+        m.house = hp._replace(alone_rate=())
+        alone_raw = pre("alone")
+        m.house = hp
+        vals = (
+            tog.minutes_together,
+            tog.minutes_full_power,
+            alone.minutes_full_power,
+            alone_raw.minutes_full_power,
+            frozen.minutes_full_power,
+            _true_minutes(tr, TARGET_C),
+            _true_minutes(ar, TARGET_C),
+        )
+        for k, v in zip(keys, vals, strict=True):
+            rows[k].append(math.nan if v is None else float(v))
+    return {"model": m, **{k: np.array(v) for k, v in rows.items()}}
+
+
+def _score(pred: np.ndarray, true: np.ndarray) -> dict[str, float]:
+    """Relative MAE and signed error over the rows whose truth reaches the target; a row
+    without a prediction there is a failure (counted, never dropped)."""
+    reach = np.isfinite(true)
+    fail = int((reach & ~np.isfinite(pred)).sum())
+    ok = reach & np.isfinite(pred)
+    mean_true = float(true[reach].mean())
+    return {
+        "n": int(reach.sum()),
+        "failures": fail,
+        "mae": float(np.abs(pred[ok] - true[ok]).mean() / mean_true) if ok.any() else math.inf,
+        "signed": float((pred[ok] - true[ok]).mean() / mean_true) if ok.any() else math.nan,
+    }
 
 
 def _coast_rmse(seed: int) -> dict[str, float]:
@@ -297,7 +324,7 @@ def test_fit_house_with_too_few_windows_is_a_disabled_zero_node():
 
 
 # ----- the 3-room house: scenarios -----------------------------------------------------
-@pytest.mark.parametrize("seed", [1, 2])
+@pytest.mark.parametrize("seed", SEEDS)
 def test_the_companion_is_switched_on_where_it_beats_frozen_neighbours(seed):
     m = _trained(seed)
     p = m.zone_params()
@@ -312,26 +339,71 @@ def test_the_companion_is_switched_on_where_it_beats_frozen_neighbours(seed):
         assert scores[str(hz)]["companion"] <= scores[str(hz)]["frozen"]
 
 
-@pytest.mark.parametrize("seed", [1, 2])
-def test_preheat_together_and_alone_are_within_fifteen_percent(seed):
+@pytest.mark.parametrize("seed", SEEDS)
+def test_preheat_together_is_within_fifteen_percent_and_beats_frozen(seed):
     case = _preheat_case(seed)
-    n = len(case["t_true"])
-    assert n >= 8, n
-    together = _rel_mae(case["together"], case["t_true"])
-    alone = _rel_mae(case["alone"], case["a_true"])
-    frozen = _rel_mae(case["frozen"], case["t_true"])
-    print(
-        f"\nseed {seed}, n {n}: together {together:.3f}, alone {alone:.3f}, "
-        f"frozen vs together truth {frozen:.3f}; true together {np.mean(case['t_true']):.0f} "
-        f"min, alone {np.mean(case['a_true']):.0f} min"
-    )
-    assert together <= REL_MAE_MAX
-    assert alone <= REL_MAE_MAX
+    tog = _score(case["together"], case["t_true"])
+    frozen = _score(case["frozen"], case["t_true"])
+    print(f"\nseed {seed}: together {tog}, frozen vs together truth {frozen}")
+    assert tog["n"] >= 8 and tog["failures"] == 0
+    assert tog["mae"] <= REL_MAE_MAX
     # the frozen-neighbour baseline is shown worse in the together truth
-    assert frozen > together
+    assert frozen["mae"] > tog["mae"]
+    # published and cautious under `together`: never below the frozen value (Task 6.2
+    # review I3: the siblings may heat less than this zone)
+    pub, fr = case["together_pub"], case["frozen"]
+    ok = np.isfinite(pub) & np.isfinite(fr)
+    assert ok.any()
+    assert np.all(pub[ok] >= fr[ok] - 1e-9)
+    assert np.all(pub[ok] >= case["together"][ok] - 1e-9)
 
 
-@pytest.mark.parametrize("seed", [1, 2])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_preheat_alone_is_reported_and_its_published_value_is_bias_corrected(seed):
+    """Task 6.2 review I1 ruling: the `alone` row is reported, not gating (with unequal
+    conductances the fitted zone + node heat too fast when the siblings stay off: raw
+    ~21 % short on seeds 1-3, see the report), and the published `alone` minutes carry
+    the held-out rise rate of `alone`-like runs (``HouseParams.alone_rate``), which only
+    lengthens them (~12-15 % short on seeds 1-3: the data hold few such runs)."""
+    case = _preheat_case(seed)
+    raw = _score(case["alone_raw"], case["a_true"])
+    pub = _score(case["alone_pub"], case["a_true"])
+    print(f"\nseed {seed}: alone raw {raw}, alone published (bias-corrected) {pub}")
+    assert raw["n"] >= 8
+    a, b = case["alone_pub"], case["alone_raw"]
+    ok = np.isfinite(a) & np.isfinite(b)
+    assert np.all(a[ok] >= b[ok] - 1e-9)  # the correction only lengthens
+    assert pub["signed"] >= raw["signed"] - 1e-9
+    assert pub["mae"] < raw["mae"]  # the held-out rate moves it towards the truth
+    assert pub["failures"] <= raw["failures"]
+
+
+@pytest.mark.parametrize("seed", [1])
+def test_together_with_a_sibling_at_half_duty_is_not_published_short(seed):
+    """Task 6.2 review I3: `together` simulates the siblings at this zone's own heat. A
+    sibling that heats at half duty warms the house less; the published minutes must not
+    be shorter than that truth by more than the frozen error."""
+    h = _house(seed)
+    case = _preheat_case(seed)
+    true = []
+    for day in range(TRAIN_DAYS, DAYS - 1):
+        o = day * 1440 + 180
+        traj = h.continue_from(o, (1.0, 0.5, 0.0), TRUTH_MIN)[:, 0]
+        v = _true_minutes(traj, TARGET_C)
+        true.append(math.nan if v is None else v)
+    true = np.array(true)
+    pub, fr = case["together_pub"], case["frozen"]
+    ok = np.isfinite(true) & np.isfinite(pub) & np.isfinite(fr)
+    assert ok.sum() >= 8
+    short = true[ok] - pub[ok]  # > 0: published too short
+    print(
+        f"\nhalf duty: published short by {short.mean():.1f} min, "
+        f"frozen error {np.abs(fr[ok] - true[ok]).mean():.1f} min"
+    )
+    assert np.all(short <= np.abs(fr[ok] - true[ok]) + 1e-6)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
 def test_coasting_24h_rmse_with_the_companion_is_not_worse_than_frozen(seed):
     assert _trained(seed).house is not None and _trained(seed).house.enabled
     r = _coast_rmse(seed)
@@ -369,7 +441,7 @@ def _random_walk_state() -> dict:
     end = _minute_ts(h, TRAIN_DAYS * 1440)
     m = ZoneModel(ModelConfig())
     m.load_history(_upto(h.rooms[0].samples, end), replace=True)
-    m.set_house_signal(None)  # no heated sibling
+    m.set_house_signal(np.empty((0, 2)))  # no heated sibling (explicit, review I2)
     m.fit(end)
     return m.to_dict()
 
@@ -406,20 +478,46 @@ def test_a_disabled_companion_gives_byte_identical_frozen_results():
 def test_preheat_uses_the_companion_only_within_its_validated_horizon():
     """Ledger (Phase 4 re-review, routed): the scenario is validated over the horizon
     the simulation actually covers. A heat-up longer than the validated horizons is
-    simulated with frozen neighbours."""
+    simulated with frozen neighbours, never shorter than the horizon the node did
+    validate (review M3), and its maximum reachable temperature is the frozen one (M4)."""
     m = _trained(1)
     assert m.house is not None
     now = syn.DEFAULT_START + timedelta(days=TRAIN_DAYS, hours=3)
-    m.house = m.house._replace(enabled=True, horizons_ok=HOUSE_HORIZONS_H)
-    # the neighbours are warm now (≈ 17 °C): frozen ≈ together, `alone` (they cool) differs
-    on = m.preheat(now, 16.0, 20.5, 4.0, scenario="alone").minutes_full_power
-    frozen = m.preheat(now, 16.0, 20.5, 4.0, scenario="frozen").minutes_full_power
-    assert on is not None and frozen is not None and on > frozen + 5.0
-    assert on > 180.0  # the heat-up is longer than 3 h
+    m.house = m.house._replace(enabled=True, horizons_ok=HOUSE_HORIZONS_H, alone_rate=())
+    # a cold start: the scenarios differ (review M7: together / auto covered too)
+    args = (15.0, 21.0, 0.0)
+    on = {s: m.preheat(now, *args, scenario=s) for s in ("together", "auto", "alone")}
+    frozen = m.preheat(now, *args, scenario="frozen")
+    f_min = frozen.minutes_full_power
+    assert f_min is not None and f_min > 180.0  # longer than 3 h
+    assert on["auto"].scenario == "together"
+    assert abs(on["together"].minutes_together - f_min) > 5.0
+    assert abs(on["alone"].minutes_full_power - f_min) > 5.0
+    assert on["auto"].minutes_together == on["together"].minutes_together
     m.house = m.house._replace(horizons_ok=(3,))
-    short = m.preheat(now, 16.0, 20.5, 4.0, scenario="alone")
-    assert short.minutes_full_power == frozen
-    assert short.minutes_alone == frozen
+    for s in ("together", "auto", "alone"):
+        short = m.preheat(now, *args, scenario=s)
+        assert short.minutes_full_power == f_min, s
+        assert short.minutes_together == f_min and short.minutes_alone == f_min, s
+        assert short.max_reachable_c == frozen.max_reachable_c, s
+
+
+def test_the_fallback_is_never_shorter_than_the_validated_horizon():
+    """Review M3: when the node is valid up to 6 h and its heat-up is longer, the frozen
+    fallback cannot be shorter than 6 h (the node said the target is not reached by
+    then)."""
+    m = _trained(1)
+    now = syn.DEFAULT_START + timedelta(days=TRAIN_DAYS, hours=3)
+    m.house = m.house._replace(enabled=True, horizons_ok=(3, 6), alone_rate=())
+    full = m.house._replace(horizons_ok=HOUSE_HORIZONS_H)
+    keep = m.house
+    m.house = full
+    node = m.preheat(now, 15.0, 21.0, 0.0, scenario="alone").minutes_full_power
+    m.house = keep
+    frozen = m.preheat(now, 15.0, 21.0, 0.0, scenario="frozen").minutes_full_power
+    got = m.preheat(now, 15.0, 21.0, 0.0, scenario="alone").minutes_full_power
+    assert node is not None and node > 360.0 and frozen is not None
+    assert got == max(frozen, 360.0)
 
 
 def test_an_explicit_frozen_scenario_is_honoured():
@@ -433,6 +531,63 @@ def test_an_explicit_frozen_scenario_is_honoured():
     assert est.minutes_full_power == ref.preheat(now, 16.0, 20.5, 4.0).minutes_full_power
 
 
+def test_a_clearly_worse_node_is_never_switched_on(monkeypatch):
+    """Review M2: a node with the wrong sign (heat in the siblings cools the house) is
+    clearly worse than frozen neighbours held out: off, no horizon kept."""
+    import rtm_core.estimate as est
+
+    data = _two_node()
+    win = house_windows(data)
+    p = (
+        _trained(1)
+        .zone_params()
+        ._replace(a=2.0, b_o=0.06, k_n=0.1, c=0.05, tau_h_min=0.0, d_min=0, terms=("neighbor",))
+    )
+    good, good_scores = validate_house(p, data, win, fit_house(win))
+    assert good.enabled  # the honest node is switched on
+    monkeypatch.setattr(est, "_house_params", lambda th: HouseParams(-1.2, 0.05, 0.08, 0.15, False))
+    bad, scores = validate_house(p, data, win, fit_house(win))
+    print(f"\nwrong-sign node: {scores}")
+    assert bad.enabled is False and bad.horizons_ok == ()
+    assert scores["reason"] == "not_better_than_frozen"
+    for v in scores["rmse"].values():
+        assert v["companion"] > v["frozen"]
+
+
+def test_a_wrong_sign_neighbour_keeps_only_the_horizons_it_wins():
+    """Review M2, data side: a neighbour that cools when the zone heats (the signal says
+    the siblings heat with it). The sign-constrained node cannot follow it; whatever the
+    validation keeps is no worse than frozen there."""
+    d = _two_node()
+    rng = np.random.default_rng(5)
+    nb = 19.0 - 3.0 * np.convolve(d.q, np.ones(4) / 4, mode="same") + rng.normal(0, 0.05, len(d.t))
+    data = d._replace(nb=nb, q_h=d.q)
+    win = house_windows(data)
+    p = (
+        _trained(1)
+        .zone_params()
+        ._replace(a=2.0, b_o=0.06, k_n=0.1, c=0.05, tau_h_min=0.0, d_min=0, terms=("neighbor",))
+    )
+    hp, scores = validate_house(p, data, win, fit_house(win))
+    assert hp.a_h == 0.0
+    for hz in hp.horizons_ok:
+        assert scores["rmse"][str(hz)]["companion"] <= scores["rmse"][str(hz)]["frozen"]
+
+
+def test_blocked_cv_holds_out_the_longest_horizon_after_each_block():
+    """Review M1: a held-out run starting at a block's end runs up to the longest horizon
+    into the next block; the windows there are held out too."""
+    from rtm_core.estimate import house_held
+
+    day = 86400.0
+    wts = np.arange(0.0, 6 * day, 3600.0)
+    wend = wts + 6 * 3600.0
+    held = house_held(wts, wend, np.array([day]), day, 24 * 3600.0)
+    # overlap of [1 d, 3 d): windows ending after 1 d and starting before 3 d
+    assert np.array_equal(held, (wend > day) & (wts < 3 * day))
+    assert not house_held(wts, wend, np.array([]), day, 0.0).any()
+
+
 # ----- persistence ---------------------------------------------------------------------
 def test_the_companion_node_is_persisted_as_new_model_keys():
     state = _trained_state(1)
@@ -443,12 +598,52 @@ def test_the_companion_node_is_persisted_as_new_model_keys():
     m = ZoneModel.from_dict(state, ModelConfig())
     assert m.house is not None
     assert m.house == HouseParams(
-        hd["a_h"], hd["b_h"], hd["k_z"], hd["c_h"], hd["enabled"], tuple(hd["horizons_ok"])
+        hd["a_h"],
+        hd["b_h"],
+        hd["k_z"],
+        hd["c_h"],
+        hd["enabled"],
+        tuple(hd["horizons_ok"]),
+        tuple((int(h), b) for h, b in hd["alone_rate"]),
     )
     old = {k: v for k, v in state.items() if k != "house"}
     assert ZoneModel.from_dict(old, ModelConfig()).house is None
     bad = {**state, "house": {"a_h": "x"}}
     assert ZoneModel.from_dict(bad, ModelConfig()).house is None
+
+
+def test_an_unset_house_signal_is_unknown_and_an_empty_one_is_no_heated_sibling():
+    """Review I2: never calling ``set_house_signal`` is not "no heated sibling": the node
+    is not fitted (and stays off); an explicit empty signal is no heated sibling."""
+    h = _house(1)
+    end = _minute_ts(h, TRAIN_DAYS * 1440)
+    m = ZoneModel(ModelConfig())
+    m.load_history(_upto(h.rooms[0].samples, end), replace=True)
+    m.fit(end)
+    assert m.zone_params().reliable and "neighbor" in m.zone_params().terms
+    assert m.house is None
+    assert m.last_fit_summary()["house"] is None
+    now = _minute_ts(h, TRAIN_DAYS * 1440 + 180)
+    assert m.preheat(now, 16.0, 20.5, 4.0, scenario="alone").scenario == "frozen"
+    m.set_house_signal(np.empty((0, 2)))
+    m.fit(end + timedelta(hours=1))
+    assert m.house is not None and m.house.a_h == 0.0  # fitted, no heat term
+
+
+def test_ring_hours_get_their_solar_index_like_the_archive_hours():
+    """Review M6: one solar source for the archive hours and the ring hours of the
+    companion data (the facade records none: NaN = unknown, never a zero gain)."""
+    m = _trained(1)
+    ring = m.ring.snapshot()
+    cols = m._fit_archive_cols(ring.start_ts)
+    m.set_house_signal(np.empty((0, 2)))
+    d = m._house_data(ring, cols, m.zone_params())
+    assert np.isnan(d.sun).all()
+    m._sun = lambda r: np.full(len(r), 0.25)
+    d = m._house_data(ring, cols, m.zone_params())
+    ring_hours = d.ts >= ring.start_ts
+    assert ring_hours.any()
+    assert np.allclose(d.sun[ring_hours & np.isfinite(d.t)], 0.25)
 
 
 def test_the_house_signal_is_the_only_coupling_point():
