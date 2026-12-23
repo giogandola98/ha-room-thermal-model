@@ -64,3 +64,38 @@ def test_a_climbing_room_keeps_its_full_heat_in_transit():
     assert np.nanmin(u[-6:]) == 1.0
     q0, h = m._transit(p, u, len(u))
     assert all(v == 1.0 for v in h) and q0 > 0.9, (q0, h)
+
+
+@pytest.mark.parametrize("name", ["underfloor", "trv"])
+def test_the_cap_never_fires_during_a_heat_up_below_the_setpoint(name):
+    """Fix round 2: a slow room starts its heat-ups flat (a slab, a large radiator that
+    warms) while it heats at full power, well below its setpoint. That is no valve holding
+    the setpoint: the reported heat is delivered and must stay in transit. Before the fix
+    the cap fired on 62 (underfloor) / 33 (trv) heating rows > 1 K below the setpoint
+    and lengthened full-power pre-heats by up to +50 %."""
+    run = syn.generate(syn.ROOMS[name](), 30, windows=False)
+    m = ZoneModel(ModelConfig(emitter_type="floor" if name == "underfloor" else "radiator"))
+    m.load_history(run.samples, replace=True)
+    m.fit(run.samples[-1].ts)
+    p, ring = m.zone_params(), m.ring
+    u = np.array([np.nan if e is None else e for e in ring.effort])
+    flat_far = fired = 0
+    for k in range(7, len(ring)):
+        t, sp = ring.indoor[k - 1], ring.setpoint[k - 1]
+        if t is None or sp is None or sp - t <= 1.0 or not (u[k - 6 : k] > 0.5).all():
+            continue
+        temps = [ring.indoor[i] for i in range(k - 6, k)]
+        if None not in temps and max(temps) - min(temps) <= 0.15:
+            flat_far += 1
+        fired += m._plateau_heat(p, u, k, ring) is not None
+    assert flat_far > 0  # the flat starts exist
+    assert fired == 0
+
+
+def test_a_room_held_below_its_setpoint_by_partial_heat_keeps_the_cap_off():
+    # one heating row among the six (a short burner blip): not a held plateau
+    m, _ = _setup()
+    p = m.zone_params()
+    u = m._effort_now().copy()
+    u[-6:-1] = 0.0
+    assert m._plateau_heat(p, u, len(u), m.ring) is None
