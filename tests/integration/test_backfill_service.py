@@ -18,9 +18,13 @@ import pytest
 import voluptuous as vol
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.room_thermal_model.const import (
+    ARCHIVE_SAVE_DELAY_SECONDS,
     CONF_CLIMATE,
     CONF_OUTDOOR_SENSOR,
     CONF_ROOM_SENSOR,
@@ -483,3 +487,35 @@ async def test_reset_makes_the_back_fill_run_again(
     await hass.async_block_till_done(wait_background_tasks=True)
     assert len(archive_of(entry)) >= 55 * 24
     assert entry.runtime_data.backfill_end_ts is None
+
+
+async def test_saves_scheduled_after_the_back_fill_are_not_swallowed(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Re-review minor: the direct saves of the back-fill drop Store's pending delayed
+    writes, so the "already scheduled" guards are reset: a change scheduled right after
+    is written when its delay expires."""
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    coordinator = entry.runtime_data
+    now = datetime.now(UTC)
+    coordinator._schedule_save(now)  # delayed writes armed just before the back-fill
+    coordinator._schedule_archive_save(now)
+    coordinator.backfill_end_ts = now.timestamp()  # a pending full back-fill
+    result = await coordinator._async_backfill(None)
+    assert result["rows"] > 0 and coordinator.backfill_end_ts is None
+    archive_key = f"{DOMAIN}.{entry.entry_id}.archive"
+    written = hass_storage[archive_key]
+    coordinator._store_extra["probe"] = 1  # a change after the back-fill
+    coordinator._schedule_save(now)
+    coordinator._schedule_archive_save(now)
+    freezer.tick(timedelta(seconds=ARCHIVE_SAVE_DELAY_SECONDS + 60))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    main = hass_storage[f"{DOMAIN}.{entry.entry_id}"]
+    assert main["data"].get("probe") == 1
+    assert hass_storage[archive_key] is not written  # the archive was written again

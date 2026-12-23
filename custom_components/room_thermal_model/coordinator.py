@@ -1142,11 +1142,14 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             await self._async_snapshot(force=True)
             if self.archive_snapshot is not None:
                 await self.storage.async_save_archive(self._archive_data())
+                # Store dropped its pending delayed write: the next change re-arms one
+                self._archive_save_at = None
         if days is None:
             self.backfill_end_ts = None
             self._dirty = True
             if rows:
                 await self.storage.async_save(self._store_data())
+                self._save_scheduled_at = None
         _LOGGER.info(
             "Statistics back-fill of %s: %d hours imported, %d new",
             self.zone_name,
