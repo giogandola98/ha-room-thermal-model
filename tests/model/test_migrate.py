@@ -373,3 +373,41 @@ def test_a_broken_backup_is_ignored():
     for bad in ("garbage", {"version": 1, "data": "x"}, {"version": 3, "data": {}}):
         main, _, to_write = upgrade_store_v1(copy.deepcopy(doc), bad, None)
         assert main == migrate_store_v1(doc)[0] and to_write == doc
+
+
+# -- Task 4.2 fix round 1 ---------------------------------------------------------------
+
+
+def test_a_missing_main_store_upgrades_from_the_backup():
+    """Fix round 1 (I1): the main store is gone (deleted, lost) but the v1 backup and
+    the archive store exist: the zone comes back from the backup, the archive keeps
+    every hour, the backup is kept as it is."""
+    backup = _fixture(3, 1)
+    _, v1_archive, _ = migrate_store_v1(backup)
+    arch = HourlyArchive.from_dict(v1_archive["archive"])
+    last = arch.rows()[-1]
+    arch.append(last._replace(ts=last.ts + 3600, flags=0))
+    stored = {"schema": 1, "archive": arch.to_dict()}
+    main, archive, to_write = upgrade_store_v1(None, copy.deepcopy(backup), stored)
+    assert to_write is None
+    assert main["model"] == migrate_store_v1(backup)[0]["model"]
+    assert main["history_merged"] == 0
+    assert last.ts + 3600 in [r.ts for r in HourlyArchive.from_dict(archive["archive"]).rows()]
+    with pytest.raises(UnsupportedStateError):
+        upgrade_store_v1(None, None, None)
+
+
+def test_a_winning_main_does_not_replace_a_backup_with_more_episodes():
+    """Fix round 1 (M4): the main wins on grid rows, but the existing backup holds more
+    v0.5 episodes (heat-up history a re-downgrade could restore): the backup is kept."""
+    old_backup = _v05_overwrite(_fixture(3, 4), _fresh_v05_model(3))
+    old_backup["data"]["model"]["episode_errors"] = [[1.7e9 + i, 30.0, 35.0, 1.0] for i in range(9)]
+    newer = _fixture(3, 1)
+    newer["data"]["model"]["episode_errors"] = newer["data"]["model"].get("episode_errors", [])[:2]
+    main, _, to_write = upgrade_store_v1(copy.deepcopy(newer), copy.deepcopy(old_backup), None)
+    assert to_write is None  # the richer backup stays
+    assert main == migrate_store_v1(newer)[0]  # the zone's data is still the newer main
+    # with fewer episodes in the backup it is replaced as before
+    old_backup["data"]["model"]["episode_errors"] = []
+    _, _, to_write = upgrade_store_v1(copy.deepcopy(newer), old_backup, None)
+    assert to_write == newer

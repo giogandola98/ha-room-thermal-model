@@ -296,8 +296,15 @@ def _valid_backup(backup: Any) -> bool:
     )
 
 
+def _episodes(doc: Any) -> int:
+    """v0.5 heat-up episodes (``episode_errors``) of a document (0 = none)."""
+    model = doc.get("data", {}).get("model") if isinstance(doc, dict) else None
+    rows = model.get("episode_errors") if isinstance(model, dict) else None
+    return len(rows) if isinstance(rows, list) else 0
+
+
 def upgrade_store_v1(
-    doc: dict[str, Any], backup: Any = None, archive: Any = None
+    doc: dict[str, Any] | None, backup: Any = None, archive: Any = None
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """``(main_v2, archive_v1, backup_to_write)`` for a v1 main document met by v1 code,
     given the ``v1_backup`` and the archive store found next to it (each ``None`` when
@@ -313,14 +320,25 @@ def upgrade_store_v1(
       document's ``latch``, with ``history_merged = 0`` so the recorder history of the
       downgrade period is merged once; the backup is kept as it is
       (``backup_to_write`` ``None``);
+    * no main at all (``doc`` ``None``: the main store was lost) is the same case: the
+      zone comes back from the backup;
     * a main that kept learning under v0.5 (at least as many grid rows) is migrated and
-      becomes the new backup.
+      becomes the new backup, unless the existing backup holds more v0.5 heat-up
+      episodes: the backup exists to restore v0.5, and its episode history (calibration
+      evidence v0.5 cannot rebuild) is worth more than a newer grid, whose hours the
+      archive keeps anyway; that backup is then kept.
 
     The archive never loses an hour: the archive store v1 wrote (newest, real rows)
     first, then the migrated main's legacy hours, then the backup's.
     """
     if not _valid_backup(backup):
         backup = None
+    if doc is None:
+        if backup is None:
+            raise UnsupportedStateError("no main document and no backup")
+        main, from_backup, _ = migrate_store_v1(backup)
+        main["history_merged"] = 0
+        return main, _merge_archives(archive, from_backup), None
     if backup is not None and _grid_rows(doc) < _grid_rows(backup):
         main, from_backup, _ = migrate_store_v1(backup)
         main["latch"] = copy.deepcopy(doc["data"].get("latch"))
@@ -328,6 +346,8 @@ def upgrade_store_v1(
         _, from_main, _ = migrate_store_v1(doc)
         return main, _merge_archives(archive, from_main, from_backup), None
     main, migrated, new_backup = migrate_store_v1(doc)
+    if backup is not None and _episodes(backup) > _episodes(doc):
+        new_backup = None
     if archive is not None:
         migrated = _merge_archives(archive, migrated)
     return main, migrated, new_backup
