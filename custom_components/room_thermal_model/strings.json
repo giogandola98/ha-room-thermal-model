@@ -39,7 +39,7 @@
       },
       "reconfigure": {
         "title": "Reconfigure zone",
-        "description": "Thermostat: {climate}. Remove and add the zone again to use another thermostat.",
+        "description": "Thermostat: {climate}. Remove and add the zone again to use another thermostat. The stored data are kept; older hours keep the previous outdoor and neighbour values until you run the \"Back-fill statistics\" action.",
         "data": {
           "zone_name": "Zone name",
           "room_temperature_sensor": "Room temperature sensor",
@@ -86,7 +86,8 @@
           "preheat_preset": "Preheat preset",
           "max_sensor_age_minutes": "Maximum sensor age",
           "lead_quantile": "Preheat quantile",
-          "target_entity": "Target sensor"
+          "target_entity": "Target sensor",
+          "max_preheat_minutes": "Longest preheat"
         },
         "data_description": {
           "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
@@ -98,7 +99,8 @@
           "preheat_preset": "With the preset target mode: preset whose temperature (preset_temperatures.PRESET_temp (PRESET = this preset)) is the preheat target, e.g. comfort. Falls back to the fixed target when the thermostat does not expose it.",
           "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature.",
           "lead_quantile": "How cautious the preheat start is: the start uses the heat-up time that real heat-ups of this zone met this often (0.8 = ready in time about 4 times out of 5; 0.5 = central estimate).",
-          "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable."
+          "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable.",
+          "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes (default 360). A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon."
         }
       }
     }
@@ -159,7 +161,7 @@
   "services": {
     "retrain": {
       "name": "Retrain",
-      "description": "Merge the recorder history into the stored data and refit the model of the selected zones (all zones without a target).",
+      "description": "Merge the recorder history and the long-term statistics into the stored data and refit the model of the selected zones (all zones without a target). It also re-reads up to 730 days of long-term statistics per zone, which can take a while on a large database.",
       "fields": {
         "entity_id": {
           "name": "Entities",
@@ -175,9 +177,27 @@
         }
       }
     },
+    "backfill_statistics": {
+      "name": "Back-fill statistics",
+      "description": "Re-import the hourly long-term statistics of the recorder (kept for years) into the hourly archive of the selected zones (all zones without a target), then refit. Observed hours are never overwritten; hours already imported are replaced, never duplicated. Run it after changing the outdoor or neighbour sensors to rebuild those columns of older data. If the statistics cannot be read, nothing is imported and a full back-fill stays pending: it runs again at the next start.",
+      "fields": {
+        "days": {
+          "name": "Days",
+          "description": "Only the last days (default: the whole archive window, 730 days)."
+        },
+        "entity_id": {
+          "name": "Entities",
+          "description": "Any entity of the zone (its thermostat, an input sensor or one of its sensors). Leave empty for all zones."
+        },
+        "config_entry_id": {
+          "name": "Zone",
+          "description": "Config entry of the zone. Leave empty for all zones."
+        }
+      }
+    },
     "reset": {
       "name": "Reset",
-      "description": "Forget everything learnt by the selected zones (all zones without a target).",
+      "description": "Forget everything learnt by the selected zones (all zones without a target). The hourly archive goes too; the long-term statistics back-fill runs again at the next start (or call \"Back-fill statistics\").",
       "fields": {
         "entity_id": {
           "name": "Entities",
@@ -213,12 +233,19 @@
     },
     "update_failed": {
       "message": "Update of zone {zone} failed: {error}"
+    },
+    "storage_newer_version": {
+      "message": "Stored data of zone {zone} ({file}) is from a newer version of Heatcast: not loaded, file left untouched."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone}: the setpoint never asks for a preheat",
       "description": "The zone {zone} follows the thermostat target and has an arrival sensor, but for 24 hours its setpoint has stayed below the room temperature (a setback such as eco or frost), so no preheat is ever computed. Set the target mode to \"Thermostat preset temperature\" (preset comfort) in the zone options: the preheat then aims at the comfort temperature while the thermostat holds the setback."
+    },
+    "storage_newer_version": {
+      "title": "{zone}: stored data is from a newer version",
+      "description": "The stored data of zone {zone} ({file}) was written by a newer version of Heatcast, so this version cannot read it. The zone is not loaded and the file is left untouched. Install the newer version again, or remove and re-add the zone to start learning afresh."
     }
   }
 }

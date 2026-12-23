@@ -10,5 +10,5 @@
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/giogandola98/ha-heatcast/issues",
   "requirements": ["numpy"],
-  "version": "0.5.0"
+  "version": "0.6.0b0"
 }

@@ -39,7 +39,7 @@
       },
       "reconfigure": {
         "title": "Zone neu konfigurieren",
-        "description": "Thermostat: {climate}. Entferne die Zone und füge sie erneut hinzu, um ein anderes Thermostat zu verwenden.",
+        "description": "Thermostat: {climate}. Entferne die Zone und füge sie erneut hinzu, um ein anderes Thermostat zu verwenden. Die gespeicherten Daten bleiben erhalten; ältere Stunden behalten die bisherigen Außen- und Nachbarwerte, bis du die Aktion „Statistiken nachladen“ ausführst.",
         "data": {
           "zone_name": "Zonenname",
           "room_temperature_sensor": "Raumtemperatursensor",
@@ -86,7 +86,8 @@
           "preheat_preset": "Vorheiz-Preset",
           "max_sensor_age_minutes": "Maximales Sensoralter",
           "lead_quantile": "Vorheiz-Quantil",
-          "target_entity": "Zielsensor"
+          "target_entity": "Zielsensor",
+          "max_preheat_minutes": "Längstes Vorheizen"
         },
         "data_description": {
           "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
@@ -98,7 +99,8 @@
           "preheat_preset": "Im Preset-Modus: Preset, dessen Temperatur (preset_temperatures.PRESET_temp (PRESET = this preset)) das Vorheizziel ist, z. B. comfort. Ohne diese Angabe wird das feste Ziel verwendet.",
           "max_sensor_age_minutes": "Die Innentemperatur gilt als fehlend, wenn ihr Sensor so lange nichts gemeldet hat (defekter Sensor oder leere Batterie); die Zone meldet dann no_temperature.",
           "lead_quantile": "Wie vorsichtig der Vorheizbeginn ist: verwendet die Aufheizzeit, die reale Aufheizvorgänge der Zone so oft eingehalten haben (0,8 = etwa 4 von 5 Mal rechtzeitig; 0,5 = zentrale Schätzung).",
-          "target_entity": "Im Modus Sensor-Ziel: numerischer Sensor oder input_number (°C), dessen Wert das Vorheizziel ist, z. B. ein Template mit der Zeitplan-Temperatur zur erwarteten Ankunft. Solange er nicht verfügbar ist, gilt das feste Ziel."
+          "target_entity": "Im Modus Sensor-Ziel: numerischer Sensor oder input_number (°C), dessen Wert das Vorheizziel ist, z. B. ein Template mit der Zeitplan-Temperatur zur erwarteten Ankunft. Solange er nicht verfügbar ist, gilt das feste Ziel.",
+          "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten (Standard 360). Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon."
         }
       }
     }
@@ -159,7 +161,7 @@
   "services": {
     "retrain": {
       "name": "Neu trainieren",
-      "description": "Führt den Recorder-Verlauf mit den gespeicherten Daten zusammen und passt das Modell der ausgewählten Zonen neu an (alle Zonen ohne Ziel).",
+      "description": "Führt den Recorder-Verlauf und die Langzeitstatistiken mit den gespeicherten Daten zusammen und passt das Modell der ausgewählten Zonen neu an (alle Zonen ohne Ziel). Liest außerdem bis zu 730 Tage Langzeitstatistiken pro Zone, was bei einer großen Datenbank eine Weile dauern kann.",
       "fields": {
         "entity_id": {
           "name": "Entitäten",
@@ -175,9 +177,27 @@
         }
       }
     },
+    "backfill_statistics": {
+      "name": "Statistiken nachladen",
+      "description": "Importiert die stündlichen Langzeitstatistiken des Recorders (jahrelang aufbewahrt) erneut in das Stundenarchiv der ausgewählten Zonen (alle Zonen ohne Ziel) und passt das Modell neu an. Beobachtete Stunden werden nie überschrieben; bereits importierte Stunden werden ersetzt, nie doppelt angelegt. Nach einem Wechsel des Außen- oder der Nachbarsensoren ausführen, um diese Spalten älterer Daten neu aufzubauen. Können die Statistiken nicht gelesen werden, wird nichts importiert und ein vollständiges Nachladen bleibt ausstehend: Es läuft beim nächsten Start erneut.",
+      "fields": {
+        "days": {
+          "name": "Tage",
+          "description": "Nur die letzten Tage (Standard: das ganze Archivfenster, 730 Tage)."
+        },
+        "entity_id": {
+          "name": "Entitäten",
+          "description": "Beliebige Entität der Zone (ihr Thermostat, ein Eingangssensor oder einer ihrer Sensoren). Leer lassen für alle Zonen."
+        },
+        "config_entry_id": {
+          "name": "Zone",
+          "description": "Konfigurationseintrag der Zone. Leer lassen für alle Zonen."
+        }
+      }
+    },
     "reset": {
       "name": "Zurücksetzen",
-      "description": "Vergisst alles, was die ausgewählten Zonen gelernt haben (alle Zonen ohne Ziel).",
+      "description": "Vergisst alles, was die ausgewählten Zonen gelernt haben (alle Zonen ohne Ziel). Auch das Stundenarchiv wird gelöscht; das Nachladen der Langzeitstatistiken läuft beim nächsten Start erneut (oder „Statistiken nachladen“ ausführen).",
       "fields": {
         "entity_id": {
           "name": "Entitäten",
@@ -213,12 +233,19 @@
     },
     "update_failed": {
       "message": "Aktualisierung der Zone {zone} fehlgeschlagen: {error}"
+    },
+    "storage_newer_version": {
+      "message": "Die gespeicherten Daten der Zone {zone} ({file}) stammen von einer neueren Heatcast-Version: Zone nicht geladen, Datei unverändert."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone}: der Sollwert fordert nie ein Vorheizen an",
       "description": "Die Zone {zone} folgt dem Thermostatziel und hat einen Ankunftssensor, aber seit 24 Stunden liegt ihr Sollwert unter der Raumtemperatur (eine Absenkung wie Eco oder Frostschutz), daher wird nie ein Vorheizen berechnet. Stelle in den Zonenoptionen den Zielmodus auf \"Preset-Temperatur des Thermostats\" (Preset comfort): das Vorheizen zielt dann auf die Komforttemperatur, während das Thermostat die Absenkung hält."
+    },
+    "storage_newer_version": {
+      "title": "{zone}: gespeicherte Daten einer neueren Version",
+      "description": "Die gespeicherten Daten der Zone {zone} ({file}) wurden von einer neueren Heatcast-Version geschrieben, die diese Version nicht lesen kann. Die Zone wird nicht geladen und die Datei bleibt unverändert. Installiere die neuere Version erneut oder entferne die Zone und füge sie neu hinzu, um neu zu lernen."
     }
   }
 }

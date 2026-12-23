@@ -39,7 +39,7 @@
       },
       "reconfigure": {
         "title": "Reconfigurer la zone",
-        "description": "Thermostat : {climate}. Supprimez puis ajoutez de nouveau la zone pour utiliser un autre thermostat.",
+        "description": "Thermostat : {climate}. Supprimez puis ajoutez de nouveau la zone pour utiliser un autre thermostat. Les données enregistrées sont conservées ; les heures plus anciennes gardent les anciennes valeurs extérieures et voisines jusqu'à l'exécution de l'action « Rattraper les statistiques ».",
         "data": {
           "zone_name": "Nom de la zone",
           "room_temperature_sensor": "Capteur de température de la pièce",
@@ -86,7 +86,8 @@
           "preheat_preset": "Préréglage de préchauffage",
           "max_sensor_age_minutes": "Âge maximal du capteur",
           "lead_quantile": "Quantile de préchauffage",
-          "target_entity": "Capteur de consigne"
+          "target_entity": "Capteur de consigne",
+          "max_preheat_minutes": "Préchauffage maximal"
         },
         "data_description": {
           "target_mode": "Utiliser une consigne fixe ou suivre la consigne du thermostat.",
@@ -98,7 +99,8 @@
           "preheat_preset": "En mode préréglage : préréglage dont la température (preset_temperatures.PRESET_temp (PRESET = this preset)) est la cible du préchauffage, ex. comfort. À défaut, la cible fixe est utilisée.",
           "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature.",
           "lead_quantile": "Prudence du début de préchauffage : utilise la durée de montée respectée aussi souvent par les montées réelles de la zone (0,8 = prêt à temps environ 4 fois sur 5 ; 0,5 = estimation centrale).",
-          "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible."
+          "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible.",
+          "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes (360 par défaut). Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon."
         }
       }
     }
@@ -159,7 +161,7 @@
   "services": {
     "retrain": {
       "name": "Réentraîner",
-      "description": "Fusionne l'historique du recorder avec les données enregistrées et réajuste le modèle des zones sélectionnées (toutes les zones si aucune cible).",
+      "description": "Fusionne l'historique du recorder et les statistiques à long terme avec les données enregistrées et réajuste le modèle des zones sélectionnées (toutes les zones si aucune cible). Il relit aussi jusqu'à 730 jours de statistiques à long terme par zone, ce qui peut prendre du temps sur une grande base de données.",
       "fields": {
         "entity_id": {
           "name": "Entités",
@@ -175,9 +177,27 @@
         }
       }
     },
+    "backfill_statistics": {
+      "name": "Rattraper les statistiques",
+      "description": "Réimporte les statistiques horaires à long terme du recorder (conservées des années) dans l'archive horaire des zones sélectionnées (toutes les zones si aucune cible), puis réajuste le modèle. Les heures observées ne sont jamais écrasées ; les heures déjà importées sont remplacées, jamais dupliquées. À lancer après un changement du capteur extérieur ou des capteurs voisins pour reconstruire ces colonnes des données plus anciennes. Si les statistiques ne peuvent pas être lues, rien n'est importé et un rattrapage complet reste en attente : il est relancé au prochain démarrage.",
+      "fields": {
+        "days": {
+          "name": "Jours",
+          "description": "Seulement les derniers jours (par défaut : toute la fenêtre de l'archive, 730 jours)."
+        },
+        "entity_id": {
+          "name": "Entités",
+          "description": "N'importe quelle entité de la zone (son thermostat, un capteur d'entrée ou l'un de ses capteurs). Laissez vide pour toutes les zones."
+        },
+        "config_entry_id": {
+          "name": "Zone",
+          "description": "Entrée de configuration de la zone. Laissez vide pour toutes les zones."
+        }
+      }
+    },
     "reset": {
       "name": "Réinitialiser",
-      "description": "Oublie tout ce que les zones sélectionnées ont appris (toutes les zones si aucune cible).",
+      "description": "Oublie tout ce que les zones sélectionnées ont appris (toutes les zones si aucune cible). L'archive horaire est aussi effacée ; le rattrapage des statistiques à long terme est relancé au prochain démarrage (ou lancez « Rattraper les statistiques »).",
       "fields": {
         "entity_id": {
           "name": "Entités",
@@ -213,12 +233,19 @@
     },
     "update_failed": {
       "message": "La mise à jour de la zone {zone} a échoué : {error}"
+    },
+    "storage_newer_version": {
+      "message": "Les données enregistrées de la zone {zone} ({file}) proviennent d'une version plus récente de Heatcast : zone non chargée, fichier laissé intact."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone} : la consigne ne demande jamais de préchauffage",
       "description": "La zone {zone} suit la consigne du thermostat et a un capteur d'arrivée, mais depuis 24 heures sa consigne reste sous la température de la pièce (un abaissement comme eco ou hors-gel) : aucun préchauffage n'est donc calculé. Dans les options de la zone, choisissez le mode cible \"Température d'un préréglage du thermostat\" (préréglage comfort) : le préchauffage vise alors la température confort pendant que le thermostat maintient l'abaissement."
+    },
+    "storage_newer_version": {
+      "title": "{zone} : données enregistrées par une version plus récente",
+      "description": "Les données enregistrées de la zone {zone} ({file}) ont été écrites par une version plus récente de Heatcast, que cette version ne sait pas lire. La zone n'est pas chargée et le fichier reste intact. Réinstallez la version plus récente, ou supprimez puis ajoutez à nouveau la zone pour recommencer l'apprentissage."
     }
   }
 }

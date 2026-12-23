@@ -58,6 +58,11 @@ class ModelConfig:
         return 720.0 if self.emitter_type == "floor" else 360.0
 
 
+# How far the pre-heat simulations look (v0.5 used 48 h too). ``preheat_cap_minutes``
+# is not a horizon: it only limits the lead of preheat_start / preheat_now.
+SIM_HORIZON_MINUTES = 48 * 60.0
+
+
 @dataclass(frozen=True)
 class Sample:
     """One observation, already resampled on the model grid by the caller or the model.
@@ -218,6 +223,12 @@ class ThermalModel(ABC):
         ``floor_c``: the thermostat holds this setpoint (a setback), so the room does not
         cool below it. None when the model is not usable (not fitted, unreliable).
         """
+
+    def roll_up(self) -> int:
+        """Move the complete hours of the fine data into the long-term archive (hourly,
+        idempotent per hour). Returns the number of archive hours written; models
+        without an archive return 0."""
+        return 0
 
     def latest_start(
         self,

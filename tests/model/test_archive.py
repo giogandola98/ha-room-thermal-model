@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from rtm_core.archive import HourlyArchive
-from rtm_core.types import F_BACKFILL, F_EXCLUDED, HourRow
+from rtm_core.types import F_BACKFILL, F_EXCLUDED, F_LEGACY, HourRow
 
 HOUR = 3600
 EPOCH = 1_735_689_600  # 2025-01-01T00:00:00Z
@@ -212,3 +212,63 @@ def test_columns_are_cached_and_invalidated_on_mutation():
     ts0 = int(a.columns()["ts"][0])
     a.append(row(ts=ts0, t_mean=42.0))
     assert a.columns()["t_mean"][0] == 42.0
+
+
+@pytest.mark.parametrize("bad", [1.5, "3600", True, None])
+def test_from_dict_rejects_non_integer_timestamps(bad):
+    """Ledger (Phase 1 review → Task 4.2): a stored ``ts`` that is not an integer is a
+    broken document (ValueError, which the loader degrades to an empty archive), never
+    float or string hour keys."""
+    a = HourlyArchive()
+    a.extend(synthetic_hours(1))
+    d = a.to_dict()
+    d["ts"][1] = bad
+    with pytest.raises(ValueError):
+        HourlyArchive.from_dict(d)
+
+
+# -- Task 4.3: statistics back-fill against live rows ------------------------------------
+
+
+def test_a_backfill_row_never_replaces_a_live_row():
+    """Ledger (Phase 1 → 4.3): a row rebuilt from statistics (``F_BACKFILL``) never
+    replaces an observed or migrated row, whatever its valid minutes."""
+    a = HourlyArchive()
+    a.append(row(ts=3600, t_end=19.0, valid_min=35))
+    a.append(row(ts=3600, t_end=25.0, valid_min=60, flags=F_BACKFILL))
+    assert a.rows()[0].t_end == pytest.approx(19.0) and a.rows()[0].flags == 0
+    a.append(row(ts=7200, t_end=19.0, valid_min=40, flags=F_LEGACY))
+    a.append(row(ts=7200, t_end=25.0, valid_min=60, flags=F_BACKFILL))
+    assert a.rows()[1].flags == F_LEGACY
+
+
+def test_a_live_row_always_replaces_a_backfill_row():
+    a = HourlyArchive()
+    a.append(row(ts=3600, t_end=25.0, valid_min=60, flags=F_BACKFILL))
+    a.append(row(ts=3600, t_end=19.0, valid_min=31))
+    assert a.rows()[0].t_end == pytest.approx(19.0) and a.rows()[0].flags == 0
+    # a re-import replaces an older back-fill row by the valid-minute rule
+    a.append(row(ts=7200, t_end=20.0, valid_min=60, flags=F_BACKFILL))
+    a.append(row(ts=7200, t_end=21.0, valid_min=60, flags=F_BACKFILL))
+    assert a.rows()[1].t_end == pytest.approx(21.0)
+    assert len(a) == 2
+
+
+def test_merge_backfill_adds_hours_and_fills_missing_inputs_of_live_rows():
+    """Spec §3.8 step 2: migrated hours whose outdoor value v0.5 deleted get it back
+    from the statistics; nothing else of a live row changes. Returns the new hours."""
+    a = HourlyArchive()
+    a.append(row(ts=3600, out_sensor=None, nb_mean=None, t_end=19.0, flags=F_LEGACY))
+    a.append(row(ts=7200, out_sensor=4.0, nb_mean=17.0))
+    stats = [
+        row(ts=3600, out_sensor=3.0, nb_mean=16.5, t_end=30.0, flags=F_BACKFILL),
+        row(ts=7200, out_sensor=9.0, nb_mean=9.0, t_end=30.0, flags=F_BACKFILL),
+        row(ts=10800, out_sensor=2.0, flags=F_BACKFILL),
+    ]
+    assert a.merge_backfill(stats) == 1
+    r1, r2, r3 = a.rows()
+    assert (r1.out_sensor, r1.nb_mean, r1.t_end, r1.flags) == (3.0, 16.5, 19.0, F_LEGACY)
+    assert (r2.out_sensor, r2.nb_mean, r2.flags) == (4.0, 17.0, 0)
+    assert r3.flags == F_BACKFILL and r3.out_sensor == 2.0
+    assert a.merge_backfill(stats) == 0  # idempotent
+    assert len(a) == 3

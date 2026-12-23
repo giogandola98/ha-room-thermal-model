@@ -34,6 +34,8 @@ CONF_PREHEAT_PRESET: Final = "preheat_preset"
 CONF_TARGET_ENTITY: Final = "target_entity"
 CONF_MAX_SENSOR_AGE_MINUTES: Final = "max_sensor_age_minutes"
 CONF_LEAD_QUANTILE: Final = "lead_quantile"
+# longest lead of preheat_start / preheat_now (spec §3.3; None = 360 min, 720 for floor)
+CONF_MAX_PREHEAT_MINUTES: Final = "max_preheat_minutes"
 CONF_TARGET_TEMPERATURE: Final = "target_temperature"
 CONF_HALF_LIFE_DAYS: Final = "half_life_days"
 CONF_HISTORY_DAYS: Final = "history_days"
@@ -55,14 +57,34 @@ PRESET_SUGGESTIONS: Final = ("comfort", "boost", "eco")
 SERVICE_RETRAIN: Final = "retrain"
 SERVICE_RESET: Final = "reset"
 SERVICE_EXPORT_DIAGNOSTICS: Final = "export_diagnostics"
+SERVICE_BACKFILL_STATISTICS: Final = "backfill_statistics"
+ATTR_DAYS: Final = "days"
+# the long-term statistics back-fill covers the archive window (spec §3.2, §3.8 step 5)
+BACKFILL_DAYS: Final = 730
 
-# Storage
-STORAGE_VERSION: Final = 1
-# 1.2: ``history_merged`` flag (recorder history re-merged once after the upgrade that
-# made history merging fill the setpoint column)
-# 1.3: ``latch`` (preheat_now latch survives a restart; missing = not latched)
-STORAGE_MINOR_VERSION: Final = 3
+# Storage (spec §3.8): main store ``<domain>.<entry_id>`` and archive store
+# ``<domain>.<entry_id>.archive``; ``<domain>.<entry_id>.v1_backup`` keeps the untouched
+# v0.5 document after the upgrade.
+# main 1.x (v0.5): 1.2 ``history_merged``; 1.3 ``latch``.
+# main 2.1 (v1): model state 5 without its archive, ``backfill_end_ts``, ``v1_backup_at``,
+# ``backup_ok_hours``.
+STORAGE_VERSION: Final = 2
+STORAGE_MINOR_VERSION: Final = 1
+ARCHIVE_STORAGE_VERSION: Final = 1
+ARCHIVE_STORAGE_MINOR_VERSION: Final = 1
+ARCHIVE_SAVE_DELAY_SECONDS: Final = 3600  # the archive changes hourly: saved at most hourly
+ARCHIVE_SAVE_MARGIN_SECONDS: Final = 60  # armed this much short of the period (no slip)
+# the v1 backup is deleted after 30 days of successful operation = 720 good hourly runs
+BACKUP_KEEP_HOURS: Final = 720
 HISTORY_MERGE_VERSION: Final = 2
+
+# Config entry: 1.1 (v0.5) → 1.2 (v1: new keys with defaults, climate optional)
+CONFIG_VERSION: Final = 1
+CONFIG_MINOR_VERSION: Final = 2
+CONF_EMITTER_TYPE: Final = "emitter_type"
+DEFAULT_EMITTER_TYPE: Final = "radiator"
+CONF_HOUSE_SCENARIO: Final = "house_scenario"
+DEFAULT_HOUSE_SCENARIO: Final = "auto"
 
 # Entity keys (translation_key == key; unique_id = f"{entry_id}_{key}";
 # entity_id = f"{platform}.{zone_slug}_{key}")
@@ -80,6 +102,8 @@ KEY_HOLD_COST: Final = "hold_cost"
 # Repairs: target_mode climate + arrival sensor whose setpoint stays below the room
 ISSUE_SETPOINT_BELOW_CURRENT: Final = "setpoint_below_current"
 ISSUE_AFTER_HOURS: Final = 24
+# Repairs: a store written by a newer release (downgrade): setup fails, nothing written
+ISSUE_STORAGE_NEWER_VERSION: Final = "storage_newer_version"
 
 # Option ranges
 TARGET_TEMPERATURE_MIN: Final = 5.0
@@ -96,6 +120,9 @@ ARRIVAL_HOLD_MAX: Final = 180
 MAX_SENSOR_AGE_MIN: Final = 30
 MAX_SENSOR_AGE_MAX: Final = 1440
 LEAD_QUANTILE_MIN: Final = 0.5
+MAX_PREHEAT_MIN: Final = 60
+MAX_PREHEAT_MAX: Final = 2880
+DEFAULT_MAX_PREHEAT_MINUTES: Final = 360
 LEAD_QUANTILE_MAX: Final = 0.95
 
 # Runtime tuning
@@ -124,6 +151,9 @@ STATUS_OK: Final = "ok"
 STATUS_LEARNING: Final = "learning"
 STATUS_NO_TEMPERATURE: Final = "no_temperature"
 STATUS_UNREACHABLE: Final = "unreachable"
+# the heat-up needs more than max_preheat_minutes (or more than the 48-hour simulation):
+# the start is arrival − max_preheat_minutes
+STATUS_BEYOND_HORIZON: Final = "beyond_horizon"
 STATUS_NO_OUTDOOR: Final = "no_outdoor"
 STATUS_AT_TARGET: Final = "at_target"
 STATUS_UNRELIABLE: Final = "unreliable"  # learnt parameters are physically implausible

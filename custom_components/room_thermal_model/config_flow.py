@@ -30,6 +30,7 @@ from .const import (
     CONF_HEAT_SOURCE,
     CONF_HISTORY_DAYS,
     CONF_LEAD_QUANTILE,
+    CONF_MAX_PREHEAT_MINUTES,
     CONF_MAX_SENSOR_AGE_MINUTES,
     CONF_NEIGHBOR_SENSORS,
     CONF_OUTDOOR_MODE,
@@ -42,10 +43,13 @@ from .const import (
     CONF_UPDATE_INTERVAL_MINUTES,
     CONF_WEATHER,
     CONF_ZONE_NAME,
+    CONFIG_MINOR_VERSION,
+    CONFIG_VERSION,
     DEFAULT_ARRIVAL_HOLD_MINUTES,
     DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_HISTORY_DAYS,
     DEFAULT_LEAD_QUANTILE,
+    DEFAULT_MAX_PREHEAT_MINUTES,
     DEFAULT_MAX_SENSOR_AGE_MINUTES,
     DEFAULT_OUTDOOR_MODE,
     DEFAULT_PREHEAT_PRESET,
@@ -59,6 +63,8 @@ from .const import (
     HISTORY_DAYS_MIN,
     LEAD_QUANTILE_MAX,
     LEAD_QUANTILE_MIN,
+    MAX_PREHEAT_MAX,
+    MAX_PREHEAT_MIN,
     MAX_SENSOR_AGE_MAX,
     MAX_SENSOR_AGE_MIN,
     OUTDOOR_MODES,
@@ -173,7 +179,8 @@ def _clean(user_input: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
 class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
     """Add a zone."""
 
-    VERSION = 1
+    VERSION = CONFIG_VERSION
+    MINOR_VERSION = CONFIG_MINOR_VERSION
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Zone name, climate, optional inputs and target."""
@@ -270,6 +277,9 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
                     CONF_LEAD_QUANTILE: float(
                         user_input.get(CONF_LEAD_QUANTILE, DEFAULT_LEAD_QUANTILE)
                     ),
+                    CONF_MAX_PREHEAT_MINUTES: int(
+                        user_input.get(CONF_MAX_PREHEAT_MINUTES, DEFAULT_MAX_PREHEAT_MINUTES)
+                    ),
                     **_clean(user_input, (CONF_TARGET_ENTITY,)),
                 }
             )
@@ -283,6 +293,7 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
             CONF_PREHEAT_PRESET: DEFAULT_PREHEAT_PRESET,
             CONF_MAX_SENSOR_AGE_MINUTES: DEFAULT_MAX_SENSOR_AGE_MINUTES,
             CONF_LEAD_QUANTILE: DEFAULT_LEAD_QUANTILE,
+            CONF_MAX_PREHEAT_MINUTES: DEFAULT_MAX_PREHEAT_MINUTES,
             **self.config_entry.options,
         }
         schema = vol.Schema(
@@ -305,6 +316,9 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
                 ),
                 vol.Optional(CONF_LEAD_QUANTILE): _number(
                     LEAD_QUANTILE_MIN, LEAD_QUANTILE_MAX, 0.05
+                ),
+                vol.Optional(CONF_MAX_PREHEAT_MINUTES): _number(
+                    MAX_PREHEAT_MIN, MAX_PREHEAT_MAX, 10, "min"
                 ),
             }
         )

@@ -50,7 +50,10 @@ def recorder(hass: HomeAssistant):
 
     def fake_stats(_hass, start, end, ids, period, units, types):
         box["calls"].append((start, end, set(ids), period, units, set(types)))
-        return {k: v for k, v in box["stats"].items() if k in ids}
+        lo, hi = start.timestamp(), end.timestamp()
+        return {
+            k: [r for r in v if lo <= r["start"] < hi] for k, v in box["stats"].items() if k in ids
+        }
 
     with (
         patch("homeassistant.components.recorder.get_instance", return_value=FakeRecorder()),
@@ -153,3 +156,76 @@ async def test_unavailable_sources_give_nothing(hass: HomeAssistant, recorder) -
 async def test_recorder_not_loaded(hass: HomeAssistant) -> None:
     assert "recorder" not in hass.config.components
     assert await load(hass, inputs()) == []
+
+
+# -- Task 4.3 ----------------------------------------------------------------------------
+
+
+async def test_an_hour_without_a_known_end_counts_half(hass: HomeAssistant, recorder) -> None:
+    """Ledger (Phase 1 → 4.3, valid_min of back-fill rows): an hour whose end is a
+    guess (no following hour: ``t_end`` = its own mean) weighs half in the fit."""
+    recorder["stats"][ROOM] = [r for r in recorder["stats"][ROOM] if r["start"] != T0_S + 3600 * 5]
+    rows = await load(hass, inputs())
+    by_ts = {r.ts: r for r in rows}
+    assert by_ts[T0_S + 3600 * 4].valid_min == 30  # before the gap
+    assert rows[-1].valid_min == 30  # last hour of the window
+    assert by_ts[T0_S + 3600 * 3].valid_min == 60
+
+
+async def test_the_power_scale_comes_from_the_scale_window(hass: HomeAssistant, recorder) -> None:
+    """Ledger (Phase 1 → 4.3, p95 scale per chunk): a re-import of the last days
+    normalises a power sensor by the p95 of the whole archive window, not of the
+    chunk, so re-imported hours keep the scale of the others."""
+    power = "sensor.burner_power"
+    recorder["stats"][power] = series(lambda h: 1000.0 if h < 24 else 100.0)
+    hass.states.async_set(power, "0", {"unit_of_measurement": "W"})
+    zone = inputs(heat_source=power)
+    start, end = T0 + timedelta(hours=24), T0 + timedelta(hours=HOURS)
+    chunk = await async_load_statistics_rows(hass, zone, start, end)
+    assert all(r.u_mean == pytest.approx(1.0) for r in chunk)
+    scaled = await async_load_statistics_rows(hass, zone, start, end, scale_start=T0)
+    assert [r.ts for r in scaled] == [r.ts for r in chunk]
+    assert all(r.u_mean == pytest.approx(0.1) for r in scaled)
+    assert recorder["calls"][-1][:3] == (T0, end, {power})  # one more query, effort only
+    # a percent sensor needs no scale: no extra query
+    n = len(recorder["calls"])
+    recorder["stats"][EFFORT] = series(lambda h: 50.0)
+    hass.states.async_set(EFFORT, "50", {"unit_of_measurement": "%"})
+    await async_load_statistics_rows(hass, inputs(effort_sensor=EFFORT), start, end, T0)
+    assert len(recorder["calls"]) == n + 1
+
+
+async def test_the_rows_are_built_off_the_event_loop(hass: HomeAssistant, recorder) -> None:
+    """Review fix round 1 (I1): 730 days of rows took ~125 ms on the loop; the row
+    building (hour values, effort scale, HourRow loop) runs in the executor."""
+    import threading
+
+    from custom_components.room_thermal_model import history
+
+    power = "sensor.burner_power"
+    recorder["stats"][power] = series(lambda h: 100.0 * (h % 10))
+    hass.states.async_set(power, "0", {"unit_of_measurement": "W"})
+    threads: list[str] = []
+
+    def spy(real):
+        def wrapper(*args, **kwargs):
+            threads.append(threading.current_thread().name)
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    with (
+        patch.object(history, "_hour_values", spy(history._hour_values)),
+        patch.object(history, "_raw_effort", spy(history._raw_effort)),
+        patch.object(history, "_effort_by_hour", spy(history._effort_by_hour)),
+    ):
+        rows = await async_load_statistics_rows(
+            hass,
+            inputs(heat_source=power),
+            T0 + timedelta(hours=24),
+            T0 + timedelta(hours=HOURS),
+            T0,
+        )
+    assert rows
+    assert threads
+    assert threading.main_thread().name not in threads

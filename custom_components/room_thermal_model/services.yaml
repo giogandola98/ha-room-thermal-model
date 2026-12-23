@@ -15,6 +15,26 @@ retrain:
       selector:
         config_entry:
           integration: room_thermal_model
+backfill_statistics:
+  fields:
+    days:
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 730
+          unit_of_measurement: d
+          mode: box
+    entity_id:
+      required: false
+      selector:
+        entity:
+          multiple: true
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: room_thermal_model
 reset:
   fields:
     entity_id:

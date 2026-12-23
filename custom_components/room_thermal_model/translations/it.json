@@ -39,7 +39,7 @@
       },
       "reconfigure": {
         "title": "Riconfigura la zona",
-        "description": "Termostato: {climate}. Per usare un altro termostato rimuovi e aggiungi di nuovo la zona.",
+        "description": "Termostato: {climate}. Per usare un altro termostato rimuovi e aggiungi di nuovo la zona. I dati salvati restano; le ore più vecchie mantengono i valori esterni e dei vicini precedenti finché non esegui l'azione \"Recupera statistiche\".",
         "data": {
           "zone_name": "Nome della zona",
           "room_temperature_sensor": "Sensore temperatura stanza",
@@ -86,7 +86,8 @@
           "preheat_preset": "Preset di preriscaldamento",
           "max_sensor_age_minutes": "Età massima del sensore",
           "lead_quantile": "Quantile del preriscaldamento",
-          "target_entity": "Sensore obiettivo"
+          "target_entity": "Sensore obiettivo",
+          "max_preheat_minutes": "Pre-riscaldamento massimo"
         },
         "data_description": {
           "target_mode": "Usa un obiettivo fisso o segui la temperatura impostata sul termostato.",
@@ -98,7 +99,8 @@
           "preheat_preset": "Con la modalità preset: preset la cui temperatura (preset_temperatures.PRESET_temp (PRESET = this preset)) è l'obiettivo del preriscaldamento, es. comfort. Se il termostato non la espone si usa l'obiettivo fisso.",
           "max_sensor_age_minutes": "La temperatura interna è considerata mancante se il suo sensore non comunica da più di questo tempo (sensore guasto o batteria scarica); la zona riporta allora no_temperature.",
           "lead_quantile": "Quanto è prudente l'inizio del preriscaldamento: usa il tempo di salita rispettato con questa frequenza dalle salite reali della zona (0,8 = pronto in tempo circa 4 volte su 5; 0,5 = stima centrale).",
-          "target_entity": "Con la modalità obiettivo da sensore: sensore numerico o input_number (°C) il cui valore è l'obiettivo del preriscaldamento, ad es. un template con la temperatura della fascia oraria all'arrivo previsto. Se non è disponibile si usa l'obiettivo fisso."
+          "target_entity": "Con la modalità obiettivo da sensore: sensore numerico o input_number (°C) il cui valore è l'obiettivo del preriscaldamento, ad es. un template con la temperatura della fascia oraria all'arrivo previsto. Se non è disponibile si usa l'obiettivo fisso.",
+          "max_preheat_minutes": "Anticipo massimo di inizio pre-riscaldamento / pre-riscalda ora, in minuti (predefinito 360). Una zona che ne richiede di più mostra comunque i suoi minuti di pre-riscaldamento (attributo capped) e parte con questo anticipo rispetto all'arrivo, con motivo beyond_horizon."
         }
       }
     }
@@ -159,7 +161,7 @@
   "services": {
     "retrain": {
       "name": "Riaddestra",
-      "description": "Unisce lo storico del recorder ai dati salvati e riadatta il modello delle zone selezionate (tutte le zone senza destinazione).",
+      "description": "Unisce lo storico del recorder e le statistiche a lungo termine ai dati salvati e riadatta il modello delle zone selezionate (tutte le zone senza destinazione). Rilegge anche fino a 730 giorni di statistiche a lungo termine per zona, il che può richiedere un po' di tempo con un database grande.",
       "fields": {
         "entity_id": {
           "name": "Entità",
@@ -175,9 +177,27 @@
         }
       }
     },
+    "backfill_statistics": {
+      "name": "Recupera statistiche",
+      "description": "Reimporta le statistiche orarie a lungo termine del recorder (conservate per anni) nell'archivio orario delle zone selezionate (tutte le zone senza destinazione), poi riadatta il modello. Le ore osservate non vengono mai sovrascritte; le ore già importate vengono sostituite, mai duplicate. Eseguilo dopo aver cambiato il sensore esterno o i sensori dei vicini per ricostruire quelle colonne dei dati più vecchi. Se le statistiche non si possono leggere non viene importato nulla e un recupero completo resta in sospeso: viene ripetuto al prossimo avvio.",
+      "fields": {
+        "days": {
+          "name": "Giorni",
+          "description": "Solo gli ultimi giorni (predefinito: tutta la finestra dell'archivio, 730 giorni)."
+        },
+        "entity_id": {
+          "name": "Entità",
+          "description": "Qualsiasi entità della zona (termostato, un sensore di ingresso o uno dei suoi sensori). Lascia vuoto per tutte le zone."
+        },
+        "config_entry_id": {
+          "name": "Zona",
+          "description": "Voce di configurazione della zona. Lascia vuoto per tutte le zone."
+        }
+      }
+    },
     "reset": {
       "name": "Azzera",
-      "description": "Dimentica tutto ciò che le zone selezionate hanno imparato (tutte le zone senza destinazione).",
+      "description": "Dimentica tutto ciò che le zone selezionate hanno imparato (tutte le zone senza destinazione). Anche l'archivio orario viene cancellato; il recupero delle statistiche a lungo termine viene ripetuto al prossimo avvio (oppure esegui \"Recupera statistiche\").",
       "fields": {
         "entity_id": {
           "name": "Entità",
@@ -213,12 +233,19 @@
     },
     "update_failed": {
       "message": "Aggiornamento della zona {zone} non riuscito: {error}"
+    },
+    "storage_newer_version": {
+      "message": "I dati salvati della zona {zone} ({file}) provengono da una versione più recente di Heatcast: zona non caricata, file lasciato intatto."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone}: il setpoint non chiede mai il preriscaldamento",
       "description": "La zona {zone} segue l'obiettivo del termostato e ha un sensore di arrivo, ma da 24 ore il suo setpoint resta sotto la temperatura della stanza (un setback come eco o antigelo), quindi non viene mai calcolato un preriscaldamento. Imposta la modalità obiettivo su \"Temperatura di un preset del termostato\" (preset comfort) nelle opzioni della zona: il preriscaldamento punta allora alla temperatura comfort mentre il termostato mantiene il setback."
+    },
+    "storage_newer_version": {
+      "title": "{zone}: dati salvati da una versione più recente",
+      "description": "I dati salvati della zona {zone} ({file}) sono stati scritti da una versione più recente di Heatcast, che questa versione non sa leggere. La zona non viene caricata e il file resta intatto. Reinstalla la versione più recente, oppure rimuovi e aggiungi di nuovo la zona per ricominciare l'apprendimento."
     }
   }
 }

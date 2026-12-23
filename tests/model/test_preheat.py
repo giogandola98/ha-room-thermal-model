@@ -224,6 +224,11 @@ def test_max_reachable_is_capped(trained, run_of):
 
 
 def test_floor_cap_is_twelve_hours():
+    """Phase 4 review (changed on purpose): the cap limits only the lead of
+    preheat_start / preheat_now; the simulations look 48 h ahead whatever the cap."""
+    from rtm_core.base import SIM_HORIZON_MINUTES
+
+    assert SIM_HORIZON_MINUTES == 48 * 60 > ModelConfig(emitter_type="floor").preheat_cap_minutes
     assert ModelConfig().preheat_cap_minutes == 360
     assert ModelConfig(emitter_type="floor").preheat_cap_minutes == 720
     assert ModelConfig(max_preheat_minutes=200).preheat_cap_minutes == 200

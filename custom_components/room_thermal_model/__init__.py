@@ -12,13 +12,24 @@ from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, Supp
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.json import ExtendedJSONEncoder
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_CONFIG_ENTRY_ID,
+    ATTR_DAYS,
+    BACKFILL_DAYS,
+    CONF_EMITTER_TYPE,
+    CONF_HOUSE_SCENARIO,
+    CONFIG_MINOR_VERSION,
+    CONFIG_VERSION,
+    DEFAULT_EMITTER_TYPE,
+    DEFAULT_HOUSE_SCENARIO,
     DOMAIN,
+    ISSUE_STORAGE_NEWER_VERSION,
+    SERVICE_BACKFILL_STATISTICS,
     SERVICE_EXPORT_DIAGNOSTICS,
     SERVICE_RESET,
     SERVICE_RETRAIN,
@@ -40,6 +51,9 @@ TARGET_SCHEMA = vol.Schema(
 
 ATTR_REPLACE = "replace"
 RETRAIN_SCHEMA = TARGET_SCHEMA.extend({vol.Optional(ATTR_REPLACE, default=False): cv.boolean})
+BACKFILL_SCHEMA = TARGET_SCHEMA.extend(
+    {vol.Optional(ATTR_DAYS): vol.All(vol.Coerce(int), vol.Range(min=1, max=BACKFILL_DAYS))}
+)
 
 
 def _zone_entities(hass: HomeAssistant, entry: RTMConfigEntry) -> set[str]:
@@ -87,8 +101,19 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         result: dict[str, Any] = {}
         for entry in _target_entries(hass, call):
             coordinator: RTMCoordinator = entry.runtime_data
-            samples = await coordinator.async_retrain(replace=bool(call.data.get(ATTR_REPLACE)))
+            samples = await coordinator.async_retrain(
+                replace=bool(call.data.get(ATTR_REPLACE)), backfill=True
+            )
             result[coordinator.zone_name] = {"samples": samples}
+        return result
+
+    async def _backfill(call: ServiceCall) -> ServiceResponse:
+        result: dict[str, Any] = {}
+        for entry in _target_entries(hass, call):
+            coordinator: RTMCoordinator = entry.runtime_data
+            result[coordinator.zone_name] = await coordinator.async_backfill_statistics(
+                call.data.get(ATTR_DAYS)
+            )
         return result
 
     async def _reset(call: ServiceCall) -> None:
@@ -118,6 +143,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=RETRAIN_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_BACKFILL_STATISTICS,
+        _backfill,
+        schema=BACKFILL_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
     hass.services.async_register(DOMAIN, SERVICE_RESET, _reset, schema=TARGET_SCHEMA)
     hass.services.async_register(
         DOMAIN,
@@ -126,6 +158,24 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=TARGET_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
+    """Config entry 1.1 (v0.5) → 1.2 (spec §3.8): the new keys take their defaults
+    (``emitter_type`` radiator, ``house_scenario`` auto); the outdoor mode, the inputs
+    and the entity registry are unchanged. A newer entry is refused."""
+    if entry.version > CONFIG_VERSION:
+        return False
+    if entry.version == 1 and entry.minor_version < 2:
+        data = {
+            CONF_EMITTER_TYPE: DEFAULT_EMITTER_TYPE,
+            CONF_HOUSE_SCENARIO: DEFAULT_HOUSE_SCENARIO,
+            **entry.data,
+        }
+        hass.config_entries.async_update_entry(
+            entry, data=data, version=CONFIG_VERSION, minor_version=CONFIG_MINOR_VERSION
+        )
     return True
 
 
@@ -147,5 +197,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> None:
-    """Delete the stored model when the zone is removed."""
+    """Delete the stores of the zone (main, archive, v1 backup) when it is removed."""
+    ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_STORAGE_NEWER_VERSION}_{entry.entry_id}")
     await RTMStorage(hass, entry.entry_id).async_remove()

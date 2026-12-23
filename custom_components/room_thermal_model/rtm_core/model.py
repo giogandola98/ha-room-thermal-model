@@ -37,6 +37,7 @@ import numpy as np
 
 from .archive import HourlyArchive
 from .base import (
+    SIM_HORIZON_MINUTES,
     UNREACHABLE_MARGIN_K,
     ForecastPoint,
     ModelConfig,
@@ -92,7 +93,7 @@ from .ring import FineRing, ceil_ts, dt_of, floor_ts, resample, ts_of
 from .rollup import rollup
 from .simulate import Inputs, Plan, Scenario, time_to_target, trajectory
 from .simulate import latest_start as sim_latest_start
-from .types import F_WINDOW, HouseParams, ZoneParams
+from .types import F_WINDOW, HourRow, HouseParams, ZoneParams
 
 STATE_VERSION = 5
 MODEL_NAME = "ib"  # integral balance
@@ -129,6 +130,11 @@ DIURNAL_AMPS_K = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 DAY_LEVEL_ITERATIONS = 3
 NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this without outdoor
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
+
+
+# the seasonal outdoor profile: (T_c or None = measured outdoor, daily amplitude K,
+# per-day level offsets)
+type Season = tuple[float | None, float, dict[int, float]]
 
 
 def _params_to_dict(p: ZoneParams | None) -> dict[str, Any] | None:
@@ -179,10 +185,11 @@ def _curve(
 
 
 def _interp_fn(pts: list[tuple[float, float]], now_ts: float) -> Callable[[float], float]:
-    """``m`` minutes from now → °C, linear between the points, clamped outside."""
+    """``m`` minutes from now → °C, linear between the points, clamped outside; ``m``
+    may be an array (one vectorised call in ``simulate.series``)."""
     xs = np.array([t for t, _ in pts], dtype=float)
     ys = np.array([v for _, v in pts], dtype=float)
-    return lambda m: float(np.interp(now_ts + m * 60.0, xs, ys))
+    return lambda m: np.interp(now_ts + np.asarray(m, dtype=float) * 60.0, xs, ys)
 
 
 def estimate_quantum(ring: FineRing) -> float:
@@ -245,6 +252,28 @@ class ZoneModel(ThermalModel):
         """The fine ring (5-minute rows of the last 14 days)."""
         return self._ring
 
+    @property
+    def _params(self) -> ZoneParams | None:
+        """The published parameters (``_published[0]``)."""
+        return self._published[0]
+
+    @_params.setter
+    def _params(self, value: ZoneParams | None) -> None:
+        # tests and parameter-only edits: the profile stays (one assignment)
+        self._published = (value, self._published[1])
+
+    @property
+    def _seasonal_c(self) -> float | None:
+        return self._published[1][0]
+
+    @property
+    def _seasonal_amp(self) -> float:
+        return self._published[1][1]
+
+    @property
+    def _seasonal_days(self) -> dict[int, float]:
+        return self._published[1][2]
+
     def reset(self) -> None:
         self._ring = FineRing(self.config.step_minutes)
         self.archive = HourlyArchive()
@@ -257,7 +286,10 @@ class ZoneModel(ThermalModel):
 
     def reset_parameters(self) -> None:
         """Forget the learnt parameters and evaluation, keep the data and the episode log."""
-        self._params: ZoneParams | None = None
+        # the published parameters and the seasonal outdoor profile ``(T_c, amplitude,
+        # day offsets)`` they were fitted with: one tuple, replaced by one assignment, so
+        # a reader never pairs new parameters with the old profile
+        self._published: tuple[ZoneParams | None, Season] = (None, (None, 0.0, {}))
         self._last_good: ZoneParams | None = None
         self._params_fit_ts: float | None = None
         self._history: list[tuple[float, ZoneParams]] = []
@@ -269,9 +301,6 @@ class ZoneModel(ThermalModel):
         self._heatups = 0
         self._was_ready = False
         self._outdoor_ref: float | None = None
-        self._seasonal_c: float | None = None
-        self._seasonal_amp = 0.0
-        self._seasonal_days: dict[int, float] = {}
         self._p80_memo: tuple[tuple[Any, ...], float | None] | None = None
         self._fit_ring: FineRing | None = None
         self._fit_cols: dict[str, np.ndarray] = {}
@@ -380,6 +409,29 @@ class ZoneModel(ThermalModel):
             return
         self.archive.extend(rows)
         self.archive.trim(ARCHIVE_DAYS)
+
+    def roll_up(self) -> int:
+        """Every complete UTC hour of the ring into the archive (the hourly timer of the
+        integration). Idempotent per hour: an hour rolled up again replaces its row
+        (:class:`HourlyArchive`), so a restart or a repeated call never duplicates an
+        hour; the incomplete current hour waits until it ends. Returns the number of
+        new archive hours."""
+        ring = self._ring
+        if ring.start_ts is None or ring.end_ts is None or not len(ring):
+            return 0
+        n0 = len(self.archive)
+        self._roll_up(ring, math.floor(ring.end_ts / 3600.0) * 3600.0)
+        return len(self.archive) - n0
+
+    def import_backfill(self, rows: Iterable[HourRow]) -> int:
+        """Hours rebuilt from the long-term statistics (``F_BACKFILL``) into the archive
+        (:meth:`HourlyArchive.merge_backfill`: never over an observed or migrated hour,
+        whose missing outdoor / neighbour values they fill). Idempotent per hour; returns
+        the number of new archive hours. Hours inside the ring are never fitted from the
+        archive (:meth:`_archive_cols`), and the roll-up replaces them."""
+        added = self.archive.merge_backfill(rows)
+        self.archive.trim(ARCHIVE_DAYS)
+        return added
 
     @staticmethod
     def _flag_windows(ring: FineRing) -> None:
@@ -804,8 +856,7 @@ class ZoneModel(ThermalModel):
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
-        self._seasonal_c, self._seasonal_amp, self._seasonal_days = self._fit_season
-        self._params = new
+        self._published = (new, self._fit_season)
         self._params_fit_ts = now_ts
         if new.reliable:
             self._last_good = new
@@ -939,8 +990,9 @@ class ZoneModel(ThermalModel):
             if o is None:
                 return None
             inp = Inputs(lambda _m, o=o: o, ring.neighbor[up.k0], None, q0, None, h or None)
-            cap = self.config.preheat_cap_minutes
-            m = time_to_target(p, None, up.t0_c, inp, Plan(0.0), "frozen", up.target_c, cap)
+            m = time_to_target(
+                p, None, up.t0_c, inp, Plan(0.0), "frozen", up.target_c, SIM_HORIZON_MINUTES
+            )
             return None if m is None or m <= 0 else (m, "frozen", o)
 
         self.log.merge(heatup_episodes(ring, predict, since_ts=since))
@@ -991,6 +1043,10 @@ class ZoneModel(ThermalModel):
             if ring.indoor[k] is not None and not ring.excluded[k]:
                 last_ok = ring.ts(k) + ring.step_s
                 break
+        if last_ok is None:
+            # no usable ring row (the ring restarted after a long outage with a dead
+            # sensor): the age of the last indoor sample, so the zone goes stale
+            last_ok = self._last_indoor_ts
         age = 0.0 if ref is None or last_ok is None else max(0.0, ref - last_ok)
         return derive_status(
             self._params,
@@ -1222,11 +1278,13 @@ class ZoneModel(ThermalModel):
         a measured outdoor would drop the gains the profile carries), else forecast →
         current → 24-h ring mean → seasonal mean of the archive."""
         now_ts = ts_of(now)
-        if self._seasonal_c is not None:
-            tc, amp, days = self._seasonal_c, self._seasonal_amp, dict(self._seasonal_days)
+        tc, amp, days = self._published[1]
+        if tc is not None:
+            days = dict(days)
 
             def seasonal(m: float) -> float:
-                return float(self._seasonal_at(now_ts + 60.0 * m, tc, amp, days))
+                # an array of minutes gives an array (vectorised ``simulate.series``)
+                return self._seasonal_at(now_ts + 60.0 * np.asarray(m, dtype=float), tc, amp, days)
 
             return seasonal, "seasonal_constant"
         pts = _curve(now_ts, outdoor_c, forecast)
@@ -1320,7 +1378,9 @@ class ZoneModel(ThermalModel):
 
         def raw(s: Scenario) -> float | None:
             sc = effective_scenario(self.house, cap, s)
-            return time_to_target(p, self.house, start_c, inp, Plan(0.0), sc, target_c, cap)
+            return time_to_target(
+                p, self.house, start_c, inp, Plan(0.0), sc, target_c, SIM_HORIZON_MINUTES
+            )
 
         full = raw(scen)
         alone = together = None
@@ -1342,11 +1402,20 @@ class ZoneModel(ThermalModel):
             minutes = full * self._mult(quantile, wide) if quantile is not None else p50
             if together is not None and quantile is not None and quantile >= P80:
                 minutes = max(minutes, together)
-        reason["status"] = "ok" if minutes is not None else "unreachable"
+        # "unreachable" only above the maximum reachable temperature; a target the room
+        # reaches only after the 48-hour simulation is "beyond_horizon"; minutes above
+        # the lead cap are published with "capped" (the start is limited, not them)
+        above = t_max is not None and target_c > t_max + 1e-9
+        if minutes is not None:
+            reason["status"] = "ok"
+        else:
+            reason["status"] = "unreachable" if above else "beyond_horizon"
+        reason["capped"] = minutes is not None and minutes > cap
+        reason["lead_cap_minutes"] = cap
         status = self.status()
         return PreheatEstimate(
             minutes=minutes,
-            reachable=minutes is not None,
+            reachable=not above,
             target_c=target_c,
             start_c=start_c,
             outdoor_used_c=out_used,
@@ -1412,7 +1481,13 @@ class ZoneModel(ThermalModel):
         heat-up should already have started, the lead is the calibrated heat-up from
         now and the start is ``arrival − lead``, which is in the past. The caller's lead
         (``arrival − start``) is then the full heat-up from now, as in v0.5, instead of
-        the shorter time left until the arrival."""
+        the shorter time left until the arrival.
+
+        The lead never exceeds ``config.preheat_cap_minutes`` (the ``max_preheat_minutes``
+        option): a heat-up that needs more starts at ``arrival − cap`` (the caller reports
+        ``beyond_horizon``), also when heating would not reach it within the 48-hour
+        simulation (``SIM_HORIZON_MINUTES``) or the target is unreachable and the room
+        already near its maximum."""
         p = self._params
         if p is None or not p.reliable:
             return None
@@ -1433,15 +1508,18 @@ class ZoneModel(ThermalModel):
         mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
         start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
         if start is None:
-            if t_max is not None and goal < target_c:
-                return 0.0  # already near the maximum: start now
-            return None
+            # more heat-up than the lead cap (also an unreachable target already near the
+            # maximum, or a heat-up beyond the 48-hour simulation): the lead is the cap,
+            # start at arrival − cap (beyond_horizon), never "now" for a far arrival
+            return total - cap
         if start <= 0.0 or total <= 0.0:
-            now_min = time_to_target(p, self.house, start_c, inp, Plan(0.0), scen, goal, cap)
+            now_min = time_to_target(
+                p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
+            )
             if now_min is None:
-                return None
-            return total - now_min * mult
-        lead = (max(0.0, total) - start) * mult
+                return total - cap
+            return total - min(now_min * mult, cap)
+        lead = min((max(0.0, total) - start) * mult, cap)
         return total - lead
 
     def hold_cost(self, target_c: float, outdoor_c: float | None) -> tuple[float, float] | None:
@@ -1527,7 +1605,7 @@ class ZoneModel(ThermalModel):
         model._last_indoor_ts = data.get("last_indoor_ts", model._last_sample_ts)
         model._last_outdoor_ts = data.get("last_outdoor_ts", model._last_sample_ts)
         model.log = EpisodeLog.from_list(data.get("episodes"))
-        model._params = _params_from_dict(data.get("params"))
+        params = _params_from_dict(data.get("params"))
         model._last_good = _params_from_dict(data.get("last_good"))
         model._params_fit_ts = data.get("params_fit_ts")
         hist: list[tuple[float, ZoneParams]] = []
@@ -1544,18 +1622,18 @@ class ZoneModel(ThermalModel):
         model._data_end_at_fit = data.get("data_end_at_fit")
         model._outdoor_ref = data.get("outdoor_ref")
         sc = data.get("seasonal_outdoor_c")
-        model._seasonal_c = (
-            float(sc) if isinstance(sc, (int, float)) and math.isfinite(sc) else None
-        )
         try:
-            model._seasonal_days = {
-                int(k): float(v) for k, v in data.get("seasonal_outdoor_days") or []
-            }
+            sdays = {int(k): float(v) for k, v in data.get("seasonal_outdoor_days") or []}
         except (TypeError, ValueError):
-            model._seasonal_days = {}
+            sdays = {}
         amp = data.get("seasonal_outdoor_amp")
-        model._seasonal_amp = (
-            float(amp) if isinstance(amp, (int, float)) and math.isfinite(amp) else 0.0
+        model._published = (
+            params,
+            (
+                float(sc) if isinstance(sc, (int, float)) and math.isfinite(sc) else None,
+                float(amp) if isinstance(amp, (int, float)) and math.isfinite(amp) else 0.0,
+                sdays,
+            ),
         )
         rolling = data.get("rolling")
         model._rolling = (

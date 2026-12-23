@@ -20,6 +20,7 @@
   },
   "services": {
     "retrain": { "service": "mdi:history" },
+    "backfill_statistics": { "service": "mdi:database-import-outline" },
     "reset": { "service": "mdi:restore" },
     "export_diagnostics": { "service": "mdi:file-export-outline" }
   }

@@ -180,11 +180,11 @@ async def test_input_change_rebuilds_older_data(
     )
     key = f"{DOMAIN}.{entry.entry_id}"
     hass_storage[key] = {
-        "version": 1,
-        "minor_version": 3,
+        "version": 2,
+        "minor_version": 1,
         "key": key,
         "data": {
-            "schema": 1,
+            "schema": 2,
             "model": {"fake": True, "fitted": True},
             "last_fit": None,
             "bootstrapped": True,
