@@ -460,7 +460,8 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
         outdoor_mode = self.config_entry.data.get(CONF_OUTDOOR_MODE) or DEFAULT_OUTDOOR_MODE
         if user_input is not None:
             mode = user_input.get(CONF_OUTDOOR_MODE, outdoor_mode)
-            if mode != outdoor_mode and mode in OUTDOOR_MODES:
+            data_changed = mode != outdoor_mode and mode in OUTDOOR_MODES
+            if data_changed:
                 # the outdoor mode is part of the zone's inputs (entry data, signature):
                 # changed here, it is written there (spec §3.7 lists it as an option)
                 data = _without(dict(self.config_entry.data), (CONF_OUTDOOR_MODE,))
@@ -492,6 +493,10 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
             cap = user_input.get(CONF_MAX_PREHEAT_MINUTES)
             if cap is not None and int(cap) != emitter_default:
                 data[CONF_MAX_PREHEAT_MINUTES] = int(cap)
+            if data_changed and data == dict(self.config_entry.options):
+                # OptionsFlowWithReload reloads only when the options change: a change of
+                # the outdoor mode alone (entry data) reloads here, never twice
+                self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(data=data)
         suggested = {
             CONF_MAX_PREHEAT_MINUTES: emitter_default,

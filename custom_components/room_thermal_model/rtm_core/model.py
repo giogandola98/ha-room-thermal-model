@@ -782,6 +782,8 @@ class ZoneModel(ThermalModel):
 
     def _fit(self, now: datetime) -> dict[str, Any]:
         t_start = time.perf_counter()
+        # consumed by this fit whatever it does (an early return included)
+        free, self._free_step = getattr(self, "_free_step", False), False
         now_ts = ts_of(now)
         self._last_fit_ts = now_ts
         ring = self._ring.snapshot()  # samples keep arriving while the executor runs
@@ -860,7 +862,6 @@ class ZoneModel(ThermalModel):
             out_old = np.asarray(self._seasonal_at(self._ring_ts(ring), *old_season), dtype=float)
         better_by = self._better_by(ring, out, nb, prep, new, out_old)
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
-        free, self._free_step = getattr(self, "_free_step", False), False
         if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
         self._published = (new, self._fit_season)

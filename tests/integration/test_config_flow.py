@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import voluptuous as vol
@@ -556,6 +557,62 @@ async def test_options_change_the_outdoor_mode(hass: HomeAssistant) -> None:
     assert entry.data[CONF_OUTDOOR_MODE] == "min"
     assert CONF_OUTDOOR_MODE not in entry.options
     assert entry.runtime_data.inputs.outdoor_mode == "min"
+
+
+async def test_options_changing_only_the_outdoor_mode_reload_the_zone(
+    hass: HomeAssistant,
+) -> None:
+    """Fix round 2: the options are already complete, a save changes only the outdoor
+    mode (entry data): the zone reloads once and uses the new mode."""
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    form = {
+        CONF_TARGET_MODE: "fixed",
+        CONF_TARGET_TEMPERATURE: 20.5,
+        CONF_HALF_LIFE_DAYS: 21,
+        CONF_HISTORY_DAYS: 30,
+        CONF_UPDATE_INTERVAL_MINUTES: 5,
+    }
+
+    async def save(extra: dict[str, Any]) -> None:
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(result["flow_id"], {**form, **extra})
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    await save({})  # options now complete
+    before = entry.runtime_data
+    with patch.object(
+        hass.config_entries, "async_reload", wraps=hass.config_entries.async_reload
+    ) as reload:
+        await save({CONF_OUTDOOR_MODE: "min"})
+    assert entry.data[CONF_OUTDOOR_MODE] == "min"
+    assert entry.runtime_data is not before
+    assert entry.runtime_data.inputs.outdoor_mode == "min"
+    assert reload.call_count == 1  # never twice
+
+
+async def test_options_changing_mode_and_options_reload_once(hass: HomeAssistant) -> None:
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with patch.object(
+        hass.config_entries, "async_reload", wraps=hass.config_entries.async_reload
+    ) as reload:
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                CONF_TARGET_MODE: "fixed",
+                CONF_TARGET_TEMPERATURE: 19.0,
+                CONF_HALF_LIFE_DAYS: 21,
+                CONF_HISTORY_DAYS: 30,
+                CONF_UPDATE_INTERVAL_MINUTES: 5,
+                CONF_OUTDOOR_MODE: "weather",
+            },
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert reload.call_count == 1
+    assert entry.runtime_data.inputs.outdoor_mode == "weather"
+    assert entry.runtime_data.fixed_target == 19.0
 
 
 async def test_a_phase4_entry_is_normalised_at_setup(hass: HomeAssistant) -> None:

@@ -1168,6 +1168,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                     imported = (await self._async_backfill())["rows"]
                 await self._async_flush_samples()
                 allow = getattr(self.model, "allow_free_step", None)
+                # only an adapter whose signal differs from the binary hvac_action the
+                # old data were learnt with (VTherm's percentages) changes their meaning;
+                # the others give the same u as v0.5 / Phase 4, so the normal limit holds
+                free_refit = free_refit and self.adapter.name == "vtherm_power"
                 if free_refit and allow is not None:
                     await self._async_model_job(allow)
                 await self._async_fit_if_due(

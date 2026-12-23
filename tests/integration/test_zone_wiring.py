@@ -294,3 +294,29 @@ async def test_unheated_zone_publishes_the_coast_only(
     assert data.preheat is None and data.preheat_start is None
     assert entry.runtime_data.latch is None and data.latched is False
     assert entry.runtime_data.model.preheat_calls == []
+
+
+async def test_plain_climate_zone_is_re_merged_without_a_free_step(
+    hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any]
+) -> None:
+    """The free refit is only for adapters whose signal differs from the binary
+    hvac_action the old data used (VTherm): a plain thermostat merges, fits normally."""
+    hass.states.async_set(CLIMATE, "heat", climate_attrs(action="heating"))
+    entry = make_entry(hass)
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = {
+        "version": 2,
+        "minor_version": 1,
+        "key": key,
+        "data": {
+            "schema": 2,
+            "model": {"fake": True, "fitted": True},
+            "bootstrapped": True,
+            "inputs": [CLIMATE],
+            "history_merged": 2,
+        },
+    }
+    await setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    assert coordinator.history_merged == HISTORY_MERGE_VERSION
+    assert coordinator.model.free_steps == 0
