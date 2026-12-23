@@ -46,6 +46,7 @@ from homeassistant.util import dt as dt_util
 
 from .adapters import Adapter, AdapterCache
 from .const import (
+    ADAPTER_MERGE_VERSION,
     ARCHIVE_SAVE_DELAY_SECONDS,
     ARCHIVE_SAVE_MARGIN_SECONDS,
     ARRIVAL_MISSING_UPDATES,
@@ -490,7 +491,14 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self.last_fit = _parse_dt(stored.get("last_fit"))
         self.bootstrapped = bool(stored.get("bootstrapped")) and self.snapshot is not None
         self.history_merged = int(stored.get("history_merged") or 0)
-        self.latch = Latch.from_dict(stored.get("latch")) if self.inputs.arrival_sensor else None
+        # an unheated zone never pre-heats: a stored latch is dropped
+        self.latch = (
+            Latch.from_dict(stored.get("latch"))
+            if self.inputs.arrival_sensor and not self.inputs.unheated
+            else None
+        )
+        if self.latch is None and stored.get("latch"):
+            self._dirty = True
         if inputs_changed and self.snapshot is not None:
             # the data stays (and the recorder history of the new inputs is merged over
             # it below); only the parameters learnt from the old inputs are dropped
@@ -514,13 +522,24 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 self.hass, self.async_retrain(bootstrap=True), f"{DOMAIN}_bootstrap"
             )
         elif self.history_merged < HISTORY_MERGE_VERSION:
+            # data merged before the adapters learnt their signal through hvac_action
+            # (VTherm): re-merged through the adapter, then refitted once without the
+            # 20 %/day limit (rows older than the recorder keep their old effort)
+            # (after an input change the parameters are reset anyway: a normal refit)
+            free_refit = (
+                not inputs_changed
+                and self.history_merged < ADAPTER_MERGE_VERSION
+                and self.snapshot is not None
+            )
             # one-off merge of the recorder history after an upgrade (fills the setpoint
             # column of old data) or an input change; a pending statistics back-fill
             # (after the v0.5 upgrade) runs inside it
             self.config_entry.async_create_background_task(
                 self.hass,
                 self.async_retrain(
-                    rebuild_outdoor=rebuild_outdoor, backfill_neighbors=backfill_neighbors
+                    rebuild_outdoor=rebuild_outdoor,
+                    backfill_neighbors=backfill_neighbors,
+                    free_refit=free_refit,
                 ),
                 f"{DOMAIN}_history_merge",
             )
@@ -1101,6 +1120,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         rebuild_outdoor: bool = False,
         backfill_neighbors: bool = False,
         backfill: bool = False,
+        free_refit: bool = False,
     ) -> int:
         """Merge the recorder history into the model data (or replace the data with it).
 
@@ -1111,6 +1131,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         first setup, the retrain service) or a pending back-fill (after the v0.5 upgrade)
         the archive is back-filled from the long-term statistics before the fit
         (:meth:`async_backfill_statistics`); an input change alone does not re-import.
+        ``free_refit``: the fit after the merge runs (always) without the 20 %/day limit.
         The one-off history merge flag is set even when the recorder returns nothing.
         Returns the number of samples loaded.
         """
@@ -1146,7 +1167,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 if backfill or self.backfill_end_ts is not None:
                     imported = (await self._async_backfill())["rows"]
                 await self._async_flush_samples()
-                await self._async_fit_if_due(dt_util.utcnow(), force=bool(samples or imported))
+                allow = getattr(self.model, "allow_free_step", None)
+                if free_refit and allow is not None:
+                    await self._async_model_job(allow)
+                await self._async_fit_if_due(
+                    dt_util.utcnow(), force=bool(samples or imported or free_refit)
+                )
                 self.bootstrapped = True
                 self.history_merged = HISTORY_MERGE_VERSION
             finally:

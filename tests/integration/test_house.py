@@ -202,7 +202,7 @@ async def test_input_change_rebuilds_older_data(
             "last_fit": None,
             "bootstrapped": True,
             "inputs": stored_inputs,
-            "history_merged": 2,
+            "history_merged": 3,
         },
     }
     no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]

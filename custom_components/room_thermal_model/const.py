@@ -105,7 +105,10 @@ ARCHIVE_SAVE_DELAY_SECONDS: Final = 3600  # the archive changes hourly: saved at
 ARCHIVE_SAVE_MARGIN_SECONDS: Final = 60  # armed this much short of the period (no slip)
 # the v1 backup is deleted after 30 days of successful operation = 720 good hourly runs
 BACKUP_KEEP_HOURS: Final = 720
-HISTORY_MERGE_VERSION: Final = 2
+# 3: re-merge through the heat-signal adapter (Task 5.3: VTherm on_percent instead of
+# hvac_action), then one refit without the 20 %/day limit
+HISTORY_MERGE_VERSION: Final = 3
+ADAPTER_MERGE_VERSION: Final = 3
 
 # Config entry: 1.1 (v0.5) → 1.2 (v1: new keys with defaults, climate optional)
 CONFIG_VERSION: Final = 1

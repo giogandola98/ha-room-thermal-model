@@ -188,12 +188,20 @@ class SourcePower(Adapter):
             del self._history[bisect_left(self._history, old)]
 
     def state(self) -> dict[str, Any]:
-        """The power samples in arrival order (the oldest first)."""
-        return {"name": self.name, "power": [round(p, 3) for p in self._order]}
+        """The power samples in arrival order (the oldest first) and their sensor."""
+        return {
+            "name": self.name,
+            "entity": self.inputs.heat_source_power,
+            "power": [round(p, 3) for p in self._order],
+        }
 
     def restore(self, data: Any) -> None:
-        if not isinstance(data, dict) or data.get("name") != self.name:
-            return
+        if (
+            not isinstance(data, dict)
+            or data.get("name") != self.name
+            or data.get("entity") != self.inputs.heat_source_power
+        ):
+            return  # another adapter or another power sensor: its scale does not apply
         raw = data.get("power")
         if not isinstance(raw, list):
             return
@@ -270,7 +278,10 @@ class AdapterCache:
 
     Until the climate entity has a valid state the choice is provisional (it cannot tell a
     Versatile Thermostat from a plain one); at the first valid state it is resolved again
-    and then kept. An option change reloads the entry, so a new cache resolves afresh.
+    and then kept. A :class:`ClimateFallback` (valid but without ``hvac_action``) stays
+    provisional: it is resolved once more when the climate's attribute set grows (an
+    integration that publishes its attributes after the state). An option change reloads
+    the entry, so a new cache resolves afresh.
     The cached instance keeps what it learns (SourcePower's power history); ``state``
     restores it after a restart when the same adapter is chosen.
     """
@@ -280,14 +291,26 @@ class AdapterCache:
         self.adapter: Adapter | None = None
         self._final = False
         self._pending = state if isinstance(state, dict) else None
+        self._fallback_keys: frozenset[str] | None = None  # attributes seen by the fallback
 
     def get(self, states: States) -> Adapter:
         """The adapter for these states (resolved while not final)."""
         if self._final and self.adapter is not None:
             return self.adapter
-        new = resolve_adapter(self.inputs, states)
         climate = states.get(self.inputs.climate) if self.inputs.climate else None
-        self._final = isinstance(new, _STATIC_ADAPTERS) or is_valid_state(climate)
+        keys = frozenset(climate.attributes) if climate is not None else frozenset()
+        if self._fallback_keys is not None and self.adapter is not None:
+            if not keys > self._fallback_keys:
+                return self.adapter  # same (or fewer) attributes: the fallback stays
+            new = resolve_adapter(self.inputs, states)  # grown: once more, then final
+            self._final = True
+        else:
+            new = resolve_adapter(self.inputs, states)
+            valid = is_valid_state(climate)
+            if isinstance(new, ClimateFallback) and valid:
+                self._fallback_keys, self._final = keys, False
+            else:
+                self._final = isinstance(new, _STATIC_ADAPTERS) or valid
         if self.adapter is None or type(new) is not type(self.adapter):
             if self.adapter is not None:
                 new.restore(self.adapter.state())

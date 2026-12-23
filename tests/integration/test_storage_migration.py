@@ -661,7 +661,7 @@ async def test_a_real_1_1_store_merges_the_recorder_history_exactly_once(
     assert no_history.call_count == 1
     assert entry.runtime_data.bootstrapped
     await _unload(hass, entry)
-    assert hass_storage[main_key]["data"]["history_merged"] == 2
+    assert hass_storage[main_key]["data"]["history_merged"] == 3
     assert await _setup(hass, entry)
     assert no_history.call_count == 1
 

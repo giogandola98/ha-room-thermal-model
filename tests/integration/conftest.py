@@ -160,6 +160,10 @@ class FakeModel(ThermalModel):
     resets: int = 0
     parameter_resets: int = 0
     history_calls: list[bool] = field(default_factory=list)  # ``replace`` of each call
+    free_steps: int = 0  # allow_free_step calls (one fit without the 20 %/day limit)
+
+    def allow_free_step(self) -> None:
+        self.free_steps += 1
 
     def load_history(self, samples: Iterable[Sample], replace: bool = False) -> None:
         self.history_calls.append(replace)

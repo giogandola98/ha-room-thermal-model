@@ -768,6 +768,12 @@ class ZoneModel(ThermalModel):
             return 0.0
         return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
 
+    def allow_free_step(self) -> None:
+        """Let the next fit replace the parameters without the 20 %/day limit (the input
+        signal changed meaning, e.g. a re-merge through a new heat-signal adapter). The
+        data, the episode log and the maturity counters stay."""
+        self._free_step = True
+
     def fit(self, now: datetime) -> dict[str, Any]:
         try:
             return self._fit(now)
@@ -854,7 +860,8 @@ class ZoneModel(ThermalModel):
             out_old = np.asarray(self._seasonal_at(self._ring_ts(ring), *old_season), dtype=float)
         better_by = self._better_by(ring, out, nb, prep, new, out_old)
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
-        if self._was_ready:  # the 20 %/day rule applies once the zone is ready
+        free, self._free_step = getattr(self, "_free_step", False), False
+        if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
         self._published = (new, self._fit_season)
         self._params_fit_ts = now_ts
