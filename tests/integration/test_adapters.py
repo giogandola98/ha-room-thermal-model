@@ -239,3 +239,65 @@ def test_boiler_off_gates_demand_percent_and_power() -> None:
 def test_signal_source_names_the_adapter() -> None:
     states = _states(_climate(hvac_action="heating"))
     assert _u(ZoneInputs(climate=CLIMATE), states).source == "climate_action"
+
+
+# --- fix round 1 --------------------------------------------------------------------------
+from datetime import UTC, datetime, timedelta  # noqa: E402
+
+T0 = datetime(2026, 1, 10, 8, 0, tzinfo=UTC)
+
+
+def _power_states(watts: str) -> dict[str, State | None]:
+    return _states(_climate(hvac_action="heating"), State(POWER, watts, {}))
+
+
+def test_source_power_cold_start_is_unknown() -> None:
+    """Fewer than MIN_POWER_SAMPLES readings: no scale yet, so unknown (not full power)."""
+    adapter = resolve_adapter(ZoneInputs(climate=CLIMATE, heat_source_power=POWER), {})
+    readings = [
+        adapter.read(_power_states("1000"), C, T0 + timedelta(minutes=i)).u for i in range(4)
+    ]
+    assert readings == [None] * 4
+    fifth = adapter.read(_power_states("1000"), C, T0 + timedelta(minutes=4)).u
+    assert fifth == pytest.approx(1.0)  # all samples equal: the load is the reference
+
+
+def test_source_power_reads_in_one_tick_count_once() -> None:
+    adapter = resolve_adapter(ZoneInputs(climate=CLIMATE, heat_source_power=POWER), {})
+    for _ in range(10):  # ten reads of the same timestamp = one sample
+        assert adapter.read(_power_states("1000"), C, T0).u is None
+    assert adapter.read(_power_states("1000"), C, T0 + timedelta(minutes=1)).u is None
+
+
+def test_source_power_partial_load_after_warmup() -> None:
+    adapter = resolve_adapter(ZoneInputs(climate=CLIMATE, heat_source_power=POWER), {})
+    for i, watts in enumerate((4000, 4000, 4000, 4000, 4000)):
+        adapter.read(_power_states(str(watts)), C, T0 + timedelta(minutes=i))
+    half = adapter.read(_power_states("2000"), C, T0 + timedelta(minutes=9)).u
+    assert half == pytest.approx(0.5)
+
+
+def test_fahrenheit_fallbacks_in_other_adapters() -> None:
+    """DemandPercent / VThermPower / SourcePower fall back to the climate in °C terms."""
+    cold = {"current_temperature": 66.2, "temperature": 69.8}  # 19 -> 21 °C
+    warm = {"current_temperature": 69.7, "temperature": 69.8}
+    demand = ZoneInputs(climate=CLIMATE, effort_sensor=DEMAND)
+    bad = State(DEMAND, "unavailable", {})
+    assert _u(demand, _states(_climate(**cold), bad), F).u == 1.0
+    assert _u(demand, _states(_climate(**warm), bad), F).u == 0.0
+    vt = ZoneInputs(climate=CLIMATE)
+    assert _u(vt, _states(_climate(on_percent="x", **cold)), F).u == 1.0
+    assert _u(vt, _states(_climate(on_percent="x", **warm)), F).u == 0.0
+    adapter = resolve_adapter(ZoneInputs(climate=CLIMATE, heat_source_power=POWER), {})
+    for i in range(5):
+        adapter.read(
+            _states(_climate(**cold), State(POWER, "1000", {})), F, T0 + timedelta(minutes=i)
+        )
+    hot = adapter.read(
+        _states(_climate(**cold), State(POWER, "1000", {})), F, T0 + timedelta(minutes=5)
+    )
+    idle = adapter.read(
+        _states(_climate(**warm), State(POWER, "1000", {})), F, T0 + timedelta(minutes=6)
+    )
+    assert hot.u == pytest.approx(1.0)
+    assert idle.u == 0.0

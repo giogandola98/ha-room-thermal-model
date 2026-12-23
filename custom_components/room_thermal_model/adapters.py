@@ -13,21 +13,20 @@ are read defensively (any non-dict on the way gives ``None``) and fall back to
 
 from __future__ import annotations
 
+from bisect import bisect_left, insort
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from homeassistant.core import State
 
-from .const import FALLBACK_EFFORT_MARGIN_K
 from .inputs import (
     ZoneInputs,
-    _valid,
-    climate_current,
-    climate_target,
     effort_from_climate,
     effort_from_sensor,
     heat_source_on,
+    is_valid_state,
     to_float,
 )
 
@@ -78,11 +77,12 @@ class Adapter:
     def __init__(self, inputs: ZoneInputs) -> None:
         self.inputs = inputs
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
         raise NotImplementedError
 
-    def read(self, states: States, system_unit: str) -> HeatSignal:
-        u = self._raw(states, system_unit)
+    def read(self, states: States, system_unit: str, ts: datetime | None = None) -> HeatSignal:
+        """Read the signal; ``ts`` identifies the sample (stateful adapters count it once)."""
+        u = self._raw(states, system_unit, ts)
         return HeatSignal(self._gate(u, states), self.name)
 
     def _gate(self, u: float | None, states: States) -> float | None:
@@ -102,7 +102,7 @@ class ClimateAction(Adapter):
 
     name = "climate_action"
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
         return effort_from_climate(self._climate(states), system_unit)
 
 
@@ -111,18 +111,8 @@ class ClimateFallback(Adapter):
 
     name = "climate_fallback"
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
-        state = self._climate(states)
-        if not _valid(state):
-            return None
-        assert state is not None
-        if state.state == "off":
-            return 0.0
-        target = climate_target(state, system_unit)
-        current = climate_current(state, system_unit)
-        if target is None or current is None:
-            return 0.0
-        return 1.0 if target > current + FALLBACK_EFFORT_MARGIN_K else 0.0
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
+        return effort_from_climate(self._climate(states), system_unit)
 
 
 class SourceOnly(Adapter):
@@ -130,7 +120,7 @@ class SourceOnly(Adapter):
 
     name = "source_only"
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
         on = heat_source_on(states.get(self.inputs.heat_source or ""))
         return None if on is None else float(on)
 
@@ -143,7 +133,7 @@ class DemandPercent(Adapter):
 
     name = "demand_percent"
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
         value = effort_from_sensor(states.get(self.inputs.effort_sensor or ""))
         if value is not None:
             return value
@@ -155,9 +145,9 @@ class VThermPower(Adapter):
 
     name = "vtherm_power"
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
         state = self._climate(states)
-        if not _valid(state):
+        if not is_valid_state(state):
             return None
         assert state is not None
         for path, divisor in VTHERM_PATHS:
@@ -174,34 +164,48 @@ class SourcePower(Adapter):
 
     def __init__(self, inputs: ZoneInputs) -> None:
         super().__init__(inputs)
-        self._history: deque[float] = deque(maxlen=POWER_HISTORY)
+        self._history: list[float] = []  # sorted, bounded by POWER_HISTORY
+        self._order: deque[float] = deque()
+        self._last_ts: datetime | None = None
 
-    def _normalised(self, power: float) -> float:
-        if power <= 0:
-            return 0.0
-        self._history.append(power)
-        ordered = sorted(self._history)
-        index = min(len(ordered) - 1, int(POWER_QUANTILE * len(ordered)))
-        ref = ordered[index] if len(ordered) >= MIN_POWER_SAMPLES else max(ordered)
+    def _record(self, power: float, ts: datetime | None) -> None:
+        """Add one sample (once per timestamp when ``ts`` is given)."""
+        if ts is not None:
+            if ts == self._last_ts:
+                return
+            self._last_ts = ts
+        insort(self._history, power)
+        self._order.append(power)
+        if len(self._order) > POWER_HISTORY:
+            old = self._order.popleft()
+            del self._history[bisect_left(self._history, old)]
+
+    def _normalised(self, power: float) -> float | None:
+        """power / running p95; None while the history is shorter than MIN_POWER_SAMPLES."""
+        if len(self._history) < MIN_POWER_SAMPLES:
+            return None
+        index = min(len(self._history) - 1, int(POWER_QUANTILE * len(self._history)))
+        ref = self._history[index]
         return _clamp(power / ref) if ref > 0 else 0.0
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
         power = to_float(self._state_value(states))
         if power is None:
             return None
         if power <= 0:
             return 0.0
+        self._record(power, ts)
         demand = effort_from_climate(self._climate(states), system_unit)
         if demand is None:
             return None
         if demand == 0.0:
-            self._history.append(power)  # keep learning the scale while idle-but-running
-            return 0.0
-        return demand * self._normalised(power)
+            return 0.0  # idle but running: the sample still teaches the scale
+        scale = self._normalised(power)
+        return None if scale is None else demand * scale
 
     def _state_value(self, states: States) -> Any:
         state = states.get(self.inputs.heat_source_power or "")
-        return state.state if _valid(state) and state is not None else None
+        return state.state if is_valid_state(state) and state is not None else None
 
 
 class Unheated(Adapter):
@@ -209,7 +213,7 @@ class Unheated(Adapter):
 
     name = "unheated"
 
-    def _raw(self, states: States, system_unit: str) -> float | None:
+    def _raw(self, states: States, system_unit: str, ts: datetime | None = None) -> float | None:
         return 0.0
 
     def _gate(self, u: float | None, states: States) -> float | None:
@@ -230,6 +234,6 @@ def resolve_adapter(inputs: ZoneInputs, states: States) -> Adapter:
     attrs = state.attributes if state is not None else {}
     if VTHERM_MARKERS & attrs.keys():
         return VThermPower(inputs)
-    if state is not None and _valid(state) and "hvac_action" not in attrs:
+    if is_valid_state(state) and "hvac_action" not in attrs:
         return ClimateFallback(inputs)
     return ClimateAction(inputs)

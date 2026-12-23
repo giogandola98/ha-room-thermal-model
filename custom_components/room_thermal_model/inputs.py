@@ -187,8 +187,12 @@ def to_celsius(value: Any, unit: str | None) -> float | None:
     return number
 
 
-def _valid(state: State | None) -> bool:
+def is_valid_state(state: State | None) -> bool:
+    """True when the state exists and is neither unavailable nor unknown."""
     return state is not None and state.state not in INVALID_STATES
+
+
+_valid = is_valid_state
 
 
 def sensor_celsius(state: State | None) -> float | None:
