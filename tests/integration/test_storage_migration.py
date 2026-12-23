@@ -374,24 +374,34 @@ async def test_a_restart_in_the_middle_of_an_hour_never_duplicates_an_archive_ho
     assert set(second) == set(first) | {h + 7200}
 
 
-async def test_the_backup_is_deleted_after_30_days(
+async def test_the_backup_is_deleted_after_720_good_hourly_runs(
     hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
 ) -> None:
-    """Spec §3.8 step 1: the backup goes after 30 days of successful operation."""
+    """Spec §3.8 step 1: the backup goes after 30 days of successful operation, counted
+    as 720 successful hourly runs persisted in the main store (fix round 1, M3); calendar
+    time alone (HA off for a month) does not count."""
     freezer.move_to(NOW)
     set_states(hass)
     entry = fixture_entry(hass, hass_storage, 3, 1)
     main_key, _, backup_key = _keys(entry)
     assert await _setup(hass, entry)
+    assert entry.runtime_data.backup_ok_hours == 0
     await _advance(hass, freezer, NOW + timedelta(hours=2))
-    assert backup_key in hass_storage
-    later = NOW + timedelta(days=30, hours=2)
+    assert entry.runtime_data.backup_ok_hours == 2
+    await _unload(hass, entry)
+    assert hass_storage[main_key]["data"]["backup_ok_hours"] == 2
+    # a month later (HA was off): nothing counted, the backup stays
+    later = NOW + timedelta(days=31)
     freezer.move_to(later)
-    async_fire_time_changed(hass, later)
-    await hass.async_block_till_done(wait_background_tasks=True)
+    assert await _setup(hass, entry)
+    assert backup_key in hass_storage
+    await _unload(hass, entry)
+    hass_storage[main_key]["data"]["backup_ok_hours"] = 719
+    assert await _setup(hass, entry)
+    await _advance(hass, freezer, later + timedelta(hours=1))
     assert backup_key not in hass_storage
     await _unload(hass, entry)
-    assert hass_storage[main_key]["data"]["v1_backup_at"] is None
+    assert hass_storage[main_key]["data"]["backup_ok_hours"] is None
 
 
 async def test_removing_the_zone_deletes_its_three_stores(
@@ -453,3 +463,200 @@ async def test_an_unreadable_main_model_keeps_the_archive_store(
     assert len(entry.runtime_data.model.archive) == len(hours)
     await _unload(hass, entry)
     assert _archive_ts(hass_storage, archive_key) == hours
+
+
+# -- fix round 1 ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how", ["deleted", "model_none"])
+async def test_a_missing_main_store_or_model_keeps_the_archive(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory, how: str
+) -> None:
+    """Fix round 1 (I1, the reviewer's probe): no main store (no backup either) or a
+    main store without a model: the fresh zone keeps the archive store's hours."""
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    main_key, archive_key, backup_key = _keys(entry)
+    assert await _setup(hass, entry)
+    await _unload(hass, entry)
+    hours = _archive_ts(hass_storage, archive_key)
+    assert len(hours) > 300
+    if how == "deleted":
+        del hass_storage[main_key]
+        del hass_storage[backup_key]
+    else:
+        hass_storage[main_key]["data"]["model"] = None
+    assert await _setup(hass, entry)
+    assert len(entry.runtime_data.model.archive) >= len(hours)
+    await _unload(hass, entry)
+    assert set(hours) <= set(_archive_ts(hass_storage, archive_key))
+
+
+async def test_a_missing_main_store_upgrades_from_the_backup(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    main_key, archive_key, backup_key = _keys(entry)
+    assert await _setup(hass, entry)
+    await _unload(hass, entry)
+    hours = _archive_ts(hass_storage, archive_key)
+    backup = copy.deepcopy(hass_storage[backup_key])
+    del hass_storage[main_key]
+    assert await _setup(hass, entry)
+    model = entry.runtime_data.model
+    assert len(model.ring) > 0 and model.zone_params() is not None
+    assert float(hass.states.get(PREHEAT).state) > 0
+    assert hass_storage[main_key]["version"] == 2
+    assert hass_storage[backup_key] == backup
+    await _unload(hass, entry)
+    assert set(hours) <= set(_archive_ts(hass_storage, archive_key))
+
+
+async def test_the_archive_save_does_not_keep_slipping(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """Fix round 1 (M1): with an hourly snapshot the delayed archive save still lands
+    every hour (re-arming it must not push the pending write later and later)."""
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    _, archive_key, _ = _keys(entry)
+    assert await _setup(hass, entry)
+    t = NOW
+    for _ in range(3):
+        del hass_storage[archive_key]
+        t += timedelta(minutes=65)
+        await _advance(hass, freezer, t)
+        assert archive_key in hass_storage, t
+
+
+async def test_unload_stops_the_hourly_job_and_schedules_no_save(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """Fix round 1 (M2): unload cancels and awaits a running hourly job; once unloading,
+    nothing schedules another save (no stray write after the final one)."""
+    import threading
+
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    main_key, archive_key, _ = _keys(entry)
+    assert await _setup(hass, entry)
+    coordinator = entry.runtime_data
+    started, release = threading.Event(), threading.Event()
+    real = coordinator.model.roll_up
+
+    def slow() -> int:
+        started.set()
+        release.wait(10)
+        return real()
+
+    coordinator.model.roll_up = slow
+    coordinator._async_hourly(NOW)
+    assert await hass.async_add_executor_job(started.wait, 5)
+    unload = hass.async_create_task(hass.config_entries.async_unload(entry.entry_id))
+    await hass.async_block_till_done()
+    release.set()
+    assert await unload
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert coordinator._hourly_task is None or coordinator._hourly_task.done()
+    saved = copy.deepcopy(hass_storage[main_key])
+    coordinator._schedule_save(NOW, force=True)
+    coordinator._schedule_archive_save(NOW + timedelta(days=1))
+    assert coordinator.storage._store._data is None
+    assert coordinator.storage._archive._data is None
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass_storage[main_key] == saved
+    assert archive_key in hass_storage
+
+
+async def test_removing_the_zone_deletes_its_repair_issue(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """Fix round 1 (M5)."""
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    hass_storage[_keys(entry)[0]] = {
+        "version": 3,
+        "minor_version": 1,
+        "key": _keys(entry)[0],
+        "data": {},
+    }
+    assert not await _setup(hass, entry)
+    issue_id = f"storage_newer_version_{entry.entry_id}"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_a_real_1_1_store_merges_the_recorder_history_exactly_once(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    no_history: Any,
+) -> None:
+    """Fix round 1 (M6): store 1.1 has no ``history_merged``: the upgraded zone merges
+    the recorder history once, then never again."""
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 1, 1)
+    main_key, _, _ = _keys(entry)
+    assert await _setup(hass, entry)
+    assert no_history.call_count == 1
+    assert entry.runtime_data.bootstrapped
+    await _unload(hass, entry)
+    assert hass_storage[main_key]["data"]["history_merged"] == 2
+    assert await _setup(hass, entry)
+    assert no_history.call_count == 1
+
+
+def _fresh_v05_main(doc: dict[str, Any], days: int = 2) -> dict[str, Any]:
+    """What v0.5 writes after re-bootstrapping a zone from a short recorder history: the
+    fixture's model with only its grid's last ``days`` days."""
+    out = copy.deepcopy(doc)
+    model = out["data"]["model"]
+    grid = model["grid"]
+    keep = days * 288
+    n = len(grid["indoor_c100"])
+    for k, v in list(grid.items()):
+        if isinstance(v, list) and k != "excluded_rows":
+            grid[k] = v[-keep:]
+    grid["excluded_rows"] = [i - (n - keep) for i in grid.get("excluded_rows", []) if i >= n - keep]
+    grid["start_ts"] = grid["start_ts"] + (n - keep) * grid["step_minutes"] * 60
+    out["data"]["latch"] = None
+    return out
+
+
+async def test_downgrade_then_upgrade_with_a_bootstrapped_fresh_main(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    no_history: Any,
+) -> None:
+    """Fix round 1 (M6): v0.5 re-bootstrapped the zone (a short grid, fitted) over the v2
+    main store; the next v1 start prefers the backup (the longer grid) and keeps the
+    archive and the backup."""
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    main_key, archive_key, backup_key = _keys(entry)
+    assert await _setup(hass, entry)
+    await _unload(hass, entry)
+    hours = _archive_ts(hass_storage, archive_key)
+    backup = copy.deepcopy(hass_storage[backup_key])
+    fresh = _fresh_v05_main(fixture(3, 1))
+    fresh["key"] = main_key
+    hass_storage[main_key] = fresh
+    no_history.reset_mock()
+    assert await _setup(hass, entry)
+    model = entry.runtime_data.model
+    assert len(model.ring) > 2 * 288  # the backup's 14 days, not the 2-day grid
+    assert set(hours) <= set(_archive_ts(hass_storage, archive_key))
+    assert hass_storage[backup_key] == backup
+    no_history.assert_called_once()

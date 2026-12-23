@@ -11,7 +11,8 @@
       "history_merged": 2,         # version of the last one-off recorder re-merge
       "latch": {...} | null,       # latched preheat_now
       "backfill_end_ts": 1.7e9 | null, # v0.5 grid start: statistics back-fill before it
-      "v1_backup_at": "2026-..." | null # when the v1 backup was written (deleted 30 d on)
+      "v1_backup_at": "2026-..." | null, # when the v1 backup was written
+      "backup_ok_hours": 0 | null  # successful hourly runs since; the backup goes at 720
     }
 
 * ``room_thermal_model.<entry_id>.archive`` — archive store **1.1**:
@@ -95,6 +96,7 @@ def empty_document() -> StoredData:
         "latch": None,
         "backfill_end_ts": None,
         "v1_backup_at": None,
+        "backup_ok_hours": None,
     }
 
 
@@ -178,26 +180,35 @@ class RTMStorage:
             raise StorageNewerVersionError(self.archive_key, f"store version {major}")
         return data
 
-    async def _async_upgrade_v1(self, minor: int, data: StoredData) -> StoredData:
-        """Main store 1.x → 2.1: write the backup (unless the existing one is kept),
-        the archive store, then the main store; return the main document."""
-        doc = {"version": 1, "minor_version": minor, "key": self.key, "data": data}
+    async def _async_upgrade_v1(self, minor: int, data: StoredData | None) -> StoredData | None:
+        """Main store 1.x → 2.1, or no main store at all (``data`` ``None``) with a v1
+        backup (the zone comes back from the backup): write the backup (unless the
+        existing one is kept), the archive store, then the main store; return the main
+        document (``None``: no main store and no backup, a new zone)."""
+        doc = (
+            None
+            if data is None
+            else {"version": 1, "minor_version": minor, "key": self.key, "data": data}
+        )
         backup, (b_major, b_minor) = await self._async_read(self.backup_key, 1, 1)
         backup_doc = (
             {"version": b_major, "minor_version": b_minor, "key": self.key, "data": backup}
             if backup is not None
             else None
         )
+        if doc is None and (b_major != 1 or not isinstance(backup, dict)):
+            return None
         archive = await self._async_read_archive()
         try:
             main, archive_doc, new_backup = upgrade_store_v1(doc, backup_doc, archive)
         except UnsupportedStateError as err:
             raise StorageNewerVersionError(self.key, str(err)) from err
         if new_backup is not None:
-            writer = _Writer(self.hass, 1, self.backup_key, minor_version=minor)
+            writer = _Writer(self.hass, 1, self.backup_key, minor_version=minor, atomic_writes=True)
             await writer.async_save(new_backup["data"])
         await self._archive.async_save(archive_doc)
         main["v1_backup_at"] = dt_util.utcnow().isoformat()
+        main["backup_ok_hours"] = 0  # successful hourly runs since the upgrade
         await self._store.async_save(main)
         _LOGGER.info(
             "Store of %s upgraded from 1.%s to %s.%s (data from the %s; backup %s)",
@@ -205,7 +216,7 @@ class RTMStorage:
             minor,
             STORAGE_VERSION,
             STORAGE_MINOR_VERSION,
-            "main store" if new_backup is not None else "existing backup",
+            "main store" if doc is not None and new_backup is not None else "backup",
             self.backup_key,
         )
         return main
@@ -226,9 +237,11 @@ class RTMStorage:
         if data is not None:
             _check_model(self.key, data)  # also a newer 2.x minor
         archive = await self._async_read_archive()
-        if data is not None and major < STORAGE_VERSION:
-            data = await self._async_upgrade_v1(minor, data)
-            archive = await self._async_read_archive()
+        if data is None or major < STORAGE_VERSION:
+            upgraded = await self._async_upgrade_v1(minor, data)
+            if upgraded is not None:
+                data = upgraded
+                archive = await self._async_read_archive()
         document = empty_document()
         if isinstance(data, dict):
             document.update(data)

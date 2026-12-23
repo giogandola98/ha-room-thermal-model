@@ -60,13 +60,16 @@ SERVICE_EXPORT_DIAGNOSTICS: Final = "export_diagnostics"
 # ``<domain>.<entry_id>.archive``; ``<domain>.<entry_id>.v1_backup`` keeps the untouched
 # v0.5 document after the upgrade.
 # main 1.x (v0.5): 1.2 ``history_merged``; 1.3 ``latch``.
-# main 2.1 (v1): model state 5 without its archive, ``backfill_end_ts``, ``v1_backup_at``.
+# main 2.1 (v1): model state 5 without its archive, ``backfill_end_ts``, ``v1_backup_at``,
+# ``backup_ok_hours``.
 STORAGE_VERSION: Final = 2
 STORAGE_MINOR_VERSION: Final = 1
 ARCHIVE_STORAGE_VERSION: Final = 1
 ARCHIVE_STORAGE_MINOR_VERSION: Final = 1
 ARCHIVE_SAVE_DELAY_SECONDS: Final = 3600  # the archive changes hourly: saved at most hourly
-BACKUP_KEEP_DAYS: Final = 30  # the v1 backup is deleted after 30 days of operation
+ARCHIVE_SAVE_MARGIN_SECONDS: Final = 60  # armed this much short of the period (no slip)
+# the v1 backup is deleted after 30 days of successful operation = 720 good hourly runs
+BACKUP_KEEP_HOURS: Final = 720
 HISTORY_MERGE_VERSION: Final = 2
 
 # Config entry: 1.1 (v0.5) → 1.2 (v1: new keys with defaults, climate optional)
