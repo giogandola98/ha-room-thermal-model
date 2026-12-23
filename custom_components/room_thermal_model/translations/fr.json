@@ -213,12 +213,19 @@
     },
     "update_failed": {
       "message": "La mise à jour de la zone {zone} a échoué : {error}"
+    },
+    "storage_newer_version": {
+      "message": "Les données enregistrées de la zone {zone} ({file}) proviennent d'une version plus récente de Heatcast : zone non chargée, fichier laissé intact."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone} : la consigne ne demande jamais de préchauffage",
       "description": "La zone {zone} suit la consigne du thermostat et a un capteur d'arrivée, mais depuis 24 heures sa consigne reste sous la température de la pièce (un abaissement comme eco ou hors-gel) : aucun préchauffage n'est donc calculé. Dans les options de la zone, choisissez le mode cible \"Température d'un préréglage du thermostat\" (préréglage comfort) : le préchauffage vise alors la température confort pendant que le thermostat maintient l'abaissement."
+    },
+    "storage_newer_version": {
+      "title": "{zone} : données enregistrées par une version plus récente",
+      "description": "Les données enregistrées de la zone {zone} ({file}) ont été écrites par une version plus récente de Heatcast, que cette version ne sait pas lire. La zone n'est pas chargée et le fichier reste intact. Réinstallez la version plus récente, ou supprimez puis ajoutez à nouveau la zone pour recommencer l'apprentissage."
     }
   }
 }

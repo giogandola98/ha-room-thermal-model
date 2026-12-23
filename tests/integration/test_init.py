@@ -225,9 +225,9 @@ async def test_store_round_trip(
     await hass.async_block_till_done(wait_background_tasks=True)
     key = f"{DOMAIN}.{entry.entry_id}"
     stored = hass_storage[key]
-    assert stored["version"] == 1
-    assert stored["minor_version"] == 3
-    assert stored["data"]["schema"] == 1
+    assert stored["version"] == 2
+    assert stored["minor_version"] == 1
+    assert stored["data"]["schema"] == 2
     assert stored["data"]["history_merged"] == 2
     assert stored["data"]["bootstrapped"] is True
     assert stored["data"]["model"]["fake"] is True
@@ -257,13 +257,15 @@ async def test_unreadable_store_discarded(
     assert entry.runtime_data.bootstrapped  # bootstrap ran again
 
 
-async def test_unknown_model_version_bootstraps(
+async def test_unknown_model_version_is_refused(
     hass: HomeAssistant, hass_storage: dict[str, Any], no_history: Any
 ) -> None:
-    """A stored real model of an unknown version is discarded and the history re-read."""
+    """A stored model of a newer (unknown) version is never discarded and overwritten
+    (Task 4.2 downgrade guard; before, it was replaced by a fresh model): the setup
+    fails with a repair issue and the document stays as it is."""
     set_inputs(hass)
     entry = make_entry(hass)
-    hass_storage[f"{DOMAIN}.{entry.entry_id}"] = {
+    document = {
         "version": 1,
         "minor_version": 1,
         "key": f"{DOMAIN}.{entry.entry_id}",
@@ -274,11 +276,13 @@ async def test_unknown_model_version_bootstraps(
             "bootstrapped": True,
         },
     }
-    await setup_entry(hass, entry)
-    assert entry.state is ConfigEntryState.LOADED
-    assert entry.runtime_data.snapshot is not None  # replaced by the fresh model's snapshot
-    assert entry.runtime_data.snapshot.get("version") != 999
-    no_history.assert_called_once()
+    hass_storage[f"{DOMAIN}.{entry.entry_id}"] = json.loads(json.dumps(document))
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert hass_storage[f"{DOMAIN}.{entry.entry_id}"] == document
+    assert f"{DOMAIN}.{entry.entry_id}.v1_backup" not in hass_storage
+    no_history.assert_not_called()
 
 
 async def test_changed_inputs_keep_data_reset_parameters(
@@ -289,14 +293,14 @@ async def test_changed_inputs_keep_data_reset_parameters(
     entry = make_entry(hass)
     key = f"{DOMAIN}.{entry.entry_id}"
     document = {
-        "schema": 1,
+        "schema": 2,
         "model": {"fake": True, "fitted": True},
         "last_fit": None,
         "bootstrapped": True,
         "inputs": [CLIMATE],
         "history_merged": 2,
     }
-    stored = {"version": 1, "minor_version": 2, "key": key, "data": document}
+    stored = {"version": 2, "minor_version": 1, "key": key, "data": document}
 
     hass_storage[key] = stored
     await setup_entry(hass, entry)
@@ -319,21 +323,22 @@ async def test_changed_inputs_keep_data_reset_parameters(
     assert entry.runtime_data.history_merged == 2
 
 
-async def test_store_v1_1_is_merged_with_history_once(
+async def test_store_without_history_merge_is_merged_with_history_once(
     hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any], no_history: Any
 ) -> None:
-    """A 1.1 document loads, the recorder history is merged once, then never again."""
+    """A document without ``history_merged`` (a 1.1 store, migrated to 2.1 with 0;
+    the real migration is in test_storage_migration) is merged once, then never again."""
     set_inputs(hass)
     entry = make_entry(hass)
     key = f"{DOMAIN}.{entry.entry_id}"
     document = {
-        "schema": 1,
+        "schema": 2,
         "model": {"fake": True, "fitted": True},
         "last_fit": None,
         "bootstrapped": True,
         "inputs": [CLIMATE],
     }
-    hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": document}
+    hass_storage[key] = {"version": 2, "minor_version": 1, "key": key, "data": document}
     from datetime import UTC, datetime
 
     no_history.return_value = [
@@ -348,7 +353,7 @@ async def test_store_v1_1_is_merged_with_history_once(
     assert coordinator.history_merged == 2
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert hass_storage[key]["minor_version"] == 3
+    assert hass_storage[key]["minor_version"] == 1
     assert hass_storage[key]["data"]["history_merged"] == 2
 
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -356,15 +361,15 @@ async def test_store_v1_1_is_merged_with_history_once(
     assert no_history.call_count == 1  # not again
 
 
-async def test_store_v1_1_flag_set_without_recorder_data(
+async def test_history_merge_flag_set_without_recorder_data(
     hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any], no_history: Any
 ) -> None:
     """No recorder history (retention, recorder off): the one-off flag is set anyway."""
     set_inputs(hass)
     entry = make_entry(hass)
     key = f"{DOMAIN}.{entry.entry_id}"
-    document = {"schema": 1, "model": {"fake": True, "fitted": True}, "bootstrapped": True}
-    hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": document}
+    document = {"schema": 2, "model": {"fake": True, "fitted": True}, "bootstrapped": True}
+    hass_storage[key] = {"version": 2, "minor_version": 1, "key": key, "data": document}
     await setup_entry(hass, entry)
     assert no_history.call_count == 1
     assert entry.runtime_data.history_merged == 2
@@ -417,22 +422,22 @@ async def test_real_model_end_to_end(hass: HomeAssistant, no_history: Any) -> No
     json.dumps(diag, default=str)
 
 
-async def test_store_v1_2_loads_unlatched(
+async def test_store_without_latch_loads_unlatched(
     hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any], no_history: Any
 ) -> None:
-    """A 1.2 document (no latch) loads as not latched, without a history re-merge."""
+    """A document without a latch loads as not latched, without a history re-merge."""
     set_inputs(hass)
     entry = make_entry(hass)
     key = f"{DOMAIN}.{entry.entry_id}"
     document = {
-        "schema": 1,
+        "schema": 2,
         "model": {"fake": True, "fitted": True},
         "last_fit": None,
         "bootstrapped": True,
         "inputs": [CLIMATE],
         "history_merged": 2,
     }
-    hass_storage[key] = {"version": 1, "minor_version": 2, "key": key, "data": document}
+    hass_storage[key] = {"version": 2, "minor_version": 1, "key": key, "data": document}
     await setup_entry(hass, entry)
     assert entry.runtime_data.latch is None
     assert entry.runtime_data.model.params is not None

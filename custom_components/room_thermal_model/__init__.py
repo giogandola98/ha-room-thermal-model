@@ -18,6 +18,12 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_CONFIG_ENTRY_ID,
+    CONF_EMITTER_TYPE,
+    CONF_HOUSE_SCENARIO,
+    CONFIG_MINOR_VERSION,
+    CONFIG_VERSION,
+    DEFAULT_EMITTER_TYPE,
+    DEFAULT_HOUSE_SCENARIO,
     DOMAIN,
     SERVICE_EXPORT_DIAGNOSTICS,
     SERVICE_RESET,
@@ -129,6 +135,24 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
+    """Config entry 1.1 (v0.5) → 1.2 (spec §3.8): the new keys take their defaults
+    (``emitter_type`` radiator, ``house_scenario`` auto); the outdoor mode, the inputs
+    and the entity registry are unchanged. A newer entry is refused."""
+    if entry.version > CONFIG_VERSION:
+        return False
+    if entry.version == 1 and entry.minor_version < 2:
+        data = {
+            CONF_EMITTER_TYPE: DEFAULT_EMITTER_TYPE,
+            CONF_HOUSE_SCENARIO: DEFAULT_HOUSE_SCENARIO,
+            **entry.data,
+        }
+        hass.config_entries.async_update_entry(
+            entry, data=data, version=CONFIG_VERSION, minor_version=CONFIG_MINOR_VERSION
+        )
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
     """Set up one zone."""
     coordinator = RTMCoordinator(hass, entry)
@@ -147,5 +171,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> None:
-    """Delete the stored model when the zone is removed."""
+    """Delete the stores of the zone (main, archive, v1 backup) when it is removed."""
     await RTMStorage(hass, entry.entry_id).async_remove()

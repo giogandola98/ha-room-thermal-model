@@ -219,6 +219,12 @@ class ThermalModel(ABC):
         cool below it. None when the model is not usable (not fitted, unreliable).
         """
 
+    def roll_up(self) -> int:
+        """Move the complete hours of the fine data into the long-term archive (hourly,
+        idempotent per hour). Returns the number of archive hours written; models
+        without an archive return 0."""
+        return 0
+
     def latest_start(
         self,
         now: datetime,

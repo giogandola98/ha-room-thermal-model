@@ -213,12 +213,19 @@
     },
     "update_failed": {
       "message": "Aktualisierung der Zone {zone} fehlgeschlagen: {error}"
+    },
+    "storage_newer_version": {
+      "message": "Die gespeicherten Daten der Zone {zone} ({file}) stammen von einer neueren Heatcast-Version: Zone nicht geladen, Datei unverändert."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone}: der Sollwert fordert nie ein Vorheizen an",
       "description": "Die Zone {zone} folgt dem Thermostatziel und hat einen Ankunftssensor, aber seit 24 Stunden liegt ihr Sollwert unter der Raumtemperatur (eine Absenkung wie Eco oder Frostschutz), daher wird nie ein Vorheizen berechnet. Stelle in den Zonenoptionen den Zielmodus auf \"Preset-Temperatur des Thermostats\" (Preset comfort): das Vorheizen zielt dann auf die Komforttemperatur, während das Thermostat die Absenkung hält."
+    },
+    "storage_newer_version": {
+      "title": "{zone}: gespeicherte Daten einer neueren Version",
+      "description": "Die gespeicherten Daten der Zone {zone} ({file}) wurden von einer neueren Heatcast-Version geschrieben, die diese Version nicht lesen kann. Die Zone wird nicht geladen und die Datei bleibt unverändert. Installiere die neuere Version erneut oder entferne die Zone und füge sie neu hinzu, um neu zu lernen."
     }
   }
 }

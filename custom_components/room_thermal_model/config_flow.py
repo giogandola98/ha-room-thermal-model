@@ -42,6 +42,8 @@ from .const import (
     CONF_UPDATE_INTERVAL_MINUTES,
     CONF_WEATHER,
     CONF_ZONE_NAME,
+    CONFIG_MINOR_VERSION,
+    CONFIG_VERSION,
     DEFAULT_ARRIVAL_HOLD_MINUTES,
     DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_HISTORY_DAYS,
@@ -173,7 +175,8 @@ def _clean(user_input: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
 class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
     """Add a zone."""
 
-    VERSION = 1
+    VERSION = CONFIG_VERSION
+    MINOR_VERSION = CONFIG_MINOR_VERSION
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Zone name, climate, optional inputs and target."""

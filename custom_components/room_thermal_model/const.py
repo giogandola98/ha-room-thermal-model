@@ -56,13 +56,26 @@ SERVICE_RETRAIN: Final = "retrain"
 SERVICE_RESET: Final = "reset"
 SERVICE_EXPORT_DIAGNOSTICS: Final = "export_diagnostics"
 
-# Storage
-STORAGE_VERSION: Final = 1
-# 1.2: ``history_merged`` flag (recorder history re-merged once after the upgrade that
-# made history merging fill the setpoint column)
-# 1.3: ``latch`` (preheat_now latch survives a restart; missing = not latched)
-STORAGE_MINOR_VERSION: Final = 3
+# Storage (spec §3.8): main store ``<domain>.<entry_id>`` and archive store
+# ``<domain>.<entry_id>.archive``; ``<domain>.<entry_id>.v1_backup`` keeps the untouched
+# v0.5 document after the upgrade.
+# main 1.x (v0.5): 1.2 ``history_merged``; 1.3 ``latch``.
+# main 2.1 (v1): model state 5 without its archive, ``backfill_end_ts``, ``v1_backup_at``.
+STORAGE_VERSION: Final = 2
+STORAGE_MINOR_VERSION: Final = 1
+ARCHIVE_STORAGE_VERSION: Final = 1
+ARCHIVE_STORAGE_MINOR_VERSION: Final = 1
+ARCHIVE_SAVE_DELAY_SECONDS: Final = 3600  # the archive changes hourly: saved at most hourly
+BACKUP_KEEP_DAYS: Final = 30  # the v1 backup is deleted after 30 days of operation
 HISTORY_MERGE_VERSION: Final = 2
+
+# Config entry: 1.1 (v0.5) → 1.2 (v1: new keys with defaults, climate optional)
+CONFIG_VERSION: Final = 1
+CONFIG_MINOR_VERSION: Final = 2
+CONF_EMITTER_TYPE: Final = "emitter_type"
+DEFAULT_EMITTER_TYPE: Final = "radiator"
+CONF_HOUSE_SCENARIO: Final = "house_scenario"
+DEFAULT_HOUSE_SCENARIO: Final = "auto"
 
 # Entity keys (translation_key == key; unique_id = f"{entry_id}_{key}";
 # entity_id = f"{platform}.{zone_slug}_{key}")
@@ -80,6 +93,8 @@ KEY_HOLD_COST: Final = "hold_cost"
 # Repairs: target_mode climate + arrival sensor whose setpoint stays below the room
 ISSUE_SETPOINT_BELOW_CURRENT: Final = "setpoint_below_current"
 ISSUE_AFTER_HOURS: Final = 24
+# Repairs: a store written by a newer release (downgrade): setup fails, nothing written
+ISSUE_STORAGE_NEWER_VERSION: Final = "storage_newer_version"
 
 # Option ranges
 TARGET_TEMPERATURE_MIN: Final = 5.0

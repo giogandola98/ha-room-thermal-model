@@ -213,12 +213,19 @@
     },
     "update_failed": {
       "message": "Aggiornamento della zona {zone} non riuscito: {error}"
+    },
+    "storage_newer_version": {
+      "message": "I dati salvati della zona {zone} ({file}) provengono da una versione più recente di Heatcast: zona non caricata, file lasciato intatto."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone}: il setpoint non chiede mai il preriscaldamento",
       "description": "La zona {zone} segue l'obiettivo del termostato e ha un sensore di arrivo, ma da 24 ore il suo setpoint resta sotto la temperatura della stanza (un setback come eco o antigelo), quindi non viene mai calcolato un preriscaldamento. Imposta la modalità obiettivo su \"Temperatura di un preset del termostato\" (preset comfort) nelle opzioni della zona: il preriscaldamento punta allora alla temperatura comfort mentre il termostato mantiene il setback."
+    },
+    "storage_newer_version": {
+      "title": "{zone}: dati salvati da una versione più recente",
+      "description": "I dati salvati della zona {zone} ({file}) sono stati scritti da una versione più recente di Heatcast, che questa versione non sa leggere. La zona non viene caricata e il file resta intatto. Reinstalla la versione più recente, oppure rimuovi e aggiungi di nuovo la zona per ricominciare l'apprendimento."
     }
   }
 }

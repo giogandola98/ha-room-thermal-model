@@ -409,6 +409,19 @@ class ZoneModel(ThermalModel):
         self.archive.extend(rows)
         self.archive.trim(ARCHIVE_DAYS)
 
+    def roll_up(self) -> int:
+        """Every complete UTC hour of the ring into the archive (the hourly timer of the
+        integration). Idempotent per hour: an hour rolled up again replaces its row
+        (:class:`HourlyArchive`), so a restart or a repeated call never duplicates an
+        hour; the incomplete current hour waits until it ends. Returns the number of
+        new archive hours."""
+        ring = self._ring
+        if ring.start_ts is None or ring.end_ts is None or not len(ring):
+            return 0
+        n0 = len(self.archive)
+        self._roll_up(ring, math.floor(ring.end_ts / 3600.0) * 3600.0)
+        return len(self.archive) - n0
+
     @staticmethod
     def _flag_windows(ring: FineRing) -> None:
         """Mark suspected (unflagged) window openings in the window column of ``ring``,

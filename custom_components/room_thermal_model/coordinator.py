@@ -4,10 +4,10 @@ Concurrency rules:
 
 * the model is never used concurrently: every model call holds ``self._lock``. Cheap
   calls (``add_sample``, ``fit_due``) run in the event loop; CPU work (``fit``,
-  ``load_history``, the predictions, ``to_dict``, ``from_dict``, ``reset``) runs in the
-  executor while the lock is held. A cancelled caller (an update or a retrain cancelled
-  at unload) keeps the lock until its executor job has finished, so two jobs never
-  touch the model at once;
+  ``load_history``, the predictions, ``roll_up``, ``to_dict``, ``from_dict``,
+  ``reset``) runs in the executor while the lock is held. A cancelled caller (an update
+  or a retrain cancelled at unload) keeps the lock until its executor job has finished,
+  so two jobs never touch the model at once;
 * the lock is held only around model calls (never around recorder reads or service
   calls such as the weather forecast);
 * live samples are queued by state listeners (callbacks) and flushed into the model by
@@ -32,18 +32,22 @@ from homeassistant.core import (
     State,
     callback,
 )
+from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_point_in_utc_time,
     async_track_state_change_event,
     async_track_time_interval,
+    async_track_utc_time_change,
 )
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    ARCHIVE_SAVE_DELAY_SECONDS,
     ARRIVAL_MISSING_UPDATES,
+    BACKUP_KEEP_DAYS,
     CONF_ARRIVAL_HOLD_MINUTES,
     CONF_HALF_LIFE_DAYS,
     CONF_HISTORY_DAYS,
@@ -68,6 +72,7 @@ from .const import (
     HISTORY_MERGE_VERSION,
     ISSUE_AFTER_HOURS,
     ISSUE_SETPOINT_BELOW_CURRENT,
+    ISSUE_STORAGE_NEWER_VERSION,
     NIGHT_SUN_ELEVATION_DEG,
     PREHEAT_HOLD_MINUTES,
     SAMPLE_DEBOUNCE_S,
@@ -97,7 +102,8 @@ from .inputs import (
     climate_target,
     entity_celsius,
 )
-from .rtm_core import create_model
+from .rtm_core import ZoneModel, create_model
+from .rtm_core.archive import HourlyArchive
 from .rtm_core.base import (
     UNREACHABLE_MARGIN_K,
     ForecastPoint,
@@ -109,7 +115,13 @@ from .rtm_core.base import (
     ThermalParameters,
 )
 from .rtm_core.sun import elevation_deg
-from .storage import STORAGE_SCHEMA, RTMStorage, StoredData
+from .storage import (
+    ARCHIVE_SCHEMA,
+    STORAGE_SCHEMA,
+    RTMStorage,
+    StorageNewerVersionError,
+    StoredData,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -235,6 +247,12 @@ def _parse_dt(value: Any) -> datetime | None:
     return dt_util.parse_datetime(value) if isinstance(value, str) and value else None
 
 
+def _float_or_none(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     """Coordinate one zone (one config entry)."""
 
@@ -284,7 +302,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             WeatherForecast(hass, self.inputs.weather) if self.inputs.weather else None
         )
         self.storage = RTMStorage(hass, entry.entry_id)
-        self.snapshot: dict[str, Any] | None = None
+        self.snapshot: dict[str, Any] | None = None  # model state without the archive
+        self.archive_snapshot: StoredData | None = None  # the archive store document
+        self._archive_save_at: datetime | None = None
+        self.backfill_end_ts: float | None = None
+        self.v1_backup_at: datetime | None = None
+        self._store_extra: dict[str, Any] = {}  # keys of a newer 2.x minor, kept
         self.last_fit: datetime | None = None
         self.last_fit_summary: dict[str, Any] | None = None
         self.bootstrapped = False
@@ -351,8 +374,35 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     async def _async_setup(self) -> None:
         """Restore the stored model, subscribe, schedule the bootstrap."""
         self.config_entry.async_on_unload(self._async_unsubscribe)
-        stored = await self.storage.async_load()
+        issue_id = f"{ISSUE_STORAGE_NEWER_VERSION}_{self.config_entry.entry_id}"
+        try:
+            stored, archive = await self.storage.async_load()
+        except StorageNewerVersionError as err:
+            # downgrade guard (Review Focus 5): never read it as ours, never overwrite it
+            _LOGGER.error("Stored data of %s is from a newer release: %s", self.zone_name, err)
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key=ISSUE_STORAGE_NEWER_VERSION,
+                translation_placeholders={"zone": self.zone_name, "file": err.key},
+            )
+            raise ConfigEntryError(
+                translation_domain=DOMAIN,
+                translation_key=ISSUE_STORAGE_NEWER_VERSION,
+                translation_placeholders={"zone": self.zone_name, "file": err.key},
+            ) from err
+        ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        self._store_extra = {k: v for k, v in stored.items() if k not in self._store_data()}
+        self.backfill_end_ts = _float_or_none(stored.get("backfill_end_ts"))
+        self.v1_backup_at = _parse_dt(stored.get("v1_backup_at"))
         model_data = stored.get("model")
+        if isinstance(model_data, dict) and archive is not None:
+            # the model state as ZoneModel.from_dict reads it: main + archive store
+            model_data = {**model_data, "archive": archive["archive"]}
         stored_inputs = stored.get("inputs")
         inputs_changed = stored_inputs is not None and stored_inputs != self.inputs.signature
         # a different outdoor source makes the stored outdoor column inconsistent: data older
@@ -367,8 +417,17 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 )
             except MODEL_ERRORS as err:
                 _LOGGER.warning("Discarding unreadable model of %s: %s", self.zone_name, err)
+                if archive is not None and isinstance(self.model, ZoneModel):
+                    # the zone starts afresh, the archived hours stay
+                    try:
+                        self.model.archive = await self.hass.async_add_executor_job(
+                            HourlyArchive.from_dict, archive["archive"]
+                        )
+                    except MODEL_ERRORS:
+                        _LOGGER.warning("Discarding unreadable archive of %s", self.zone_name)
             else:
-                self.snapshot = model_data
+                self.snapshot = stored.get("model")
+                self.archive_snapshot = archive
         self.last_fit = _parse_dt(stored.get("last_fit"))
         self.bootstrapped = bool(stored.get("bootstrapped")) and self.snapshot is not None
         self.history_merged = int(stored.get("history_merged") or 0)
@@ -429,6 +488,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 name=f"{DOMAIN} grid sample",
             )
         )
+        self._unsubs.append(
+            async_track_utc_time_change(self.hass, self._async_hourly, minute=1, second=0)
+        )
         self._unsub_stop = self.hass.bus.async_listen_once(
             EVENT_HOMEASSISTANT_STOP, self._async_handle_stop
         )
@@ -454,19 +516,49 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._unsub_timers.clear()
 
     async def _async_handle_stop(self, _event: Event) -> None:
-        """HA stops: snapshot now; Store writes the delayed save on its final write."""
+        """HA stops: snapshot now; Store writes both delayed saves on its final write."""
         self._unsub_stop = None
         await self._async_flush_samples()
         await self._async_snapshot(force=True)
         self.storage.async_schedule_save(self._store_data)
+        if self.archive_snapshot is not None:
+            self.storage.async_schedule_save_archive(self._archive_data)
 
     async def async_unload(self) -> None:
-        """Stop listening and persist the model."""
+        """Stop listening and persist the model (both stores)."""
         self._unloading = True
         self._async_unsubscribe()
         await self._async_flush_samples()
         await self._async_snapshot(force=True)
         await self.storage.async_save(self._store_data())
+        if self.archive_snapshot is not None:
+            await self.storage.async_save_archive(self._archive_data())
+
+    @callback
+    def _async_hourly(self, now: datetime) -> None:
+        if not self._unloading:
+            self.config_entry.async_create_background_task(
+                self.hass, self._async_hourly_job(), f"{DOMAIN}_hourly"
+            )
+
+    async def _async_hourly_job(self) -> None:
+        """Hourly: complete hours into the archive (then snapshot + delayed saves); the
+        v1 backup goes after ``BACKUP_KEEP_DAYS`` of operation."""
+        await self._async_flush_samples()
+        try:
+            await self._async_model_job(self.model.roll_up)
+        except MODEL_ERRORS:
+            _LOGGER.warning("Hourly roll-up of %s failed", self.zone_name, exc_info=True)
+        self._dirty = True
+        await self._async_snapshot(force=True)
+        now = dt_util.utcnow()
+        if self.v1_backup_at is not None and now - self.v1_backup_at >= timedelta(
+            days=BACKUP_KEEP_DAYS
+        ):
+            await self.storage.async_remove_backup()
+            _LOGGER.info("Removed the v1 backup of %s", self.zone_name)
+            self.v1_backup_at = None
+            self._schedule_save(now, force=True)
 
     # ------------------------------------------------------------------ samples
 
@@ -796,9 +888,28 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         ):
             return
         self._dirty = False
-        self.snapshot = await self._async_model_job(self.model.to_dict)
+        state = await self._async_model_job(self.model.to_dict)
+        archive = state.pop("archive", None) if isinstance(state, dict) else None
+        self.snapshot = state
         self._snapshot_at = now
         self._schedule_save(now)
+        if isinstance(archive, dict):
+            self.archive_snapshot = {"schema": ARCHIVE_SCHEMA, "archive": archive}
+            self._schedule_archive_save(now)
+
+    @callback
+    def _schedule_archive_save(self, now: datetime) -> None:
+        """Delayed archive save (at most hourly); not re-armed while one is pending."""
+        if (
+            self._archive_save_at is not None
+            and (now - self._archive_save_at).total_seconds() < ARCHIVE_SAVE_DELAY_SECONDS
+        ):
+            return
+        self._archive_save_at = now
+        self.storage.async_schedule_save_archive(self._archive_data)
+
+    def _archive_data(self) -> StoredData:
+        return self.archive_snapshot or {"schema": ARCHIVE_SCHEMA, "archive": None}
 
     @callback
     def _schedule_save(self, now: datetime, force: bool = False) -> None:
@@ -818,6 +929,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
 
     def _store_data(self) -> StoredData:
         return {
+            **self._store_extra,
             "schema": STORAGE_SCHEMA,
             "model": self.snapshot,
             "last_fit": self.last_fit.isoformat() if self.last_fit else None,
@@ -825,6 +937,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "inputs": self.inputs.signature,
             "history_merged": self.history_merged,
             "latch": self.latch.to_dict() if self.latch else None,
+            "backfill_end_ts": self.backfill_end_ts,
+            "v1_backup_at": self.v1_backup_at.isoformat() if self.v1_backup_at else None,
         }
 
     # ------------------------------------------------------------------ actions

@@ -213,12 +213,19 @@
     },
     "update_failed": {
       "message": "Update of zone {zone} failed: {error}"
+    },
+    "storage_newer_version": {
+      "message": "Stored data of zone {zone} ({file}) is from a newer version of Heatcast: not loaded, file left untouched."
     }
   },
   "issues": {
     "setpoint_below_current": {
       "title": "{zone}: the setpoint never asks for a preheat",
       "description": "The zone {zone} follows the thermostat target and has an arrival sensor, but for 24 hours its setpoint has stayed below the room temperature (a setback such as eco or frost), so no preheat is ever computed. Set the target mode to \"Thermostat preset temperature\" (preset comfort) in the zone options: the preheat then aims at the comfort temperature while the thermostat holds the setback."
+    },
+    "storage_newer_version": {
+      "title": "{zone}: stored data is from a newer version",
+      "description": "The stored data of zone {zone} ({file}) was written by a newer version of Heatcast, so this version cannot read it. The zone is not loaded and the file is left untouched. Install the newer version again, or remove and re-add the zone to start learning afresh."
     }
   }
 }
