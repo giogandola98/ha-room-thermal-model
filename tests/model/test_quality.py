@@ -91,3 +91,34 @@ def test_fit_time_30_days(run_of):
     print(f"\n30-day fit: {elapsed:.3f} s CPU ({s['ring_rows']} ring rows)")
     assert s["status"] == "ok"
     assert elapsed < 2.0, elapsed
+
+
+def test_the_p80_coverage_is_computed_once_per_fit(monkeypatch):
+    """Phase 3 review M10: quality() runs every refresh; the leave-one-out p80 coverage
+    (a calibration per logged heat-up) is computed once per fit."""
+    import rtm_core.model as model_mod
+    from rtm_core import synthetic as syn
+
+    run = syn.generate(syn.radiator_room(), 14, windows=False)
+    end = run.samples[-1].ts
+    cut = end - timedelta(days=5)
+    m = ZoneModel(ModelConfig())
+    m.load_history([x for x in run.samples if x.ts < cut], replace=True)
+    m.fit(cut)
+    for x in run.samples:
+        if x.ts >= cut:
+            m.add_sample(x)
+    m.fit(end)
+    assert len(m.log) >= 2
+    calls = []
+    real = model_mod.Calibration.from_log
+    monkeypatch.setattr(
+        model_mod.Calibration,
+        "from_log",
+        staticmethod(lambda *a, **k: calls.append(1) or real(*a, **k)),
+    )
+    first = m.quality().p80_coverage
+    n = len(calls)
+    assert first is not None
+    assert m.quality().p80_coverage == first
+    assert len(calls) == n  # the second call reuses it

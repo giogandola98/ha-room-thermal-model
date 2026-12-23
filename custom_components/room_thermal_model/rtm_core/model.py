@@ -60,6 +60,7 @@ from .emitter import (
 )
 from .episodes import (
     TOP_LOOKAHEAD_ROWS,
+    Episode,
     EpisodeLog,
     HeatUp,
     detect_heatups,
@@ -271,6 +272,7 @@ class ZoneModel(ThermalModel):
         self._seasonal_c: float | None = None
         self._seasonal_amp = 0.0
         self._seasonal_days: dict[int, float] = {}
+        self._p80_memo: tuple[tuple[Any, ...], float | None] | None = None
         self._fit_ring: FineRing | None = None
         self._fit_cols: dict[str, np.ndarray] = {}
         # the profile the running fit works with (published with its parameters)
@@ -1026,9 +1028,20 @@ class ZoneModel(ThermalModel):
         }
 
     def _p80_coverage(self) -> float | None:
-        """Leave-one-out share of logged heat-ups done within their calibrated p80."""
+        """Leave-one-out share of logged heat-ups done within their calibrated p80.
+        Memoised on the log's content (it changes only when a fit or a migration logs
+        heat-ups; :meth:`quality` runs every refresh)."""
         eps = [ep for ep in self.log.entries if not ep.legacy and ep.ratio is not None]
         eps = eps[-60:]
+        key = tuple((ep.ts, ep.ratio) for ep in eps)
+        if self._p80_memo is not None and self._p80_memo[0] == key:
+            return self._p80_memo[1]
+        value = self._p80_loo(eps)
+        self._p80_memo = (key, value)
+        return value
+
+    @staticmethod
+    def _p80_loo(eps: list[Episode]) -> float | None:
         if len(eps) < 2:
             return None
         hits = 0
