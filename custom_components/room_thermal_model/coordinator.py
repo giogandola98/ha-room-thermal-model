@@ -98,12 +98,14 @@ from .const import (
 from .forecast import WeatherForecast
 from .history import (
     StatisticsReadError,
+    async_load_neighbor_offsets,
     async_load_neighbor_statistics,
     async_load_statistics_rows,
     async_load_zone_history,
 )
 from .inputs import (
     INVALID_STATES,
+    GapTracker,
     ZoneInputs,
     build_sample,
     climate_max_temp,
@@ -299,6 +301,14 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self.max_age = timedelta(
             minutes=float(options.get(CONF_MAX_SENSOR_AGE_MINUTES, DEFAULT_MAX_SENSOR_AGE_MINUTES))
         )
+        self._gap_entities = frozenset(
+            (self.inputs.room_sensor or self.inputs.climate, *self.inputs.neighbor_sensors)
+        )
+        self.gaps = GapTracker()  # learnt reporting interval of the indoor / neighbour sensors
+        # neighbour offsets (30-day mean minus the all-valid mean): persisted and rebuilt
+        # from the long-term statistics, so a restart never resets them
+        self.neighbor_offsets: dict[str, float] = {}
+        self._offsets_at: datetime | None = None
         self.lead_quantile: float = float(options.get(CONF_LEAD_QUANTILE, DEFAULT_LEAD_QUANTILE))
         self._below_since: datetime | None = None  # setpoint_below_current with arrival
         self.model_config = ModelConfig(
@@ -353,7 +363,13 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     def current_sample(self, ts: datetime | None = None) -> Sample:
         """Sample built from the current states of the inputs."""
         return build_sample(
-            self.inputs, self._states(), ts or dt_util.utcnow(), self.system_unit, self.max_age
+            self.inputs,
+            self._states(),
+            ts or dt_util.utcnow(),
+            self.system_unit,
+            self.max_age,
+            self.gaps,
+            self.neighbor_offsets,
         )
 
     async def _async_model_job(self, func: Any, *args: Any) -> Any:
@@ -410,6 +426,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         self._store_extra = {k: v for k, v in stored.items() if k not in self._store_data()}
         self.backfill_end_ts = _float_or_none(stored.get("backfill_end_ts"))
+        self._restore_neighbor_offsets(stored.get("neighbor_offsets"))
         self.v1_backup_at = _parse_dt(stored.get("v1_backup_at"))
         ok = stored.get("backup_ok_hours")
         self.backup_ok_hours = ok if isinstance(ok, int) and not isinstance(ok, bool) else None
@@ -459,6 +476,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.history_merged = 0
             self._dirty = True
         self._async_subscribe()
+        if len(self.inputs.neighbor_sensors) > 1 and not self.neighbor_offsets:
+            self.config_entry.async_create_background_task(
+                self.hass, self._async_refresh_neighbor_offsets(), f"{DOMAIN}_nb_offsets"
+            )
         self._queue_sample(dt_util.utcnow())
         if not self.bootstrapped:
             self.bootstrapping = True
@@ -492,6 +513,39 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         changed = set(map(str, stored_inputs)) ^ set(self.inputs.signature)
         outdoor = {e for e in (self.inputs.outdoor_sensor, self.inputs.weather) if e}
         return any(e in outdoor or e.startswith(("@outdoor_mode", "weather.")) for e in changed)
+
+    def _restore_neighbor_offsets(self, raw: Any) -> None:
+        """Stored offsets of the current neighbour sensors (anything else is dropped)."""
+        self.neighbor_offsets = {}
+        if not isinstance(raw, dict):
+            return
+        for entity in self.inputs.neighbor_sensors:
+            value = _float_or_none(raw.get(entity))
+            if value is not None:
+                self.neighbor_offsets[entity] = value
+
+    async def _async_refresh_neighbor_offsets(self, max_age: timedelta | None = None) -> None:
+        """Recompute the neighbour offsets from the last 30 days of statistics (at most
+        every ``max_age``; a failed or empty read keeps the stored ones)."""
+        now = dt_util.utcnow()
+        if (
+            len(self.inputs.neighbor_sensors) < 2
+            or self._unloading
+            or (
+                max_age is not None
+                and self._offsets_at is not None
+                and now - self._offsets_at < max_age
+            )
+        ):
+            return
+        offsets = await async_load_neighbor_offsets(self.hass, self.inputs, now)
+        if offsets is None:
+            return
+        self._offsets_at = now
+        if offsets != self.neighbor_offsets:
+            self.neighbor_offsets = offsets
+            self._dirty = True
+            self._schedule_save(now)
 
     @callback
     def _async_subscribe(self) -> None:
@@ -578,6 +632,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         of successful operation; HA switched off does not count), counted in the main
         store."""
         await self._async_flush_samples()
+        await self._async_refresh_neighbor_offsets(timedelta(hours=24))
         try:
             await self._async_model_job(self.model.roll_up)
         except MODEL_ERRORS:
@@ -602,6 +657,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if event.data["new_state"] is None or self._unloading:
             return
         entity_id = event.data["entity_id"]
+        if entity_id in self._gap_entities:
+            self.gaps.update(entity_id, event.data["new_state"].last_updated)  # O(1)
         if entity_id != self.inputs.arrival_sensor:
             self._debounced_sample(entity_id, event.data["new_state"].last_updated)
         # Debounced by the coordinator (immediate first call, then 10 s cooldown).
@@ -993,6 +1050,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "backfill_end_ts": self.backfill_end_ts,
             "v1_backup_at": self.v1_backup_at.isoformat() if self.v1_backup_at else None,
             "backup_ok_hours": self.backup_ok_hours,
+            "neighbor_offsets": self.neighbor_offsets,
         }
 
     # ------------------------------------------------------------------ actions
@@ -1021,8 +1079,13 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         async with self._retrain_lock:
             imported = 0
             try:
+                await self._async_refresh_neighbor_offsets()
                 samples = await async_load_zone_history(
-                    self.hass, self.inputs, self.history_days, self.max_age
+                    self.hass,
+                    self.inputs,
+                    self.history_days,
+                    self.max_age,
+                    self.neighbor_offsets or None,
                 )
                 _LOGGER.debug("History for %s: %d samples", self.zone_name, len(samples))
                 if samples:
@@ -1073,7 +1136,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if backfill_neighbors:
             start = history_start - timedelta(days=self.history_days)
             points = await async_load_neighbor_statistics(
-                self.hass, self.inputs, start, history_start
+                self.hass, self.inputs, start, history_start, self.neighbor_offsets or None
             )
             filled = await self._async_model_job(self.model.fill_neighbor, points, before)
             _LOGGER.info(
@@ -1114,13 +1177,16 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         the result then has ``"failed": True``. Any other error is logged with its
         traceback and handled the same way (the bootstrap goes on).
         """
+        await self._async_refresh_neighbor_offsets(timedelta(hours=24))
         if not isinstance(self.model, ZoneModel) or "recorder" not in self.hass.config.components:
             return {"rows": 0, "new": 0}
         end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         full = end - timedelta(days=BACKFILL_DAYS)
         start = full if days is None else max(full, end - timedelta(days=float(days)))
         try:
-            rows = await async_load_statistics_rows(self.hass, self.inputs, start, end, full)
+            rows = await async_load_statistics_rows(
+                self.hass, self.inputs, start, end, full, self.neighbor_offsets or None
+            )
             added = await self._async_model_job(self.model.import_backfill, rows) if rows else 0
         except StatisticsReadError as err:
             # the database could not be read: a warning, no traceback

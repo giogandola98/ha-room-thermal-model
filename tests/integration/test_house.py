@@ -99,7 +99,7 @@ def test_from_data_and_signature() -> None:
 
 
 def test_neighbor_temperature() -> None:
-    """Mean of all neighbours; missing when one is invalid or stale."""
+    """Mean of the valid, current neighbours; missing only when none is."""
     inputs = ZoneInputs(climate=CLIMATE, neighbor_sensors=(NB1, NB2))
     states = {NB1: _temp(NB1, "20.0", T0), NB2: _temp(NB2, "18.0", T0)}
     assert neighbor_temperature(inputs, states) == pytest.approx(19.0)
@@ -107,6 +107,11 @@ def test_neighbor_temperature() -> None:
     late = T0 + timedelta(hours=2)
     assert neighbor_temperature(inputs, states, late, timedelta(hours=1)) is None
     states[NB2] = State(NB2, "unavailable")
+    assert neighbor_temperature(inputs, states) == pytest.approx(20.0)  # partial mean
+    assert neighbor_temperature(inputs, states, offsets={NB1: 1.0, NB2: -1.0}) == pytest.approx(
+        19.0
+    )  # de-biased: where the mean of both sat
+    states[NB1] = State(NB1, "unknown")
     assert neighbor_temperature(inputs, states) is None
     assert neighbor_temperature(ZoneInputs(climate=CLIMATE), states) is None
     sample = build_sample(
@@ -115,7 +120,7 @@ def test_neighbor_temperature() -> None:
         T0,
         C,
     )
-    assert sample.neighbor_c is None  # NB2 missing
+    assert sample.neighbor_c == pytest.approx(20.0)  # NB2 missing: the partial mean
     assert NB1 in inputs.sample_entities and NB2 in inputs.sample_entities
 
 
@@ -228,10 +233,11 @@ async def test_input_change_rebuilds_older_data(
     assert hass_storage[key]["data"]["inputs"] == signature
 
 
-def test_neighbor_points_need_every_sensor() -> None:
-    """Hourly points are the mean of all neighbours, at mid-hour."""
+def test_neighbor_points_use_the_valid_sensors_with_offsets() -> None:
+    """Hourly points are the offset-corrected mean of the valid neighbours, at mid-hour."""
     stats = {
         NB1: [{"start": 0.0, "mean": 20.0}, {"start": 3600.0, "mean": 21.0}],
         NB2: [{"start": 0.0, "mean": 18.0}, {"start": 3600.0, "mean": None}],
     }
-    assert _neighbor_points(stats, (NB1, NB2)) == [(1800.0, 19.0)]
+    # offsets from the one hour where both report: NB1 +1, NB2 -1; hour 1: 21 - 1
+    assert _neighbor_points(stats, (NB1, NB2)) == [(1800.0, 19.0), (5400.0, 20.0)]

@@ -9,6 +9,7 @@ from homeassistant.core import State
 
 from custom_components.room_thermal_model.history import reduce_states
 from custom_components.room_thermal_model.inputs import (
+    GapTracker,
     ZoneInputs,
     build_sample,
     effort_from_climate,
@@ -301,4 +302,111 @@ def test_stale_indoor_sensor_is_missing_live_and_in_history() -> None:
     samples = reduce_states(room, C, [rows], T0 + timedelta(hours=10), max_age=age)
     assert all(s.indoor_c == 19.5 for s in samples if s.ts <= T0 + timedelta(hours=6))
     late = [s for s in samples if s.ts > T0 + timedelta(hours=6, minutes=1)]
+    assert late and all(s.indoor_c is None for s in late)
+
+
+NB = ("sensor.nb_a", "sensor.nb_b", "sensor.nb_c")
+
+
+def _reported(entity: str, value: str, ts: datetime) -> State:
+    return State(
+        entity,
+        value,
+        {"unit_of_measurement": C},
+        last_changed=ts,
+        last_updated=ts,
+        last_reported=ts,
+    )
+
+
+def test_gap_tracker_uses_three_times_the_90th_percentile() -> None:
+    gaps = GapTracker()
+    cap = timedelta(minutes=360)
+    assert gaps.max_age(ROOM, cap) == cap  # nothing learnt yet: the cap
+    t = T0
+    for _ in range(12):
+        gaps.update(ROOM, t)
+        t += timedelta(hours=1)
+    assert gaps.max_age(ROOM, cap) == timedelta(minutes=180)
+    # bounded below by 15 minutes and above by the cap
+    fast = GapTracker()
+    for i in range(12):
+        fast.update("sensor.fast", T0 + timedelta(seconds=30 * i))
+    assert fast.max_age("sensor.fast", cap) == timedelta(minutes=15)
+    slow = GapTracker()
+    for i in range(12):
+        slow.update("sensor.slow", T0 + timedelta(hours=5 * i))
+    assert slow.max_age("sensor.slow", cap) == cap
+
+
+def test_gap_tracker_keeps_the_last_50_gaps_and_ignores_non_increasing_times() -> None:
+    gaps = GapTracker()
+    t = T0
+    for _ in range(60):  # 60 old gaps of 3 h ...
+        gaps.update(ROOM, t)
+        t += timedelta(hours=3)
+    for _ in range(51):  # ... all replaced by 10-minute gaps
+        gaps.update(ROOM, t)
+        t += timedelta(minutes=10)
+    gaps.update(ROOM, t - timedelta(minutes=10))  # same instant again: no gap
+    gaps.update(ROOM, t - timedelta(hours=2))  # clock went backwards: no gap
+    assert gaps.max_age(ROOM, timedelta(hours=6)) == timedelta(minutes=30)
+
+
+def test_hourly_sensor_is_current_at_150_min_and_stale_at_200() -> None:
+    room = ZoneInputs(climate=CLIMATE, room_sensor=ROOM)
+    gaps = GapTracker()
+    for i in range(10):
+        gaps.update(ROOM, T0 + timedelta(hours=i))
+    last = T0 + timedelta(hours=9)
+    states = {CLIMATE: _climate(current=19.0), ROOM: _reported(ROOM, "19.5", last)}
+    cap = timedelta(minutes=360)
+    current = build_sample(room, states, last + timedelta(minutes=150), C, cap, gaps)
+    stale = build_sample(room, states, last + timedelta(minutes=200), C, cap, gaps)
+    assert current.indoor_c == 19.5 and stale.indoor_c is None
+    # the option stays the cap: a 120-minute cap wins over the learnt 180 minutes
+    capped = build_sample(
+        room, states, last + timedelta(minutes=150), C, timedelta(minutes=120), gaps
+    )
+    assert capped.indoor_c is None
+
+
+def test_neighbours_use_their_own_learnt_age_and_the_partial_mean() -> None:
+    inputs = ZoneInputs(climate=CLIMATE, neighbor_sensors=NB)
+    gaps = GapTracker()
+    for i in range(10):
+        gaps.update(NB[0], T0 + timedelta(hours=i))  # hourly
+        gaps.update(NB[1], T0 + timedelta(minutes=5 * i))  # every 5 minutes
+        gaps.update(NB[2], T0 + timedelta(minutes=5 * i))
+    now = T0 + timedelta(hours=9, minutes=50)
+    states = {
+        CLIMATE: _climate(current=19.0),
+        NB[0]: _reported(NB[0], "19.0", T0 + timedelta(hours=9)),  # 50 min old, hourly: current
+        NB[1]: _reported(NB[1], "20.0", now - timedelta(minutes=2)),
+        NB[2]: _reported(NB[2], "21.0", T0 + timedelta(minutes=45)),  # dead: fast sensor, old
+    }
+    offsets = {NB[0]: -1.0, NB[1]: 0.0, NB[2]: 1.0}
+    cap = timedelta(minutes=360)
+    sample = build_sample(inputs, states, now, C, cap, gaps, offsets)
+    assert sample.neighbor_c == pytest.approx(20.0)  # NB[2] stale, the others de-biased
+    states[NB[0]] = _temp(NB[0], "unavailable")
+    states[NB[1]] = _temp(NB[1], "unknown")
+    assert build_sample(inputs, states, now, C, cap, gaps, offsets).neighbor_c is None
+
+
+def test_history_replay_learns_the_gaps_too() -> None:
+    room = ZoneInputs(climate=CLIMATE, room_sensor=ROOM)
+    rows = {
+        ROOM: [_reported(ROOM, "19.5", T0 + timedelta(hours=i)) for i in range(6)],
+        CLIMATE: [
+            _climate_at(T0 + timedelta(minutes=30 * i), current=19.0, action="idle")
+            for i in range(30)
+        ],
+    }
+    end = T0 + timedelta(hours=14)
+    samples = reduce_states(room, C, [rows], end, max_age=timedelta(hours=6))
+    by_ts = {s.ts: s for s in samples}
+    # hourly sensor, last report at T0+5h: current until +3 h, then missing (before: 6 h cap)
+    assert by_ts[T0 + timedelta(hours=7)].indoor_c == 19.5
+    late = [s for s in samples if s.ts > T0 + timedelta(hours=8, minutes=1)]
     assert late and all(s.indoor_c is None for s in late)

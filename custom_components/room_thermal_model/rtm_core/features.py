@@ -11,10 +11,14 @@
   until the open-window detector (spec §3.5).
 - :func:`windows_from_ring` / :func:`windows_from_archive`: integral heat-balance windows
   (spec §3.2) for :func:`rtm_core.estimate.fit_zone`; :func:`archive_weights`.
+- :func:`neighbor_mean` / :func:`neighbor_offsets`: the mean of the neighbours that are
+  valid, each de-biased by its long-run offset (spec §3.5), live and in the back-fill.
 """
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import numpy as np
@@ -648,3 +652,42 @@ def concat_windows(*parts: Windows) -> Windows:
         )
 
     return Windows(**cols, throttled=flags("throttled"), recomputed=flags("recomputed"))
+
+
+OFFSET_DAYS = 30  # neighbour offsets: the mean over this many days of data
+
+
+def neighbor_mean(values: Mapping[str, float | None], offsets: Mapping[str, float]) -> float | None:
+    """Mean of the valid neighbours, each minus its offset (``None``: none is valid).
+
+    A neighbour's offset is its long-run mean minus the mean of all neighbours, so the
+    result stays where the all-neighbour mean would be when some of them drop out.
+    A neighbour without a known offset counts with 0.
+    """
+    valid = [
+        v - offsets.get(k, 0.0) for k, v in values.items() if v is not None and math.isfinite(v)
+    ]
+    return sum(valid) / len(valid) if valid else None
+
+
+def neighbor_offsets(
+    series: Mapping[str, Mapping[int, float]], days: int = OFFSET_DAYS
+) -> dict[str, float]:
+    """Offset of each neighbour: its mean minus the all-valid mean over the last ``days``.
+
+    ``series`` maps each neighbour to ``{hour start (epoch s): temperature}``. Only the
+    hours where every neighbour has a value count, within ``days`` of the newest such
+    hour; without such hours the offsets are 0 (no basis to de-bias).
+    """
+    if not series:
+        return {}
+    common = set.intersection(*(set(s) for s in series.values()))
+    if not common:
+        return dict.fromkeys(series, 0.0)
+    hours = sorted(h for h in common if all(math.isfinite(s[h]) for s in series.values()))
+    if not hours:
+        return dict.fromkeys(series, 0.0)
+    hours = [h for h in hours if h > hours[-1] - days * 86400]
+    means = {k: sum(s[h] for h in hours) / len(hours) for k, s in series.items()}
+    overall = sum(means.values()) / len(means)
+    return {k: m - overall for k, m in means.items()}

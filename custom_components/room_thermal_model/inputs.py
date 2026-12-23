@@ -25,8 +25,12 @@ Rules:
   (an outdoor sensor that the sun warms in the afternoon reads too high, never too low),
   else whichever is valid; unknown when neither is;
 * neighbour temperature (optional): the mean of the neighbouring rooms' temperature
-  sensors, missing unless every one of them has a valid, recently reported value (a
-  partial mean would jump when one sensor drops out);
+  sensors that have a valid, recently reported value, each minus its long-run offset
+  (``neighbor_mean``), so a dropped-out sensor does not make the mean jump; missing only
+  when none is valid;
+* "recently reported" for the indoor and the neighbour sensors is the learnt reporting
+  interval of that sensor (:class:`GapTracker`: 3 × the 90th percentile of its last 50
+  gaps, 15 minutes at least), bounded by ``max_age`` (the ``max_sensor_age`` option);
 * setpoint: the climate ``temperature`` (target) attribute, carried into
   ``Sample.setpoint_c`` (None when the climate reports no target). It is not used as a
   learning input; the model reads it to tell when a thermostatic valve is throttling (the
@@ -46,6 +50,7 @@ All temperatures are converted to °C.
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -87,10 +92,67 @@ from .const import (
     OUTDOOR_MODES,
 )
 from .rtm_core.base import Sample
+from .rtm_core.features import neighbor_mean
 
 INVALID_STATES = frozenset({STATE_UNAVAILABLE, STATE_UNKNOWN, ""})
 ATTR_WEATHER_TEMPERATURE_UNIT = "temperature_unit"
 COOL_MODES = frozenset({"cool"})
+
+
+GAP_KEEP = 50  # gaps remembered per sensor
+GAP_PERCENTILE = 0.9
+GAP_FACTOR = 3.0
+GAP_MIN_AGE = timedelta(minutes=15)
+GAP_MIN_SAMPLES = 3  # gaps needed before the learnt age replaces the cap
+
+
+class GapTracker:
+    """Learns each sensor's reporting interval (adaptive staleness, spec §3.5).
+
+    ``update`` is O(1) (one subtraction and a bounded append): it runs for every state
+    event on the event loop. The percentile (at most 50 numbers) is computed lazily in
+    ``max_age`` and cached until the next update of that sensor.
+    """
+
+    def __init__(self) -> None:
+        self._last: dict[str, datetime] = {}
+        self._gaps: dict[str, deque[float]] = {}
+        self._cache: dict[str, float] = {}
+
+    def update(self, entity_id: str, ts: datetime) -> None:
+        """Record a report of ``entity_id`` at ``ts`` (not later than the last one: ignored)."""
+        last = self._last.get(entity_id)
+        if last is not None and ts <= last:
+            return
+        self._last[entity_id] = ts
+        if last is None:
+            return
+        gaps = self._gaps.get(entity_id)
+        if gaps is None:
+            gaps = self._gaps[entity_id] = deque(maxlen=GAP_KEEP)
+        gaps.append((ts - last).total_seconds())
+        self._cache.pop(entity_id, None)
+
+    def max_age(self, entity_id: str, cap: timedelta) -> timedelta:
+        """3 × the 90th percentile of the last gaps, at least 15 minutes, at most ``cap``
+        (``cap`` itself while too few gaps are known)."""
+        gaps = self._gaps.get(entity_id)
+        if not gaps or len(gaps) < GAP_MIN_SAMPLES:
+            return cap
+        seconds = self._cache.get(entity_id)
+        if seconds is None:
+            ordered = sorted(gaps)
+            seconds = ordered[min(len(ordered) - 1, math.ceil(GAP_PERCENTILE * len(ordered)) - 1)]
+            self._cache[entity_id] = seconds
+        return min(cap, max(GAP_MIN_AGE, timedelta(seconds=GAP_FACTOR * seconds)))
+
+
+def _age_limit(
+    entity_id: str, max_age: timedelta | None, gaps: GapTracker | None
+) -> timedelta | None:
+    if max_age is None or gaps is None:
+        return max_age
+    return gaps.max_age(entity_id, max_age)
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,13 +380,15 @@ def indoor_temperature(
     system_unit: str,
     ts: datetime | None = None,
     max_age: timedelta | None = None,
+    gaps: GapTracker | None = None,
 ) -> float | None:
-    """Indoor temperature in °C (None when its state is older than ``max_age`` at ``ts``)."""
+    """Indoor temperature in °C (None when its state is older than its age limit at ``ts``:
+    the learnt reporting interval when ``gaps`` knows it, never above ``max_age``)."""
     entity = inputs.room_sensor or inputs.climate
     state = states.get(entity)
     if ts is not None and max_age is not None:
         age = state_age(state, ts)
-        if age is not None and age > max_age:
+        if age is not None and age > _age_limit(entity, max_age, gaps):  # type: ignore[operator]
             return None
     if inputs.room_sensor:
         return sensor_celsius(state)
@@ -355,22 +419,23 @@ def neighbor_temperature(
     states: dict[str, State | None],
     ts: datetime | None = None,
     max_age: timedelta | None = None,
+    gaps: GapTracker | None = None,
+    offsets: dict[str, float] | None = None,
 ) -> float | None:
-    """Mean temperature of the neighbouring rooms (None unless all of them are valid)."""
+    """Mean temperature of the neighbouring rooms that are valid and recently reported,
+    each minus its offset (None when none is)."""
     if not inputs.neighbor_sensors:
         return None
-    values: list[float] = []
+    values: dict[str, float | None] = {}
     for entity in inputs.neighbor_sensors:
         state = states.get(entity)
-        if ts is not None and max_age is not None:
-            age = state_age(state, ts)
-            if age is not None and age > max_age:
-                return None
         value = sensor_celsius(state)
-        if value is None:
-            return None
-        values.append(value)
-    return sum(values) / len(values)
+        if value is not None and ts is not None and max_age is not None:
+            age = state_age(state, ts)
+            if age is not None and age > _age_limit(entity, max_age, gaps):  # type: ignore[operator]
+                value = None
+        values[entity] = value
+    return neighbor_mean(values, offsets or {})
 
 
 def heat_source_on(state: State | None) -> bool | None:
@@ -414,15 +479,17 @@ def build_sample(
     ts: datetime,
     system_unit: str,
     max_age: timedelta | None = None,
+    gaps: GapTracker | None = None,
+    neighbor_offsets: dict[str, float] | None = None,
 ) -> Sample:
     """Build one model sample from the current states of the zone's inputs."""
     climate = states.get(inputs.climate)
     return Sample(
         ts=ts,
-        indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age),
+        indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age, gaps),
         outdoor_c=outdoor_temperature(inputs, states, system_unit),
         effort=heating_effort(inputs, states, system_unit),
         excluded=not _valid(climate) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),
-        neighbor_c=neighbor_temperature(inputs, states, ts, max_age),
+        neighbor_c=neighbor_temperature(inputs, states, ts, max_age, gaps, neighbor_offsets),
     )

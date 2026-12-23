@@ -134,7 +134,8 @@ async def test_neighbours_average_over_available_sensors(hass: HomeAssistant, re
     recorder["stats"][NEIGHBOR_B] = series(lambda h: 20.0)[:10]  # only the first 10 hours
     rows = await load(hass, inputs(neighbor_sensors=(NEIGHBOR_A, NEIGHBOR_B)))
     assert rows[0].nb_mean == pytest.approx(18.0)
-    assert rows[-1].nb_mean == pytest.approx(16.0)
+    # after hour 10 only A reports: de-biased by its offset (-2 K), the mean stays put
+    assert rows[-1].nb_mean == pytest.approx(18.0)
 
 
 async def test_gap_drops_the_hour_after_it(hass: HomeAssistant, recorder) -> None:
