@@ -272,6 +272,8 @@ class ZoneModel(ThermalModel):
         self._seasonal_days: dict[int, float] = {}
         self._fit_ring: FineRing | None = None
         self._fit_cols: dict[str, np.ndarray] = {}
+        # the profile the running fit works with (published with its parameters)
+        self._fit_season: tuple[float | None, float, dict[int, float]] | None = None
         self._calibration = Calibration.from_log(self.log, 0.0)
 
     # -- data ingestion -------------------------------------------------------------------
@@ -505,7 +507,8 @@ class ZoneModel(ThermalModel):
         amp: float | None = None,
         days: dict[int, float] | None = None,
     ):
-        """The seasonal outdoor profile at epoch seconds ``ts``."""
+        """The seasonal outdoor profile at epoch seconds ``ts`` (default: the published
+        one)."""
         tc = self._seasonal_c if tc is None else tc
         amp = self._seasonal_amp if amp is None else amp
         days = self._seasonal_days if days is None else days
@@ -529,12 +532,20 @@ class ZoneModel(ThermalModel):
         wx = nan_array(ring.weather)
         return np.where(np.isfinite(out), out, wx)
 
+    def _season(self, ring: FineRing | None) -> tuple[float | None, float, dict[int, float]]:
+        """``(T_c, amplitude, day levels)`` for ``ring``: the running fit's own profile
+        for its snapshot, else the published one (``T_c`` None = measured outdoor)."""
+        if ring is not None and ring is self._fit_ring and self._fit_season is not None:
+            return self._fit_season
+        return self._seasonal_c, self._seasonal_amp, self._seasonal_days
+
     def _out(self, ring: FineRing) -> np.ndarray:
         """Outdoor per ring row: the sensor, else the weather; a ring without either in
-        seasonal-constant mode gets the constant."""
+        seasonal-constant mode gets the profile (:meth:`_season`)."""
         out = self._measured_out(ring)
-        if self._seasonal_c is not None and not np.isfinite(out).any():
-            return np.asarray(self._seasonal_at(self._ring_ts(ring)), dtype=float)
+        tc, amp, days = self._season(ring)
+        if tc is not None and not np.isfinite(out).any():
+            return np.asarray(self._seasonal_at(self._ring_ts(ring), tc, amp, days), dtype=float)
         return out
 
     def _col(self, ring: FineRing, name: str) -> np.ndarray:
@@ -550,12 +561,16 @@ class ZoneModel(ThermalModel):
             )
         return self._fit_cols[name]
 
-    def _seasonal_cols(self, cols: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        """Archive columns with the seasonal profile as the outdoor sensor (mid-hour)."""
-        if self._seasonal_c is None or not len(cols.get("ts", ())):
+    def _seasonal_cols(
+        self, cols: dict[str, np.ndarray], season: tuple[float | None, float, dict[int, float]]
+    ) -> dict[str, np.ndarray]:
+        """Archive columns with the seasonal profile ``season`` as the outdoor sensor
+        (mid-hour)."""
+        tc, amp, days = season
+        if tc is None or not len(cols.get("ts", ())):
             return cols
         ts = np.asarray(cols["ts"], dtype=float) + 1800.0
-        return {**cols, "out_sensor": np.asarray(self._seasonal_at(ts), dtype=float)}
+        return {**cols, "out_sensor": np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)}
 
     def _learn_seasonal(
         self, ring: FineRing, quantum: float, now_ts: float
@@ -675,17 +690,27 @@ class ZoneModel(ThermalModel):
         return out, nb, prep, q, (arch if has_archive else None), windows, fit
 
     def _better_by(
-        self, ring: FineRing, out: np.ndarray, nb: np.ndarray | None, prep, new: ZoneParams
+        self,
+        ring: FineRing,
+        out: np.ndarray,
+        nb: np.ndarray | None,
+        prep,
+        new: ZoneParams,
+        out_old: np.ndarray | None = None,
     ) -> float:
         """Relative 3-h open-loop improvement of ``new`` over the published set on the
-        ring (the newest data, partly unseen by the published set)."""
+        ring (the newest data, partly unseen by the published set). ``out_old``: the
+        outdoor the published set goes with (its seasonal profile), default ``out``."""
         old = self._params
         if old is None:
             return 1.0
         q_new, q_old = self._q(ring, (new.tau_h_min, new.d_min)), self._q(ring, self._lag())
         data = open_loop_data(ring, out=out, nb=nb, prep=prep, qs=(q_new, q_old))
+        data_old = data
+        if out_old is not None and out_old is not out:
+            data_old = open_loop_data(ring, out=out_old, nb=nb, prep=prep, qs=(q_new, q_old))
         s_new, n_new = open_loop_sse(new, q_new, data)
-        s_old, n_old = open_loop_sse(old, q_old, data)
+        s_old, n_old = open_loop_sse(old, q_old, data_old)
         if not n_new or not n_old or s_old <= 0:
             return 0.0
         return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
@@ -694,7 +719,7 @@ class ZoneModel(ThermalModel):
         try:
             return self._fit(now)
         finally:
-            self._fit_ring, self._fit_cols = None, {}
+            self._fit_ring, self._fit_cols, self._fit_season = None, {}, None
 
     def _fit(self, now: datetime) -> dict[str, Any]:
         t_start = time.perf_counter()
@@ -713,14 +738,15 @@ class ZoneModel(ThermalModel):
             np.isfinite(np.asarray(cols.get(k, ()), dtype=float)).any()
             for k in ("out_sensor", "out_weather")
         )
+        # the profile stays local to the fit until it is published with the parameters:
+        # a preheat in between never pairs a new T_c with the old parameters
+        old_season = self._season(None)
         if no_outdoor:
-            self._seasonal_c, self._seasonal_amp, self._seasonal_days = self._learn_seasonal(
-                ring, quantum, now_ts
-            )
-            self._fit_cols.pop("out", None)
-            cols = self._seasonal_cols(cols)
+            self._fit_season = self._learn_seasonal(ring, quantum, now_ts)
+            cols = self._seasonal_cols(cols, self._fit_season)
         else:
-            self._seasonal_c, self._seasonal_amp, self._seasonal_days = None, 0.0, {}
+            self._fit_season = (None, 0.0, {})
+        self._fit_cols.pop("out", None)
         self._log_heatups(ring)
         out, nb, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum)
         old = self._params
@@ -756,18 +782,28 @@ class ZoneModel(ThermalModel):
             old=self._last_good,
             incumbent_terms=None if old is None else old.terms,
         )
-        if self._seasonal_c is not None and new.b_o > 0 and abs(new.c) < C_MAX - 1e-9:
+        tc, amp, sdays = self._fit_season
+        if tc is not None and new.b_o > 0 and abs(new.c) < C_MAX - 1e-9:
             # the profile's level only trades with c (b·ΔT_c): the same model with c = 0;
             # c at its clip is not a pure level offset, so it is left alone
-            self._seasonal_c += new.c / new.b_o
+            self._fit_season = (tc + new.c / new.b_o, amp, sdays)
             new = new._replace(c=0.0)
             self._fit_cols.pop("out", None)
             out = self._col(ring, "out")
-            cols = self._seasonal_cols(cols)
-        better_by = self._better_by(ring, out, nb, prep, new)
+            cols = self._seasonal_cols(cols, self._fit_season)
+        # the parameters in use are scored with the profile they were fitted with
+        out_old = out
+        if (
+            old_season != self._fit_season
+            and old_season[0] is not None
+            and not np.isfinite(self._measured_out(ring)).any()
+        ):
+            out_old = np.asarray(self._seasonal_at(self._ring_ts(ring), *old_season), dtype=float)
+        better_by = self._better_by(ring, out, nb, prep, new, out_old)
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
+        self._seasonal_c, self._seasonal_amp, self._seasonal_days = self._fit_season
         self._params = new
         self._params_fit_ts = now_ts
         if new.reliable:

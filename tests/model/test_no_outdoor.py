@@ -161,3 +161,25 @@ def test_a_no_outdoor_zone_with_the_evidence_gets_the_stability_rule():
     m.fit(now)
     assert m.last_fit_summary()["better_by"] < 0.10
     assert m.zone_params().a == pytest.approx(free_a * 0.98 * 1.01, rel=1e-6)
+
+
+def test_a_preheat_during_the_fit_sees_the_old_profile_with_the_old_params(monkeypatch):
+    """Fix round 2: the fit runs in the executor while preheat runs on the event loop.
+    The seasonal profile the fit learns is published together with the parameters, so
+    a preheat in between never pairs a new ``T_c`` with the old parameters."""
+    import rtm_core.model as model_mod
+
+    m = ZoneModel.from_dict(copy.deepcopy(_v05_state()), ModelConfig())
+    now = dt_of(m.ring.end_ts)
+    before = (m.seasonal_outdoor_c, m.zone_params())
+    seen = []
+    real = model_mod.select_model
+
+    def spy(*args, **kwargs):
+        seen.append((m.seasonal_outdoor_c, m.zone_params()))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(model_mod, "select_model", spy)
+    m.fit(now + timedelta(hours=1))
+    assert seen and all(s == before for s in seen)
+    assert m.seasonal_outdoor_c != before[0]  # the refit learned its own profile
