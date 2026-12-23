@@ -26,6 +26,9 @@ exactly minute by minute::
   reports exactly that on/off state;
 - optional weather compensation (``cold_gain`` = ``a1``): the heating rate is
   ``a + a1·(20 − T_out)``;
+- :func:`generate_house`: several rooms of one house coupled to each other (each room's
+  neighbour sensor reports the mean of the others), for the companion node (spec §3.1
+  "Rest of the house") and the house scenarios;
 - :func:`seasonal_archive`: a year of *hourly* archive rows generated directly (annual
   outdoor cycle), for tests that need the seasonal contrast a short run does not have;
 - optional effort events (``effort_events``): an extra sample (effort only) at every minute
@@ -749,3 +752,263 @@ def seasonal_archive(
         "valid_min": np.full(n_h, 60, dtype=np.int64),
         "flags": np.zeros(n_h, dtype=np.int64),
     }
+
+
+# ----- a house of coupled rooms ---------------------------------------------------------
+@dataclass
+class HouseRun:
+    """Truth and samples of :func:`generate_house`.
+
+    ``rooms[i]``: room ``i`` as a :class:`SyntheticRun` (its samples carry the neighbour
+    mean in ``neighbor_c``). Per-minute truth, row ``m`` = the state at the start of
+    minute ``m``: ``temps`` (°C), ``emitter`` (emitter state 0..1) and ``u`` (heat signal
+    before the dead time), each ``(minutes, rooms)``; ``outdoor`` per minute.
+    ``neighbors[i]``: the rooms whose mean is room ``i``'s neighbour sensor.
+    """
+
+    specs: tuple[RoomSpec, ...]
+    coupling: np.ndarray
+    start: datetime
+    rooms: list[SyntheticRun]
+    temps: np.ndarray
+    emitter: np.ndarray
+    u: np.ndarray
+    outdoor: np.ndarray
+    neighbors: tuple[tuple[int, ...], ...]
+    profile: OutdoorProfile
+    exogenous: dict[int, Callable[[float], float]] = field(default_factory=dict)
+
+    def minute(self, ts: datetime) -> int:
+        return int((ts - self.start).total_seconds() // 60)
+
+    def heat_signal(self, rooms: tuple[int, ...] | list[int]) -> np.ndarray:
+        """Hourly mean emitter state of ``rooms`` (their mean) as ``(n, 2)`` rows
+        ``(UTC epoch s of the hour, q)``: the house signal of a zone whose heated siblings
+        are ``rooms`` (:meth:`rtm_core.model.ZoneModel.set_house_signal`)."""
+        n_h = self.emitter.shape[0] // 60
+        em = self.emitter[: n_h * 60][:, list(rooms)].mean(axis=1)
+        ts = self.start.timestamp() + np.arange(n_h) * 3600.0
+        return np.column_stack([ts, em.reshape(n_h, 60).mean(axis=1)])
+
+    def continue_from(self, minute: int, u: tuple[float, ...], minutes: int) -> np.ndarray:
+        """True temperatures of every room over ``minutes`` minutes from the start of
+        ``minute`` with room ``i``'s heat signal forced to ``u[i]`` from then on (the
+        signals already in the dead time still arrive): ``(minutes + 1, rooms)``, row 0
+        the state at ``minute``."""
+        return _house_steps(
+            self.specs,
+            self.coupling,
+            self.profile,
+            self.exogenous,
+            int(minute),
+            int(minutes),
+            self.temps[minute],
+            self.emitter[minute],
+            self.u[:minute],
+            forced=tuple(float(x) for x in u),
+            start=self.start,
+        )[0]
+
+
+def _house_matrix(specs: tuple[RoomSpec, ...], coupling: np.ndarray) -> np.ndarray:
+    """``A`` of ``dT/dt = A·T + g`` (losses to outdoors and between the rooms)."""
+    K = np.array(coupling, dtype=float)
+    np.fill_diagonal(K, 0.0)
+    return K - np.diag([s.b for s in specs] + K.sum(axis=1))
+
+
+def _house_steps(
+    specs: tuple[RoomSpec, ...],
+    coupling: np.ndarray,
+    outdoor: Callable[[float], float],
+    exogenous: dict[int, Callable[[float], float]],
+    m0: int,
+    minutes: int,
+    temp: np.ndarray,
+    emitter: np.ndarray,
+    u_before: np.ndarray,
+    *,
+    forced: tuple[float, ...] | None,
+    start: datetime,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Minute steps of the coupled rooms from minute ``m0``: ``(temps, emitter, u,
+    setpoint)``; temps and emitter ``(minutes + 1, R)`` from the start state, u and
+    setpoint ``(minutes, R)``. ``u_before``: the heat signals before ``m0`` (dead time).
+    ``forced`` replaces the thermostats by constant signals."""
+    from .simulate import _expm  # the simulator's exact matrix exponential
+
+    R = len(specs)
+    exo = sorted(exogenous)
+    free = [i for i in range(R) if i not in exogenous]
+    A = _house_matrix(specs, coupling)
+    nf = len(free)
+    aug = np.zeros((2 * nf, 2 * nf))
+    aug[:nf, :nf] = A[np.ix_(free, free)] / 60.0
+    aug[:nf, nf:] = np.eye(nf) / 60.0
+    E = _expm(aug)
+    # one minute: x+ = Φ·x + Γ·g (plain floats: the loop runs once per simulated minute)
+    phi, gam = E[:nf, :nf].tolist(), E[:nf, nf:].tolist()
+    a_fx = A[np.ix_(free, exo)].tolist()
+    d = [int(round(s.dead_time_minutes)) for s in specs]
+    alpha = [
+        1.0 - math.exp(-1.0 / s.emitter_tau_minutes) if s.emitter_tau_minutes > 0 else 1.0
+        for s in specs
+    ]
+    # setpoints of every minute (the schedules depend on the clock only)
+    m_all = np.arange(m0, m0 + minutes)
+    t0 = start.timestamp()
+    hour = ((t0 % 86400) / 3600.0 + m_all / 60.0) % 24.0
+    we = (np.floor((t0 + 60.0 * m_all) / 86400.0) + 3) % 7 >= 5  # 1970-01-01: a Thursday
+    sps = np.empty((minutes, R))
+    for i, s in enumerate(specs):
+        on_wd = np.zeros(minutes, dtype=bool)
+        on_we = np.zeros(minutes, dtype=bool)
+        for lo, hi in s.weekday_comfort:
+            on_wd |= (hour >= lo) & (hour < hi)
+        for lo, hi in s.weekend_comfort:
+            on_we |= (hour >= lo) & (hour < hi)
+        sps[:, i] = np.where(np.where(we, on_we, on_wd), s.comfort_c, s.eco_c)
+    sp_l = sps.tolist()
+    out_l = [outdoor(float(m)) for m in m_all]
+    hist = [list(map(float, u_before[:, i])) for i in range(R)]
+    temps = np.empty((minutes + 1, R))
+    ems = np.empty((minutes + 1, R))
+    heating = [False] * R
+    x = [float(v) for v in temp]
+    em = [float(v) for v in emitter]
+    for i in exo:
+        x[i] = float(exogenous[i](float(m0)))
+    temps[0], ems[0] = x, em
+    x_rows: list[list[float]] = []
+    e_rows: list[list[float]] = []
+    for k in range(minutes):
+        tout = out_l[k]
+        g = [0.0] * R
+        for i, s in enumerate(specs):
+            if forced is not None:
+                ui = forced[i]
+            elif s.forced_effort is not None:
+                ui = s.forced_effort
+            else:
+                sp = sp_l[k][i]
+                if x[i] < sp - s.hysteresis_k:
+                    heating[i] = True
+                elif x[i] > sp + s.hysteresis_k:
+                    heating[i] = False
+                ui = 1.0 if heating[i] else 0.0
+            h = hist[i]
+            h.append(ui)
+            j = len(h) - 1 - d[i]
+            u_del = h[j] if j >= 0 else 0.0
+            em[i] = em[i] + alpha[i] * (u_del - em[i])
+            g[i] = s.b * tout + s.a * em[i] + s.c
+        gf = [
+            g[fi] + sum(a_fx[r][q] * x[ej] for q, ej in enumerate(exo)) for r, fi in enumerate(free)
+        ]
+        xf = [x[fi] for fi in free]
+        new = list(x)
+        for r, fi in enumerate(free):
+            pr, gr = phi[r], gam[r]
+            new[fi] = sum(pr[q] * xf[q] for q in range(nf)) + sum(gr[q] * gf[q] for q in range(nf))
+        for i in exo:
+            new[i] = float(exogenous[i](float(m0 + k + 1)))
+        x = new
+        x_rows.append(x)
+        e_rows.append(list(em))
+    if minutes:
+        temps[1:], ems[1:] = x_rows, e_rows
+    us = np.array([h[len(u_before) :] for h in hist], dtype=float).T.reshape(minutes, R)
+    return temps, ems, us, sps
+
+
+def generate_house(
+    specs: list[RoomSpec] | tuple[RoomSpec, ...],
+    coupling: np.ndarray | list[list[float]],
+    days: float,
+    seed: int = 1,
+    *,
+    start: datetime = DEFAULT_START,
+    sample_minutes: int = 5,
+    neighbors: tuple[tuple[int, ...], ...] | None = None,
+    exogenous: dict[int, Callable[[float], float]] | None = None,
+) -> HouseRun:
+    """Simulate ``days`` of a house whose rooms exchange heat with each other.
+
+    Room ``i``: ``dT_i/dt = a_i·q_i − b_i·(T_i − T_out) − Σ_j K_ij·(T_i − T_j) + c_i``
+    (``K`` = ``coupling``, symmetric, 1/h, diagonal ignored) with the dead time, the
+    emitter lag and the on/off thermostat (hysteresis around its own comfort/eco
+    schedule) or ``forced_effort`` of its :class:`RoomSpec`; ``a = 0`` with
+    ``forced_effort = 0`` is an unheated room. Every room sees the outdoor profile of
+    ``specs[0]``. The rooms advance together by the exact exponential update of each
+    minute (inputs held over the minute). ``exogenous[i]``: room ``i``'s temperature is
+    prescribed (minutes → °C) instead of simulated, and the others still exchange heat
+    with it (a neighbour the rooms are coupled to whose temperature follows no model).
+
+    The truth is richer than the zone model: a room's exchange is ``Σ_j K_ij·(T_i − T_j)``
+    with a different ``K_ij`` per room, not ``k_n·(T − mean)``, and the rest of the house
+    has several modes, not the one of the companion node.
+
+    Samples every ``sample_minutes``: each room's reading with its spec's noise and
+    quantum, the outdoor reading, the reported effort and setpoint, and the neighbour
+    sensor = the mean of the readings of ``neighbors[i]`` (default: every other room).
+    No windows, gaps, glitches or excluded periods. ``seed`` drives the noise.
+    """
+    specs = tuple(specs)
+    R = len(specs)
+    K = np.asarray(coupling, dtype=float)
+    if K.shape != (R, R) or not np.allclose(K, K.T):
+        raise ValueError("generate_house: coupling must be a symmetric R×R matrix")
+    exo = dict(exogenous or {})
+    nbs = neighbors or tuple(tuple(j for j in range(R) if j != i) for i in range(R))
+    n = int(round(days * 1440))
+    profile = OutdoorProfile(specs[0], days, start)
+    temps, ems, us, sps = _house_steps(
+        specs,
+        K,
+        profile,
+        exo,
+        0,
+        n,
+        np.array([s.eco_c for s in specs], dtype=float),
+        np.zeros(R),
+        np.zeros((0, R)),
+        forced=None,
+        start=start,
+    )
+    outdoor = np.array([profile(float(m)) for m in range(n)])
+    rng = np.random.default_rng(seed * 7907 + 13)
+    rows = np.arange(0, n, sample_minutes)
+    sigma = np.array([s.noise_sigma for s in specs])
+    quant = np.array([s.quantum for s in specs])
+    meas = np.round((temps[rows] + rng.normal(0.0, 1.0, (len(rows), R)) * sigma) / quant) * quant
+    out_meas = np.round(outdoor[rows] + rng.normal(0.0, 0.1, len(rows)), 1)
+    runs: list[SyntheticRun] = []
+    for i, s in enumerate(specs):
+        nb = meas[:, list(nbs[i])].mean(axis=1) if nbs[i] else None
+        samples = [
+            Sample(
+                start + timedelta(minutes=int(m)),
+                round(float(meas[r, i]), 2),
+                float(out_meas[r]),
+                float(us[m, i]),
+                False,
+                setpoint_c=float(sps[m, i]),
+                neighbor_c=None if nb is None else round(float(nb[r]), 2),
+            )
+            for r, m in enumerate(rows)
+        ]
+        runs.append(
+            SyntheticRun(
+                s,
+                start,
+                samples,
+                list(temps[:n, i]),
+                list(outdoor),
+                list(us[:, i]),
+                list(sps[:, i]),
+                profile,
+                [],
+                list(temps[:n][:, list(nbs[i])].mean(axis=1)) if nbs[i] else [],
+            )
+        )
+    return HouseRun(specs, K, start, runs, temps[:n], ems[:n], us, outdoor, nbs, profile, exo)
