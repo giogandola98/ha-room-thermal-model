@@ -328,3 +328,83 @@ def test_lowpass_from_a_known_state():
     assert np.isnan(lowpass(u, 15.0, 0, STEP_MIN, q0=0.4)[1:5]).all()
     # without q0 the old behaviour: start tainted
     assert np.isnan(lowpass(np.ones(6), 15.0, 0, STEP_MIN)[:3]).all()
+
+
+def _reference_latest_start(p, t0, inp, arrival_min, target_c, max_minutes):
+    """The bisection of :func:`latest_start` with one full simulation per candidate
+    (the implementation before the batched one): the batched search must agree."""
+    arrival = max(0.0, float(arrival_min))
+
+    def ok(start):
+        traj = trajectory(p, None, t0, inp, Plan(start), arrival, "frozen")
+        return float(np.interp(arrival, np.arange(len(traj)) * STEP_MIN, traj)) >= target_c
+
+    lo, hi = max(0.0, arrival - float(max_minutes)), arrival
+    if ok(hi):
+        return hi
+    if not ok(lo):
+        if lo > 0.0:
+            return None
+        late = time_to_target(p, None, t0, inp, Plan(0.0), "frozen", target_c, max_minutes)
+        return None if late is None else 0.0
+    for _ in range(8):
+        mid = 0.5 * (lo + hi)
+        if ok(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_batched_latest_start_is_the_bisection(seed):
+    rng = np.random.default_rng(seed)
+    p = _p(
+        a=float(rng.uniform(0.5, 5.0)),
+        b_o=float(rng.uniform(0.0, 0.3)),
+        c=float(rng.uniform(-0.3, 0.5)),
+        tau_h_min=float(rng.choice([0.0, 20.0, 90.0])),
+        d_min=int(rng.choice([0, 10, 25])),
+        a1=float(rng.uniform(0.0, 0.05)),
+        terms=("cold_gain",) if seed % 3 == 0 else (),
+    )
+    d_rows = int(round(p.d_min / STEP_MIN))
+    transit = tuple(float(v) for v in rng.uniform(0, 1, d_rows)) if seed % 2 and d_rows else None
+    slope = float(rng.uniform(-0.01, 0.01))
+    inp = Inputs(
+        out=lambda m: 4.0 + slope * m,
+        nb0=None,
+        sun=None,
+        q0=float(rng.uniform(0, 1)),
+        floor_c=float(rng.uniform(15.0, 19.5)) if seed % 4 == 1 else None,
+        u_transit=transit,
+    )
+    t0 = float(rng.uniform(16.0, 21.0))
+    target = float(rng.uniform(19.0, 23.0))
+    arrival = float(rng.choice([0.0, 3.0, 47.0, 300.0, 722.5, 1441.0, 2880.0]))
+    cap = float(rng.choice([180.0, 720.0]))
+    want = _reference_latest_start(p, t0, inp, arrival, target, cap)
+    got = latest_start(p, None, t0, inp, "frozen", arrival, target, cap)
+    if want is None:
+        assert got is None
+    else:
+        assert got == pytest.approx(want, abs=1e-9)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_one_run_scan_is_the_row_loop(seed):
+    """One run (the simulator) uses a vectorised scan; several runs the row loop."""
+    from rtm_core.emitter import room_rollout
+
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(1, 2100))
+    p = _p(a=float(rng.uniform(0.5, 5)), b_o=float(rng.uniform(0.001, 2.0)), c=0.2)
+    q = rng.uniform(0, 1, n) * (rng.uniform(0, 1, n) > 0.5)
+    out = rng.uniform(-10, 15, n)
+    floor = float(rng.uniform(12, 20)) if seed % 2 else None
+    t0 = float(rng.uniform(10, 22))
+    one = room_rollout(p, t0, q, out, None, None, 5.0, floor)
+    loop = room_rollout(
+        p, np.array([t0, t0]), np.vstack([q, q]), np.vstack([out, out]), None, None, 5.0, floor
+    )[0]
+    np.testing.assert_allclose(one, loop, rtol=0, atol=1e-9)

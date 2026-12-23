@@ -193,6 +193,10 @@ def room_rollout(
     dt = step_min / 60.0
     loss = p.b_o + k_n
     decay = math.exp(-loss * dt)
+    if one and loss > 0:  # one run (the forward simulator): a vectorised scan
+        drive = room_drive(p, q, out2[0], sun2[0])
+        teq = (p.b_o * out2[0] + k_n * nb2[0] + drive) / loss
+        return _scan(float(T[0]), teq, decay, floor_c)
     res = np.empty_like(q2)
     for j in range(q2.shape[1]):
         o = out2[:, j]
@@ -206,6 +210,44 @@ def room_rollout(
             T = np.maximum(T, floor_c)
         res[:, j] = T
     return res[0] if one else res
+
+
+SCAN_BLOCK_EXP = 10.0  # e^10: the block's powers of 1/decay stay well inside float range
+
+
+def _scan(T0: float, teq: np.ndarray, decay: float, floor_c: float | None) -> np.ndarray:
+    """``T_j = teq_j + (T_{j−1} − teq_j)·decay`` (held at or above ``floor_c``) for every
+    ``j``, without a Python loop per row: in closed form over blocks
+    (``T_k = d^k·(T_0 + (1 − d)·Σ_{i ≤ k} d^{−i}·teq_i)``); a floor contact restarts the
+    scan from the floor at the first row the room leaves it (``teq > floor``)."""
+    n = len(teq)
+    res = np.empty(n)
+    log_inv = -math.log(decay) if decay > 0 else math.inf
+    block = n if log_inv <= 0 else max(1, min(n, int(SCAN_BLOCK_EXP / log_inv)))
+    j, x = 0, float(T0)
+    while j < n:
+        e = min(n, j + block)
+        k = np.arange(1, e - j + 1, dtype=float)
+        if block > 1:
+            pw = decay**k
+            seg = pw * (x + (1.0 - decay) * np.cumsum(teq[j:e] / pw))
+        else:
+            seg = np.array([teq[j] + (x - teq[j]) * decay])
+        if floor_c is not None and seg.min() < floor_c:
+            i = int(np.argmax(seg < floor_c))
+            res[j : j + i] = seg[:i]
+            j += i
+            # at the floor until the drive lifts the room above it
+            up = np.flatnonzero(teq[j:] > floor_c)
+            stay = len(teq) - j if len(up) == 0 else int(up[0])
+            stay = max(stay, 1)
+            res[j : j + stay] = floor_c
+            j += stay
+            x = float(floor_c)
+            continue
+        res[j:e] = seg
+        j, x = e, float(seg[-1])
+    return res
 
 
 def open_loop_sse(

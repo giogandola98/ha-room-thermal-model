@@ -750,3 +750,28 @@ async def test_lead_uses_quantile_and_hold_cost_sensor(
         assert key in attrs
     hold = hass.states.get(f"sensor.{SLUG}_hold_cost")
     assert hold is not None and hold.state == STATE_UNKNOWN  # fake model: no hold cost
+
+
+async def test_the_predictions_run_in_the_executor(hass: HomeAssistant, fake_model: None) -> None:
+    """Phase 3 review I1: preheat / coast / latest_start / quality are CPU work (tens to
+    hundreds of ms): they run in the executor under the model lock, not on the event
+    loop."""
+    import threading
+
+    set_inputs(hass)
+    hass.states.async_set(ARRIVAL, (dt_util.utcnow() + timedelta(hours=12)).isoformat())
+    entry = await setup_entry(hass, make_entry(hass, arrival=True))
+    model: FakeModel = entry.runtime_data.model
+    threads: dict[str, str] = {}
+    for name in ("preheat", "coast", "latest_start", "quality"):
+        real = getattr(model, name)
+
+        def spy(*args, _real=real, _name=name, **kwargs):
+            threads[_name] = threading.current_thread().name
+            return _real(*args, **kwargs)
+
+        setattr(model, name, spy)
+    await _fitted(hass, entry)
+    main = threading.main_thread().name
+    assert set(threads) == {"preheat", "coast", "latest_start", "quality"}
+    assert all(t != main for t in threads.values()), threads

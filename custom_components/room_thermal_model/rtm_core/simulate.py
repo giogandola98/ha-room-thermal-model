@@ -137,6 +137,45 @@ def _coupled(
     return res
 
 
+def series(fn: Callable[[float], float], m: np.ndarray) -> np.ndarray:
+    """``fn`` at the minutes ``m``, as an array: one vectorised call when ``fn`` takes an
+    array (the model's outdoor curves do), else one call per value."""
+    try:
+        v = np.asarray(fn(m), dtype=float)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        v = None
+    if v is not None and v.shape in ((), m.shape):
+        return np.broadcast_to(v, m.shape).astype(float)
+    return np.array([fn(float(x)) for x in m], dtype=float)
+
+
+def _drivers(p: ZoneParams, inp: Inputs, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Outdoor and sun of the ``n`` steps (at the start of each step)."""
+    _, s, _ = room_terms(p)
+    m = np.arange(n) * STEP_MIN
+    out = series(inp.out, m)
+    sun = series(inp.sun, m) if (s > 0 and inp.sun is not None) else np.zeros(n)
+    return out, sun
+
+
+def _emitter(p: ZoneParams, inp: Inputs, u: np.ndarray, q0: float | None = None) -> np.ndarray:
+    """Emitter state of the steps under the heat signal ``u``, from ``inp``'s state now
+    (``q0`` overrides it: 0 for the response to ``u`` alone, without the transit)."""
+    d_rows = int(round(p.d_min / STEP_MIN))
+    if q0 is not None:
+        return lowpass(u, p.tau_h_min, d_rows, STEP_MIN, q0=q0)
+    h = inp.u_transit
+    if d_rows and h is not None and len(h) == d_rows:
+        q = lowpass(np.r_[np.asarray(h, dtype=float), u], p.tau_h_min, d_rows, STEP_MIN, q0=inp.q0)
+        return q[d_rows:]
+    return lowpass(u, p.tau_h_min, d_rows, STEP_MIN, q0=inp.q0)
+
+
+def _coupled_used(p: ZoneParams, house: HouseParams | None, scenario: Scenario) -> bool:
+    k_n, _, _ = room_terms(p)
+    return house is not None and house.enabled and k_n > 0 and scenario in ("together", "alone")
+
+
 def trajectory(
     p: ZoneParams,
     house: HouseParams | None,
@@ -156,29 +195,14 @@ def trajectory(
     ``scenario`` is not ``"frozen"``.
     """
     n = _rows(minutes)
-    k_n, s, _ = room_terms(p)
     nb0 = inp.nb0
     if nb0 is None or not math.isfinite(nb0):  # unknown: frozen at the room temperature
         nb0 = float(t0_c)
-    m = np.arange(n) * STEP_MIN
-    out = np.array([inp.out(float(v)) for v in m], dtype=float)
-    sun = (
-        np.array([inp.sun(float(v)) for v in m], dtype=float)
-        if (s > 0 and inp.sun is not None)
-        else np.zeros(n)
-    )
-    d_rows = int(round(p.d_min / STEP_MIN))
-    u = _plan_u(plan, n)
-    h = inp.u_transit
-    if d_rows and h is not None and len(h) == d_rows:
-        q = lowpass(np.r_[np.asarray(h, dtype=float), u], p.tau_h_min, d_rows, STEP_MIN, q0=inp.q0)
-        q = q[d_rows:]
-    else:
-        q = lowpass(u, p.tau_h_min, d_rows, STEP_MIN, q0=inp.q0)
+    out, sun = _drivers(p, inp, n)
+    q = _emitter(p, inp, _plan_u(plan, n))
     if n == 0:
         return np.array([float(t0_c)])
-    coupled = house is not None and house.enabled and k_n > 0 and scenario in ("together", "alone")
-    if coupled:
+    if _coupled_used(p, house, scenario):
         assert house is not None
         q_h = q if scenario == "together" else np.zeros(n)
         T = _coupled(p, house, t0_c, nb0, q, q_h, out, sun, inp.floor_c)
@@ -246,19 +270,34 @@ def latest_start(
     ``None`` when unreachable — not reachable within ``max_minutes`` from now, or the
     heat needed before the arrival is longer than ``max_minutes`` — or when ``t0_c``,
     ``target_c``, ``arrival_min`` or ``max_minutes`` is not finite. An arrival in the
-    past counts as now. Bisection over at
-    most 10 simulations, resolution ≤ 3 minutes for a 720-minute cap; the returned start
-    is on the side that reaches the target.
+    past counts as now. Bisection (8 halvings of ``[arrival − max_minutes, arrival]``,
+    resolution ≤ 3 minutes for a 720-minute cap); the returned start is on the side that
+    reaches the target.
+
+    Without the companion node every candidate of the bisection grid (257 starts) is
+    simulated at once: the coast is simulated once, and each candidate's heat is the
+    coast's emitter state plus the (linear, shift-invariant) response of the lag to the
+    plan, rolled out from the coast state only over the rows from the earliest start.
+    The bisection then reads the precomputed answers: the result is the one of a
+    simulation per candidate, at a cost that does not grow with the arrival.
     """
     if not all(math.isfinite(float(v)) for v in (t0_c, target_c, arrival_min, max_minutes)):
         return None
     arrival = max(0.0, float(arrival_min))
-
-    def ok(start: float) -> bool:
-        traj = trajectory(p, house, t0_c, inp, Plan(start), arrival, scenario)
-        return _at(traj, arrival) >= target_c
-
     lo, hi = max(0.0, arrival - float(max_minutes)), arrival
+    if _coupled_used(p, house, scenario):
+
+        def ok(start: float) -> bool:
+            traj = trajectory(p, house, t0_c, inp, Plan(start), arrival, scenario)
+            return _at(traj, arrival) >= target_c
+
+    else:
+        base, span, last = lo, hi - lo, 2**BISECT_STEPS
+        hits = _reaches(p, t0_c, inp, arrival, target_c, base + span * np.arange(last + 1) / last)
+
+        def ok(start: float) -> bool:  # the bisection's points are on the grid
+            return bool(hits[int(round((start - base) / span * last)) if span > 0 else 0])
+
     if ok(hi):
         return hi
     if not ok(lo):
@@ -273,3 +312,55 @@ def latest_start(
         else:
             hi = mid
     return lo
+
+
+def _reaches(
+    p: ZoneParams,
+    t0_c: float,
+    inp: Inputs,
+    arrival: float,
+    target_c: float,
+    starts: np.ndarray,
+) -> np.ndarray:
+    """Whether full heating from each of ``starts`` has the room at ``target_c`` at
+    ``arrival`` (frozen neighbours): :func:`trajectory` per start, batched."""
+    n = _rows(arrival)
+    if n == 0:
+        return np.full(len(starts), float(t0_c) >= target_c)
+    nb0 = inp.nb0
+    if nb0 is None or not math.isfinite(nb0):
+        nb0 = float(t0_c)
+    out, sun = _drivers(p, inp, n)
+    nb = np.full(n, float(nb0))
+    q_coast = _emitter(p, inp, np.zeros(n))
+    coast = np.r_[
+        float(t0_c), room_rollout(p, float(t0_c), q_coast, out, nb, sun, STEP_MIN, inp.floor_c)
+    ]
+    # response of the lag (from rest, delayed) to heat from row 0, and to row 0 alone
+    step = _emitter(p, inp, np.ones(n), q0=0.0)
+    pulse = _emitter(p, inp, np.r_[1.0, np.zeros(n - 1)], q0=0.0)
+    r = np.floor(starts / STEP_MIN + 1e-12).astype(int)  # the row each start falls in
+    part = np.clip((r * STEP_MIN + STEP_MIN - starts) / STEP_MIN, 0.0, 1.0)
+    r0 = int(min(r.min(), n))  # rows before it coast for every start
+    rows = np.arange(r0, n)
+    lag = rows[None, :] - r[:, None]
+    on = lag >= 0
+    li = np.clip(lag, 0, n - 1)
+    dq = np.where(on, step[li] - (1.0 - part[:, None]) * pulse[li], 0.0)
+    q = q_coast[None, r0:] + dq
+    k = len(starts)
+    tail = room_rollout(
+        p,
+        np.full(k, coast[r0]),
+        q,
+        np.broadcast_to(out[r0:], q.shape),
+        np.broadcast_to(nb[r0:], q.shape),
+        np.broadcast_to(sun[r0:], q.shape),
+        STEP_MIN,
+        inp.floor_c,
+    )
+    # trajectory values n − 1 and n (the arrival lies between them)
+    full = np.concatenate([np.broadcast_to(coast[: r0 + 1], (k, r0 + 1)), tail], axis=1)
+    x = (arrival - (n - 1) * STEP_MIN) / STEP_MIN
+    at = full[:, n - 1] + (full[:, n] - full[:, n - 1]) * x
+    return at >= target_c
