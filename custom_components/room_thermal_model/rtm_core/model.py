@@ -131,6 +131,11 @@ NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this with
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
 
 
+# the seasonal outdoor profile: (T_c or None = measured outdoor, daily amplitude K,
+# per-day level offsets)
+type Season = tuple[float | None, float, dict[int, float]]
+
+
 def _params_to_dict(p: ZoneParams | None) -> dict[str, Any] | None:
     if p is None:
         return None
@@ -179,10 +184,11 @@ def _curve(
 
 
 def _interp_fn(pts: list[tuple[float, float]], now_ts: float) -> Callable[[float], float]:
-    """``m`` minutes from now → °C, linear between the points, clamped outside."""
+    """``m`` minutes from now → °C, linear between the points, clamped outside; ``m``
+    may be an array (one vectorised call in ``simulate.series``)."""
     xs = np.array([t for t, _ in pts], dtype=float)
     ys = np.array([v for _, v in pts], dtype=float)
-    return lambda m: float(np.interp(now_ts + m * 60.0, xs, ys))
+    return lambda m: np.interp(now_ts + np.asarray(m, dtype=float) * 60.0, xs, ys)
 
 
 def estimate_quantum(ring: FineRing) -> float:
@@ -245,6 +251,28 @@ class ZoneModel(ThermalModel):
         """The fine ring (5-minute rows of the last 14 days)."""
         return self._ring
 
+    @property
+    def _params(self) -> ZoneParams | None:
+        """The published parameters (``_published[0]``)."""
+        return self._published[0]
+
+    @_params.setter
+    def _params(self, value: ZoneParams | None) -> None:
+        # tests and parameter-only edits: the profile stays (one assignment)
+        self._published = (value, self._published[1])
+
+    @property
+    def _seasonal_c(self) -> float | None:
+        return self._published[1][0]
+
+    @property
+    def _seasonal_amp(self) -> float:
+        return self._published[1][1]
+
+    @property
+    def _seasonal_days(self) -> dict[int, float]:
+        return self._published[1][2]
+
     def reset(self) -> None:
         self._ring = FineRing(self.config.step_minutes)
         self.archive = HourlyArchive()
@@ -257,7 +285,10 @@ class ZoneModel(ThermalModel):
 
     def reset_parameters(self) -> None:
         """Forget the learnt parameters and evaluation, keep the data and the episode log."""
-        self._params: ZoneParams | None = None
+        # the published parameters and the seasonal outdoor profile ``(T_c, amplitude,
+        # day offsets)`` they were fitted with: one tuple, replaced by one assignment, so
+        # a reader never pairs new parameters with the old profile
+        self._published: tuple[ZoneParams | None, Season] = (None, (None, 0.0, {}))
         self._last_good: ZoneParams | None = None
         self._params_fit_ts: float | None = None
         self._history: list[tuple[float, ZoneParams]] = []
@@ -269,9 +300,6 @@ class ZoneModel(ThermalModel):
         self._heatups = 0
         self._was_ready = False
         self._outdoor_ref: float | None = None
-        self._seasonal_c: float | None = None
-        self._seasonal_amp = 0.0
-        self._seasonal_days: dict[int, float] = {}
         self._p80_memo: tuple[tuple[Any, ...], float | None] | None = None
         self._fit_ring: FineRing | None = None
         self._fit_cols: dict[str, np.ndarray] = {}
@@ -804,8 +832,7 @@ class ZoneModel(ThermalModel):
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
-        self._seasonal_c, self._seasonal_amp, self._seasonal_days = self._fit_season
-        self._params = new
+        self._published = (new, self._fit_season)
         self._params_fit_ts = now_ts
         if new.reliable:
             self._last_good = new
@@ -991,6 +1018,10 @@ class ZoneModel(ThermalModel):
             if ring.indoor[k] is not None and not ring.excluded[k]:
                 last_ok = ring.ts(k) + ring.step_s
                 break
+        if last_ok is None:
+            # no usable ring row (the ring restarted after a long outage with a dead
+            # sensor): the age of the last indoor sample, so the zone goes stale
+            last_ok = self._last_indoor_ts
         age = 0.0 if ref is None or last_ok is None else max(0.0, ref - last_ok)
         return derive_status(
             self._params,
@@ -1222,11 +1253,13 @@ class ZoneModel(ThermalModel):
         a measured outdoor would drop the gains the profile carries), else forecast →
         current → 24-h ring mean → seasonal mean of the archive."""
         now_ts = ts_of(now)
-        if self._seasonal_c is not None:
-            tc, amp, days = self._seasonal_c, self._seasonal_amp, dict(self._seasonal_days)
+        tc, amp, days = self._published[1]
+        if tc is not None:
+            days = dict(days)
 
             def seasonal(m: float) -> float:
-                return float(self._seasonal_at(now_ts + 60.0 * m, tc, amp, days))
+                # an array of minutes gives an array (vectorised ``simulate.series``)
+                return self._seasonal_at(now_ts + 60.0 * np.asarray(m, dtype=float), tc, amp, days)
 
             return seasonal, "seasonal_constant"
         pts = _curve(now_ts, outdoor_c, forecast)
@@ -1527,7 +1560,7 @@ class ZoneModel(ThermalModel):
         model._last_indoor_ts = data.get("last_indoor_ts", model._last_sample_ts)
         model._last_outdoor_ts = data.get("last_outdoor_ts", model._last_sample_ts)
         model.log = EpisodeLog.from_list(data.get("episodes"))
-        model._params = _params_from_dict(data.get("params"))
+        params = _params_from_dict(data.get("params"))
         model._last_good = _params_from_dict(data.get("last_good"))
         model._params_fit_ts = data.get("params_fit_ts")
         hist: list[tuple[float, ZoneParams]] = []
@@ -1544,18 +1577,18 @@ class ZoneModel(ThermalModel):
         model._data_end_at_fit = data.get("data_end_at_fit")
         model._outdoor_ref = data.get("outdoor_ref")
         sc = data.get("seasonal_outdoor_c")
-        model._seasonal_c = (
-            float(sc) if isinstance(sc, (int, float)) and math.isfinite(sc) else None
-        )
         try:
-            model._seasonal_days = {
-                int(k): float(v) for k, v in data.get("seasonal_outdoor_days") or []
-            }
+            sdays = {int(k): float(v) for k, v in data.get("seasonal_outdoor_days") or []}
         except (TypeError, ValueError):
-            model._seasonal_days = {}
+            sdays = {}
         amp = data.get("seasonal_outdoor_amp")
-        model._seasonal_amp = (
-            float(amp) if isinstance(amp, (int, float)) and math.isfinite(amp) else 0.0
+        model._published = (
+            params,
+            (
+                float(sc) if isinstance(sc, (int, float)) and math.isfinite(sc) else None,
+                float(amp) if isinstance(amp, (int, float)) and math.isfinite(amp) else 0.0,
+                sdays,
+            ),
         )
         rolling = data.get("rolling")
         model._rolling = (
