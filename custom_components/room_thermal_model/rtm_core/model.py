@@ -92,7 +92,7 @@ from .ring import FineRing, ceil_ts, dt_of, floor_ts, resample, ts_of
 from .rollup import rollup
 from .simulate import Inputs, Plan, Scenario, time_to_target, trajectory
 from .simulate import latest_start as sim_latest_start
-from .types import F_WINDOW, HouseParams, ZoneParams
+from .types import F_WINDOW, HourRow, HouseParams, ZoneParams
 
 STATE_VERSION = 5
 MODEL_NAME = "ib"  # integral balance
@@ -421,6 +421,16 @@ class ZoneModel(ThermalModel):
         n0 = len(self.archive)
         self._roll_up(ring, math.floor(ring.end_ts / 3600.0) * 3600.0)
         return len(self.archive) - n0
+
+    def import_backfill(self, rows: Iterable[HourRow]) -> int:
+        """Hours rebuilt from the long-term statistics (``F_BACKFILL``) into the archive
+        (:meth:`HourlyArchive.merge_backfill`: never over an observed or migrated hour,
+        whose missing outdoor / neighbour values they fill). Idempotent per hour; returns
+        the number of new archive hours. Hours inside the ring are never fitted from the
+        archive (:meth:`_archive_cols`), and the roll-up replaces them."""
+        added = self.archive.merge_backfill(rows)
+        self.archive.trim(ARCHIVE_DAYS)
+        return added
 
     @staticmethod
     def _flag_windows(ring: FineRing) -> None:

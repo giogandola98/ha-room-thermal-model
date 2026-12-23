@@ -299,27 +299,48 @@ def _percentile(values: list[float], q: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
 
 
-def _effort_by_hour(rows: list[Any] | None, percent: bool | None) -> dict[int, float]:
+def _raw_effort(rows: list[Any] | None) -> tuple[dict[int, float], bool]:
+    """``({hour start: raw value}, from_sum)``: the hourly ``mean`` (percent, power) or,
+    without a mean, the delta of ``sum`` against the previous hour (energy, only between
+    consecutive hours)."""
+    values = _hour_values(rows, "mean")
+    if values:
+        return values, False
+    sums = _hour_values(rows, "sum")
+    return {ts: max(0.0, v - sums[ts - 3600]) for ts, v in sums.items() if ts - 3600 in sums}, True
+
+
+def _effort_is_percent(values: dict[int, float], percent: bool | None, from_sum: bool) -> bool:
+    """``percent`` (None = unit unknown: a percentage when every value lies in 0..100)."""
+    if from_sum:
+        return False
+    if percent is None:
+        return all(0.0 <= v <= 100.0 for v in values.values())
+    return percent
+
+
+def _effort_by_hour(
+    rows: list[Any] | None,
+    percent: bool | None,
+    scale_rows: list[Any] | None = None,
+) -> dict[int, float]:
     """Mean heating effort 0..1 per hour from an effort / heat-source sensor.
 
     ``percent`` True: a ``%`` sensor, value / 100. Otherwise (power or energy): the hourly
     ``mean`` (power) or, without a mean, the delta of ``sum`` against the previous hour
-    (energy, only between consecutive hours), divided by the 95th percentile of the loaded
-    window (nothing positive → no effort). ``None`` = unit unknown: treated as a percentage
-    when every value lies in 0..100, else normalised. Always clamped to 0..1.
+    (energy), divided by the 95th percentile of ``scale_rows`` (the statistics of the whole
+    archive window, so a re-import of a few days keeps the scale of the other hours;
+    default: the loaded rows; nothing positive → no effort). ``None`` = unit unknown:
+    treated as a percentage when every value lies in 0..100, else normalised. Always
+    clamped to 0..1.
     """
-    values = _hour_values(rows, "mean")
-    if not values:
-        sums = _hour_values(rows, "sum")
-        values = {ts: max(0.0, v - sums[ts - 3600]) for ts, v in sums.items() if ts - 3600 in sums}
-        percent = False
+    values, from_sum = _raw_effort(rows)
     if not values:
         return {}
-    if percent is None:
-        percent = all(0.0 <= v <= 100.0 for v in values.values())
-    if percent:
+    if _effort_is_percent(values, percent, from_sum):
         return {ts: min(1.0, max(0.0, v / 100.0)) for ts, v in values.items()}
-    p95 = _percentile(list(values.values()), 0.95)
+    scale = _raw_effort(scale_rows)[0] if scale_rows is not None else values
+    p95 = _percentile(list((scale or values).values()), 0.95)
     if p95 <= 0.0:
         return {}
     return {ts: min(1.0, max(0.0, v / p95)) for ts, v in values.items()}
@@ -333,7 +354,11 @@ def _unit_is_percent(hass: HomeAssistant, entity_id: str | None) -> bool | None:
 
 
 async def async_load_statistics_rows(
-    hass: HomeAssistant, inputs: ZoneInputs, start: datetime, end: datetime
+    hass: HomeAssistant,
+    inputs: ZoneInputs,
+    start: datetime,
+    end: datetime,
+    scale_start: datetime | None = None,
 ) -> list[HourRow]:
     """Hourly archive rows rebuilt from the long-term statistics (``F_BACKFILL``).
 
@@ -348,13 +373,18 @@ async def async_load_statistics_rows(
       otherwise its start is unknown and it is not emitted (so the first hour of the window
       is dropped: 48 hours of statistics give 47 rows). Without a following hour (last
       hour of the window, or before a gap) ``t_end`` falls back to the hour's own mean, as
-      the roll-up does at the end of the ring; rolling a later, longer data set replaces it.
+      the roll-up does at the end of the ring, and the hour counts half (``valid_min``
+      30): its end is a guess; a later import that knows the next hour replaces it.
     * ``out_sensor`` = the outdoor sensor's mean; ``out_weather`` is ``None`` (weather
       entities have no statistics); ``nb_mean`` = mean over the neighbour sensors that
       have a value that hour.
     * ``u_mean`` / ``q_mean`` from the effort sensor (else the heat source): see
-      :func:`_effort_by_hour`; ``None`` when neither has statistics.
-    * ``sun`` / ``setpoint`` are ``None``; ``valid_min`` is 60; ``flags`` is ``F_BACKFILL``.
+      :func:`_effort_by_hour`; ``None`` when neither has statistics. A power or energy
+      sensor is scaled by its 95th percentile from ``scale_start`` to ``end`` when
+      ``scale_start`` is before ``start`` (one more query, of that sensor only): a
+      re-import of the last days then keeps the scale of the rest of the archive.
+    * ``sun`` / ``setpoint`` are ``None``; ``valid_min`` is 60 (30, see above);
+      ``flags`` is ``F_BACKFILL``.
     """
     indoor_id = inputs.room_sensor
     if not indoor_id:
@@ -369,11 +399,23 @@ async def async_load_statistics_rows(
         return []
     outdoor = _hour_values(stats.get(inputs.outdoor_sensor or ""), "mean")
     neighbors = [_hour_values(stats.get(e), "mean") for e in inputs.neighbor_sensors]
-    effort = (
-        _effort_by_hour(stats.get(effort_id), _unit_is_percent(hass, effort_id))
-        if effort_id
-        else {}
-    )
+    effort: dict[int, float] = {}
+    if effort_id:
+        percent = _unit_is_percent(hass, effort_id)
+        scale_rows = None
+        raw, from_sum = _raw_effort(stats.get(effort_id))
+        if (
+            raw
+            and scale_start is not None
+            and scale_start < start
+            and not _effort_is_percent(raw, percent, from_sum)
+        ):
+            types = {"sum"} if from_sum else {"mean"}
+            scale = await _async_statistics(
+                hass, inputs, {effort_id}, scale_start, end, types, "effort scale"
+            )
+            scale_rows = scale.get(effort_id)
+        effort = _effort_by_hour(stats.get(effort_id), percent, scale_rows)
     rows: list[HourRow] = []
     for ts in sorted(indoor):
         mean = indoor[ts]
@@ -395,7 +437,7 @@ async def async_load_statistics_rows(
                 q_mean=u,
                 sun=None,
                 setpoint=None,
-                valid_min=60,
+                valid_min=60 if after is not None else 30,
                 flags=F_BACKFILL,
             )
         )

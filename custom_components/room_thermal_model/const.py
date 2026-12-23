@@ -55,6 +55,10 @@ PRESET_SUGGESTIONS: Final = ("comfort", "boost", "eco")
 SERVICE_RETRAIN: Final = "retrain"
 SERVICE_RESET: Final = "reset"
 SERVICE_EXPORT_DIAGNOSTICS: Final = "export_diagnostics"
+SERVICE_BACKFILL_STATISTICS: Final = "backfill_statistics"
+ATTR_DAYS: Final = "days"
+# the long-term statistics back-fill covers the archive window (spec §3.2, §3.8 step 5)
+BACKFILL_DAYS: Final = 730
 
 # Storage (spec §3.8): main store ``<domain>.<entry_id>`` and archive store
 # ``<domain>.<entry_id>.archive``; ``<domain>.<entry_id>.v1_backup`` keeps the untouched

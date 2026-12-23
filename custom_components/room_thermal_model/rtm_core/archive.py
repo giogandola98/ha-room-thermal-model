@@ -1,7 +1,11 @@
 """Permanent hourly archive: one row per UTC hour, kept next to the 5-min ring.
 
 Rows are idempotent per ``ts``: a re-delivered hour replaces the stored one unless the
-stored row is backed by more valid minutes.
+stored row is backed by more valid minutes. A row rebuilt from the long-term statistics
+(``F_BACKFILL``) never replaces an observed or migrated row, and an observed or migrated
+row always replaces a back-filled one (:meth:`HourlyArchive.append`);
+:meth:`HourlyArchive.merge_backfill` also fills the missing outdoor / neighbour values of
+such rows from the statistics.
 
 Serialisation (``to_dict`` / ``from_dict``) is columnar and compact:
 
@@ -26,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from .types import HourRow
+from .types import F_BACKFILL, HourRow
 
 FORMAT_VERSION = 1
 _SCALE_TEMP = 100
@@ -36,6 +40,9 @@ _FRAC_COLS = ("u_mean", "q_mean", "sun")
 _FLOAT_COLS = _TEMP_COLS + _FRAC_COLS
 _INT_COLS = ("valid_min", "flags")
 _LAG_COLS = ("q_tau_min", "q_d_min")  # optional, plain numbers
+# inputs a back-filled hour may give to a live hour that lacks them (spec §3.8 step 2:
+# v0.5's night-only rebuild deleted the outdoor value of older daytime rows)
+_FILL_COLS = ("out_sensor", "nb_mean")
 
 
 def _scale(col: str) -> int:
@@ -57,10 +64,48 @@ class HourlyArchive:
         return len(self._rows)
 
     def append(self, row: HourRow) -> None:
+        """Add ``row`` or replace the stored row of its hour.
+
+        Between two rows of the same kind (both back-filled, or both observed/migrated)
+        the one with at least as many valid minutes wins (the newest on a tie). A
+        back-filled row never replaces an observed or migrated one, which always replaces
+        a back-filled one: hourly statistics carry no sub-hour timing and their hour
+        boundaries are estimated.
+        """
         old = self._rows.get(row.ts)
-        if old is None or row.valid_min >= old.valid_min:
-            self._rows[row.ts] = row
-            self._cols = None
+        if old is not None:
+            new_bf, old_bf = bool(row.flags & F_BACKFILL), bool(old.flags & F_BACKFILL)
+            if new_bf and not old_bf:
+                return
+            if new_bf == old_bf and row.valid_min < old.valid_min:
+                return
+        self._rows[row.ts] = row
+        self._cols = None
+
+    def merge_backfill(self, rows: Iterable[HourRow]) -> int:
+        """Merge hours rebuilt from the long-term statistics; returns the new hours.
+
+        A new hour, or one already back-filled, goes through :meth:`append`. An observed
+        or migrated hour keeps everything it has; only its missing ``out_sensor`` /
+        ``nb_mean`` are taken from the back-filled row.
+        """
+        added = 0
+        for r in rows:
+            old = self._rows.get(r.ts)
+            if old is None:
+                added += 1
+            elif not old.flags & F_BACKFILL:
+                fill = {
+                    c: getattr(r, c)
+                    for c in _FILL_COLS
+                    if _is_missing(getattr(old, c)) and not _is_missing(getattr(r, c))
+                }
+                if fill:
+                    self._rows[r.ts] = old._replace(**fill)
+                    self._cols = None
+                continue
+            self.append(r)
+        return added
 
     def extend(self, rows: Iterable[HourRow]) -> None:
         for r in rows:

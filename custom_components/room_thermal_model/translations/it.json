@@ -159,7 +159,7 @@
   "services": {
     "retrain": {
       "name": "Riaddestra",
-      "description": "Unisce lo storico del recorder ai dati salvati e riadatta il modello delle zone selezionate (tutte le zone senza destinazione).",
+      "description": "Unisce lo storico del recorder e le statistiche a lungo termine ai dati salvati e riadatta il modello delle zone selezionate (tutte le zone senza destinazione).",
       "fields": {
         "entity_id": {
           "name": "Entità",
@@ -172,6 +172,24 @@
         "replace": {
           "name": "Sostituisci",
           "description": "Scarta i dati salvati e ricostruisce il modello solo dallo storico del recorder. Disattivato (predefinito): lo storico del recorder viene unito ai dati salvati (il recorder prevale dove ha dati), così i dati più vecchi della conservazione del recorder restano."
+        }
+      }
+    },
+    "backfill_statistics": {
+      "name": "Recupera statistiche",
+      "description": "Reimporta le statistiche orarie a lungo termine del recorder (conservate per anni) nell'archivio orario delle zone selezionate (tutte le zone senza destinazione), poi riadatta il modello. Le ore osservate non vengono mai sovrascritte; le ore già importate vengono sostituite, mai duplicate. Eseguilo dopo aver cambiato il sensore esterno o i sensori dei vicini per ricostruire quelle colonne dei dati più vecchi.",
+      "fields": {
+        "days": {
+          "name": "Giorni",
+          "description": "Solo gli ultimi giorni (predefinito: tutta la finestra dell'archivio, 730 giorni)."
+        },
+        "entity_id": {
+          "name": "Entità",
+          "description": "Qualsiasi entità della zona (termostato, un sensore di ingresso o uno dei suoi sensori). Lascia vuoto per tutte le zone."
+        },
+        "config_entry_id": {
+          "name": "Zona",
+          "description": "Voce di configurazione della zona. Lascia vuoto per tutte le zone."
         }
       }
     },

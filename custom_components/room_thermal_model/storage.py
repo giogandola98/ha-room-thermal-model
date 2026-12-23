@@ -10,7 +10,7 @@
       "inputs": ["climate...", ...] # sorted sample entities the model was learnt from
       "history_merged": 2,         # version of the last one-off recorder re-merge
       "latch": {...} | null,       # latched preheat_now
-      "backfill_end_ts": 1.7e9 | null, # v0.5 grid start: statistics back-fill before it
+      "backfill_end_ts": 1.7e9 | null, # statistics back-fill pending (null once done)
       "v1_backup_at": "2026-..." | null, # when the v1 backup was written
       "backup_ok_hours": 0 | null  # successful hourly runs since; the backup goes at 720
     }

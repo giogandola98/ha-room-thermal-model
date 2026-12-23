@@ -19,6 +19,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_CONFIG_ENTRY_ID,
+    ATTR_DAYS,
+    BACKFILL_DAYS,
     CONF_EMITTER_TYPE,
     CONF_HOUSE_SCENARIO,
     CONFIG_MINOR_VERSION,
@@ -27,6 +29,7 @@ from .const import (
     DEFAULT_HOUSE_SCENARIO,
     DOMAIN,
     ISSUE_STORAGE_NEWER_VERSION,
+    SERVICE_BACKFILL_STATISTICS,
     SERVICE_EXPORT_DIAGNOSTICS,
     SERVICE_RESET,
     SERVICE_RETRAIN,
@@ -48,6 +51,9 @@ TARGET_SCHEMA = vol.Schema(
 
 ATTR_REPLACE = "replace"
 RETRAIN_SCHEMA = TARGET_SCHEMA.extend({vol.Optional(ATTR_REPLACE, default=False): cv.boolean})
+BACKFILL_SCHEMA = TARGET_SCHEMA.extend(
+    {vol.Optional(ATTR_DAYS): vol.All(vol.Coerce(int), vol.Range(min=1, max=BACKFILL_DAYS))}
+)
 
 
 def _zone_entities(hass: HomeAssistant, entry: RTMConfigEntry) -> set[str]:
@@ -95,8 +101,19 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         result: dict[str, Any] = {}
         for entry in _target_entries(hass, call):
             coordinator: RTMCoordinator = entry.runtime_data
-            samples = await coordinator.async_retrain(replace=bool(call.data.get(ATTR_REPLACE)))
+            samples = await coordinator.async_retrain(
+                replace=bool(call.data.get(ATTR_REPLACE)), backfill=True
+            )
             result[coordinator.zone_name] = {"samples": samples}
+        return result
+
+    async def _backfill(call: ServiceCall) -> ServiceResponse:
+        result: dict[str, Any] = {}
+        for entry in _target_entries(hass, call):
+            coordinator: RTMCoordinator = entry.runtime_data
+            result[coordinator.zone_name] = await coordinator.async_backfill_statistics(
+                call.data.get(ATTR_DAYS)
+            )
         return result
 
     async def _reset(call: ServiceCall) -> None:
@@ -124,6 +141,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         SERVICE_RETRAIN,
         _retrain,
         schema=RETRAIN_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_BACKFILL_STATISTICS,
+        _backfill,
+        schema=BACKFILL_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(DOMAIN, SERVICE_RESET, _reset, schema=TARGET_SCHEMA)

@@ -48,6 +48,7 @@ from .const import (
     ARCHIVE_SAVE_DELAY_SECONDS,
     ARCHIVE_SAVE_MARGIN_SECONDS,
     ARRIVAL_MISSING_UPDATES,
+    BACKFILL_DAYS,
     BACKUP_KEEP_HOURS,
     CONF_ARRIVAL_HOLD_MINUTES,
     CONF_HALF_LIFE_DAYS,
@@ -93,7 +94,11 @@ from .const import (
     TARGET_MODE_ENTITY,
 )
 from .forecast import WeatherForecast
-from .history import async_load_neighbor_statistics, async_load_zone_history
+from .history import (
+    async_load_neighbor_statistics,
+    async_load_statistics_rows,
+    async_load_zone_history,
+)
 from .inputs import (
     INVALID_STATES,
     ZoneInputs,
@@ -458,13 +463,18 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             )
         elif self.history_merged < HISTORY_MERGE_VERSION:
             # one-off merge of the recorder history after an upgrade (fills the setpoint
-            # column of old data) or an input change
+            # column of old data) or an input change; a pending statistics back-fill
+            # (after the v0.5 upgrade) runs inside it
             self.config_entry.async_create_background_task(
                 self.hass,
                 self.async_retrain(
                     rebuild_outdoor=rebuild_outdoor, backfill_neighbors=backfill_neighbors
                 ),
                 f"{DOMAIN}_history_merge",
+            )
+        elif self.backfill_end_ts is not None:
+            self.config_entry.async_create_background_task(
+                self.hass, self.async_backfill_statistics(), f"{DOMAIN}_backfill"
             )
 
     def _outdoor_changed(self, stored_inputs: Any) -> bool:
@@ -982,17 +992,23 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         replace: bool = False,
         rebuild_outdoor: bool = False,
         backfill_neighbors: bool = False,
+        backfill: bool = False,
     ) -> int:
         """Merge the recorder history into the model data (or replace the data with it).
 
         The history wins where it has data; older stored data (beyond the recorder
         retention) is kept unless ``replace``. After an input change, ``rebuild_outdoor``
         keeps the outdoor value of the older data only at night and ``backfill_neighbors``
-        fills its neighbour column from the long-term statistics. The one-off history merge
-        flag is set even when the recorder returns nothing. Returns the number of samples
-        loaded.
+        fills its neighbour column from the long-term statistics. With ``backfill`` (the
+        first setup, the retrain service) or a pending back-fill (after the v0.5 upgrade)
+        the archive is back-filled from the long-term statistics before the fit
+        (:meth:`async_backfill_statistics`); an input change alone does not re-import.
+        The one-off history merge flag is set even when the recorder returns nothing.
+        Returns the number of samples loaded.
         """
+        backfill = backfill or bootstrap
         async with self._retrain_lock:
+            imported = 0
             try:
                 samples = await async_load_zone_history(
                     self.hass, self.inputs, self.history_days, self.max_age
@@ -1013,8 +1029,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                         await self._async_rebuild_old_data(
                             history_start, rebuild_outdoor, backfill_neighbors
                         )
+                if backfill or self.backfill_end_ts is not None:
+                    imported = (await self._async_backfill())["rows"]
                 await self._async_flush_samples()
-                await self._async_fit_if_due(dt_util.utcnow(), force=bool(samples))
+                await self._async_fit_if_due(dt_util.utcnow(), force=bool(samples or imported))
                 self.bootstrapped = True
                 self.history_merged = HISTORY_MERGE_VERSION
             finally:
@@ -1052,6 +1070,56 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 self.zone_name,
                 filled,
             )
+
+    async def async_backfill_statistics(self, days: float | None = None) -> dict[str, int]:
+        """Re-run the long-term statistics import (the ``backfill_statistics`` service;
+        also a pending back-fill after the v0.5 upgrade), then refit when hours came in.
+        ``days`` = only the last days (default: the whole archive window). Returns
+        ``{"rows": statistics hours imported, "new": hours the archive did not have}``."""
+        async with self._retrain_lock:
+            result = await self._async_backfill(days)
+            if result["rows"]:
+                await self._async_flush_samples()
+                await self._async_fit_if_due(dt_util.utcnow(), force=True)
+                await self._async_snapshot(force=True)
+        if result["rows"] and not self._unloading:
+            await self.async_request_refresh()
+        return result
+
+    async def _async_backfill(self, days: float | None = None) -> dict[str, int]:
+        """Hourly long-term statistics up to the current hour into the archive (spec §3.2,
+        §3.8 step 5); the caller holds ``self._retrain_lock``.
+
+        One query covers the window (``days``, default the whole archive window), and a
+        power or energy heat signal is scaled over the whole window even for a shorter
+        one, so every imported hour shares one scale. Statistics never replace an observed
+        or migrated hour (:meth:`ZoneModel.import_backfill`): importing again replaces only
+        earlier imports, never duplicates an hour. A full run clears the pending marker
+        ``backfill_end_ts``; without the recorder nothing runs and the marker stays.
+        """
+        if not isinstance(self.model, ZoneModel) or "recorder" not in self.hass.config.components:
+            return {"rows": 0, "new": 0}
+        end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        full = end - timedelta(days=BACKFILL_DAYS)
+        start = full if days is None else max(full, end - timedelta(days=float(days)))
+        rows = await async_load_statistics_rows(self.hass, self.inputs, start, end, full)
+        try:
+            added = await self._async_model_job(self.model.import_backfill, rows) if rows else 0
+        except MODEL_ERRORS:
+            _LOGGER.warning("Statistics back-fill of %s failed", self.zone_name, exc_info=True)
+            return {"rows": 0, "new": 0}
+        if rows:
+            self._dirty = True
+        if days is None:
+            self.backfill_end_ts = None
+            self._dirty = True
+        _LOGGER.info(
+            "Statistics back-fill of %s: %d hours imported, %d new",
+            self.zone_name,
+            len(rows),
+            added,
+        )
+        return {"rows": len(rows), "new": added}
 
     async def async_reset(self) -> None:
         """Forget everything learnt (learning restarts from live samples)."""

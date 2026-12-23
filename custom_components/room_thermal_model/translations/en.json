@@ -159,7 +159,7 @@
   "services": {
     "retrain": {
       "name": "Retrain",
-      "description": "Merge the recorder history into the stored data and refit the model of the selected zones (all zones without a target).",
+      "description": "Merge the recorder history and the long-term statistics into the stored data and refit the model of the selected zones (all zones without a target).",
       "fields": {
         "entity_id": {
           "name": "Entities",
@@ -172,6 +172,24 @@
         "replace": {
           "name": "Replace",
           "description": "Discard the stored data and rebuild the model from the recorder history only. Off (default): the recorder history is merged into the stored data (the recorder wins where it has data), so data older than the recorder retention is kept."
+        }
+      }
+    },
+    "backfill_statistics": {
+      "name": "Back-fill statistics",
+      "description": "Re-import the hourly long-term statistics of the recorder (kept for years) into the hourly archive of the selected zones (all zones without a target), then refit. Observed hours are never overwritten; hours already imported are replaced, never duplicated. Run it after changing the outdoor or neighbour sensors to rebuild those columns of older data.",
+      "fields": {
+        "days": {
+          "name": "Days",
+          "description": "Only the last days (default: the whole archive window, 730 days)."
+        },
+        "entity_id": {
+          "name": "Entities",
+          "description": "Any entity of the zone (its thermostat, an input sensor or one of its sensors). Leave empty for all zones."
+        },
+        "config_entry_id": {
+          "name": "Zone",
+          "description": "Config entry of the zone. Leave empty for all zones."
         }
       }
     },
