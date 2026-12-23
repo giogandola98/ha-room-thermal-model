@@ -17,6 +17,11 @@ jobs:
       - uses: astral-sh/ruff-action@v3
         with:
           args: "format --check --diff"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Translation keys and placeholders
+        run: python scripts/check_translations.py
 
   test:
     runs-on: ubuntu-latest
