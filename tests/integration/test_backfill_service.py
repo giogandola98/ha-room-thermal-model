@@ -32,6 +32,7 @@ from custom_components.room_thermal_model.const import (
 from custom_components.room_thermal_model.rtm_core.archive import HourlyArchive
 from custom_components.room_thermal_model.rtm_core.model import ZoneModel
 from custom_components.room_thermal_model.rtm_core.types import F_BACKFILL, F_LEGACY
+from custom_components.room_thermal_model.storage import decode_archive_doc
 
 from .conftest import EFFORT, OUTDOOR, ROOM, ZONE, make_entry, set_inputs, setup_entry
 
@@ -98,8 +99,8 @@ def recorder(hass: HomeAssistant):
 
 def stored_archive(hass_storage: dict[str, Any], entry_id: str) -> HourlyArchive:
     """The archive as written to the archive store (what survives a crash)."""
-    doc = hass_storage[f"{DOMAIN}.{entry_id}.archive"]
-    return HourlyArchive.from_dict(doc["data"]["archive"])
+    doc = decode_archive_doc(hass_storage[f"{DOMAIN}.{entry_id}.archive"]["data"])
+    return HourlyArchive.from_dict(doc["archive"])
 
 
 def archive_of(entry: MockConfigEntry) -> HourlyArchive:

@@ -16,8 +16,12 @@
     }
 
 * ``room_thermal_model.<entry_id>.archive`` — archive store **1.1**:
-  ``{"schema": 1, "archive": HourlyArchive.to_dict()}``, saved at most hourly (delayed)
-  and on stop;
+  ``{"schema": 1, "format": 2, "archive": base64(zlib(compact JSON of
+  HourlyArchive.to_dict()))}`` (two years ≈ 0.2 MB instead of ≈ 3 MB of JSON lists),
+  saved at most hourly (delayed) and on stop, atomically; encoded in the executor when
+  written and decoded in the executor when read. In memory (coordinator, migration) the
+  document is the decoded ``{"schema": 1, "archive": {...}}``; ``format`` absent = that
+  plain form (development builds);
 * ``room_thermal_model.<entry_id>.v1_backup`` — the untouched v0.5 document (store 1.x),
   written once by the upgrade.
 
@@ -34,7 +38,11 @@ anything is written; the caller fails the setup with a repair issue.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import logging
+import zlib
 from collections.abc import Callable
 from typing import Any
 
@@ -51,6 +59,7 @@ from .const import (
     STORAGE_MINOR_VERSION,
     STORAGE_VERSION,
 )
+from .rtm_core.archive import FORMAT_VERSION as ARCHIVE_ROWS_VERSION
 from .rtm_core.migrate import (
     MAIN_SCHEMA,
     UnsupportedStateError,
@@ -70,6 +79,8 @@ _LOGGER = logging.getLogger(__name__)
 
 STORAGE_SCHEMA = MAIN_SCHEMA
 ARCHIVE_SCHEMA = 1
+ARCHIVE_FORMAT = 2  # payload: base64(zlib(compact JSON)); 1 / absent = plain dict
+ARCHIVE_ZLIB_LEVEL = 1  # ~20 ms for two years on x86 (level 6: ~50 ms, 30 % smaller)
 
 type StoredData = dict[str, Any]
 
@@ -98,6 +109,57 @@ def empty_document() -> StoredData:
         "v1_backup_at": None,
         "backup_ok_hours": None,
     }
+
+
+class ArchiveFormatError(ValueError):
+    """The archive store payload cannot be decoded (corrupt)."""
+
+
+def encode_archive_doc(doc: StoredData) -> StoredData:
+    """The archive store document as written: the ``archive`` dict as base64 of the
+    zlib-compressed compact JSON (pure, CPU-bound: run in the executor)."""
+    archive = doc.get("archive")
+    if not isinstance(archive, dict):
+        return doc
+    raw = json.dumps(archive, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    payload = base64.b64encode(zlib.compress(raw, ARCHIVE_ZLIB_LEVEL)).decode("ascii")
+    return {**doc, "format": ARCHIVE_FORMAT, "archive": payload}
+
+
+def decode_archive_doc(doc: StoredData) -> StoredData:
+    """The in-memory archive document of a stored one (pure, CPU-bound: run in the
+    executor). A newer ``format`` or archive rows ``version`` raises ``_NewerArchive``
+    (the caller turns it into a downgrade error); anything undecodable raises
+    :class:`ArchiveFormatError`."""
+    fmt = doc.get("format", 1)
+    if not isinstance(fmt, int) or isinstance(fmt, bool):
+        raise ArchiveFormatError(f"format {fmt!r}")
+    if fmt > ARCHIVE_FORMAT:
+        raise _NewerArchive(f"archive format {fmt}")
+    archive = doc.get("archive")
+    if fmt == ARCHIVE_FORMAT:
+        if not isinstance(archive, str):
+            raise ArchiveFormatError("payload is not a string")
+        try:
+            archive = json.loads(zlib.decompress(base64.b64decode(archive, validate=True)))
+        except (binascii.Error, zlib.error, ValueError) as err:
+            raise ArchiveFormatError(str(err)) from err
+    if not isinstance(archive, dict):
+        raise ArchiveFormatError("no archive")
+    version = archive.get("version")
+    if (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version > ARCHIVE_ROWS_VERSION
+    ):
+        raise _NewerArchive(f"archive rows version {version}")
+    out = {k: v for k, v in doc.items() if k != "format"}
+    out["archive"] = archive
+    return out
+
+
+class _NewerArchive(Exception):
+    """The archive payload was written by a newer release."""
 
 
 class _Reader(Store[StoredData]):
@@ -135,6 +197,27 @@ class _Writer(Store[StoredData]):
         raise StorageNewerVersionError(self.key, "the writer does not load")
 
 
+class _ArchiveWriter(_Writer):
+    """Writes the archive store: serialised and compressed in the executor (never on the
+    event loop: two years of hours take tens of milliseconds), atomically."""
+
+    def __init__(self, hass: HomeAssistant, version: int, key: str, minor_version: int) -> None:
+        super().__init__(
+            hass,
+            version,
+            key,
+            minor_version=minor_version,
+            atomic_writes=True,
+            serialize_in_event_loop=False,
+        )
+
+    async def _async_write_data(self, data: dict) -> None:
+        if "data_func" in data:
+            data["data"] = data.pop("data_func")()
+        data["data"] = await self.hass.async_add_executor_job(encode_archive_doc, data["data"])
+        await super()._async_write_data(data)  # the small JSON: in the executor too
+
+
 def _check_model(key: str, data: Any) -> None:
     if not isinstance(data, dict):
         return
@@ -155,7 +238,7 @@ class RTMStorage:
         self.archive_key = f"{key}.archive"
         self.backup_key = f"{key}.v1_backup"
         self._store = _Writer(hass, STORAGE_VERSION, key, minor_version=STORAGE_MINOR_VERSION)
-        self._archive = _Writer(
+        self._archive = _ArchiveWriter(
             hass,
             ARCHIVE_STORAGE_VERSION,
             self.archive_key,
@@ -178,7 +261,15 @@ class RTMStorage:
         )
         if data is not None and major > ARCHIVE_STORAGE_VERSION:
             raise StorageNewerVersionError(self.archive_key, f"store version {major}")
-        return data
+        if not isinstance(data, dict):
+            return None
+        try:
+            return await self.hass.async_add_executor_job(decode_archive_doc, data)
+        except _NewerArchive as err:  # a downgrade: refuse, never overwrite
+            raise StorageNewerVersionError(self.archive_key, str(err)) from err
+        except ArchiveFormatError as err:
+            _LOGGER.warning("Dropping the corrupt archive store %s: %s", self.archive_key, err)
+            return None
 
     async def _async_upgrade_v1(self, minor: int, data: StoredData | None) -> StoredData | None:
         """Main store 1.x → 2.1, or no main store at all (``data`` ``None``) with a v1
@@ -248,7 +339,8 @@ class RTMStorage:
         document = empty_document()
         if isinstance(data, dict):
             document.update(data)
-        if not isinstance(archive, dict) or not isinstance(archive.get("archive"), dict):
+        if archive is not None and not isinstance(archive.get("archive"), dict):
+            _LOGGER.warning("Dropping the unreadable archive store %s", self.archive_key)
             archive = None
         return document, archive
 

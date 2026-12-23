@@ -40,6 +40,7 @@ from custom_components.room_thermal_model.const import (
     DOMAIN,
 )
 from custom_components.room_thermal_model.rtm_core.archive import HourlyArchive
+from custom_components.room_thermal_model.storage import decode_archive_doc
 
 from .conftest import ARRIVAL, SLUG, ZONE, climate_attrs
 
@@ -135,7 +136,8 @@ def _keys(entry: MockConfigEntry) -> tuple[str, str, str]:
 def _archive_ts(hass_storage: dict[str, Any], key: str) -> list[int]:
     doc = hass_storage[key]
     assert doc["version"] == 1 and doc["data"]["schema"] == 1
-    return [r.ts for r in HourlyArchive.from_dict(doc["data"]["archive"]).rows()]
+    data = decode_archive_doc(doc["data"])
+    return [r.ts for r in HourlyArchive.from_dict(data["archive"]).rows()]
 
 
 # -- every v0.5 fixture -----------------------------------------------------------
