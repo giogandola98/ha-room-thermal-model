@@ -105,9 +105,17 @@ def ineffective_mask(ring: FineRing) -> list[bool]:
     than its heated climbs). A stretch starting in the first 3 h of a run is marked only
     when the stretch 3 h later is weak too (a floor rises little while its slab warms).
     A room whose climbs are all slow (floor heating) is not affected; a ring holding only
-    climbs without heat cannot tell them apart (nothing marked). A room at full heat that
-    settles below its setpoint (an undersized emitter in hard frost) is marked too: no
-    bias, only less data."""
+    climbs without heat cannot tell them apart (nothing marked).
+
+    A room at full heat that settles below its setpoint (an undersized emitter in hard
+    frost) is marked too. On ``radiator_room(a=1.6, outdoor_mean=0, front_amp=8)``, 21
+    days, 42 % of the heating rows go and the fit stays within 1 % (a 1.587 vs 1.6,
+    b 0.1002 vs 0.1). Those rows are the ones nearest the steady state, so a bias is
+    possible where they carry what the rest lacks; it was not observed. The marks are
+    not restricted to flat or falling stretches, because a room without heat still
+    rises with the weather and its gains. Restricted to rises ≤ 0.2 K / 3 h,
+    ``radiator_room`` with 3 days of boiler off fits a 2.06 against 4.0 (unrestricted:
+    3.93), and ``trv_room`` with 2 × 2 days off fits a 2.10 against 3.0 (2.85)."""
     n = len(ring)
     mask = [False] * n
     ind = ring.indoor
