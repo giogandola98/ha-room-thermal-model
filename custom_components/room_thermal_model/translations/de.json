@@ -174,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Jetzt vorheizen"
+      },
+      "window_suspected": {
+        "name": "Fenster vermutet offen"
       }
     },
     "sensor": {
@@ -203,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Haltekosten"
+      },
+      "model_status": {
+        "name": "Modellstatus",
+        "state": {
+          "learning": "Lernt",
+          "provisional": "Vorläufig",
+          "ready": "Bereit",
+          "stale": "Veraltet",
+          "unreliable": "Unzuverlässig",
+          "no_temperature": "Keine Temperatur",
+          "no_outdoor": "Keine Außentemperatur",
+          "window_open": "Fenster offen"
+        }
+      },
+      "outdoor_used": {
+        "name": "Verwendete Außentemperatur"
       }
     }
   },
@@ -294,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone}: gespeicherte Daten einer neueren Version",
       "description": "Die gespeicherten Daten der Zone {zone} ({file}) wurden von einer neueren Heatcast-Version geschrieben, die diese Version nicht lesen kann. Die Zone wird nicht geladen und die Datei bleibt unverändert. Installiere die neuere Version erneut oder entferne die Zone und füge sie neu hinzu, um neu zu lernen."
+    },
+    "input_missing": {
+      "title": "{zone}: Eingang {entity} fehlt",
+      "description": "Die Zone {zone} verwendet {entity}, aber diese Entität existiert nicht mehr (gelöscht oder umbenannt). Die Zone arbeitet mit ihren übrigen Eingängen weiter. Konfiguriere die Zone neu und wähle die Entität (oder ihren neuen Namen) erneut; diese Meldung verschwindet von selbst, sobald die Entität wieder da ist."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone}: Heizung nie eingeschaltet gesehen",
+      "description": "In den letzten 14 Tagen ({days} kalte Tage unter 12 °C) war das Heizsignal der Zone {zone} nie aktiv, daher kann Heatcast nicht lernen, wie schnell sie aufheizt, und zeigt kein Vorheizen an. Prüfe das Heizsignal der Zone (Thermostat, Wärmequelle, Anforderungssensor): meist meldet der Thermostat nie Heizen oder die Wärmequellen-Entität ist nie an. Hat der Raum keine eigene Heizung, stelle den Heizkörpertyp auf unbeheizt. Diese Meldung verschwindet von selbst, sobald die Heizung eingeschaltet gesehen wird."
     }
   }
 }

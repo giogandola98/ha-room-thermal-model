@@ -26,6 +26,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import (
     CALLBACK_TYPE,
+    CoreState,
     Event,
     EventStateChangedData,
     HomeAssistant,
@@ -33,6 +34,7 @@ from homeassistant.core import (
     callback,
 )
 from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
     async_call_later,
@@ -41,6 +43,7 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
     async_track_utc_time_change,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -80,6 +83,8 @@ from .const import (
     DOMAIN,
     HISTORY_MERGE_VERSION,
     ISSUE_AFTER_HOURS,
+    ISSUE_HEAT_SIGNAL_NEVER_ON,
+    ISSUE_INPUT_MISSING,
     ISSUE_SETPOINT_BELOW_CURRENT,
     ISSUE_STORAGE_NEWER_VERSION,
     NIGHT_SUN_ELEVATION_DEG,
@@ -119,7 +124,10 @@ from .inputs import (
     climate_preset_temperature,
     climate_target,
     entity_celsius,
+    sensor_celsius,
+    weather_temperature,
 )
+from .repairs import async_update_heat_signal_issue, async_update_input_issues
 from .rtm_core import ZoneModel, create_model
 from .rtm_core.archive import HourlyArchive
 from .rtm_core.base import (
@@ -132,6 +140,7 @@ from .rtm_core.base import (
     ThermalModel,
     ThermalParameters,
 )
+from .rtm_core.evaluate import Status
 from .rtm_core.sun import elevation_deg
 from .storage import (
     ARCHIVE_SCHEMA,
@@ -175,6 +184,16 @@ class ZoneData:
     lead_quantile: float | None = None
     hold_cost: tuple[float, float] | None = None  # (K/h lost holding the target, duty)
     last_fit: datetime | None = None
+    # v1 (spec §3.6–3.7): the model status (one of rtm_core.evaluate.Status), why the
+    # parameters are limited, the inputs gone from the entity registry, the heat-signal
+    # check of the last 14 days, the outdoor sources and the window diagnostic
+    model_status: str = "learning"
+    status_reasons: tuple[str, ...] = ()
+    missing_inputs: tuple[str, ...] = ()
+    heat_signal: dict[str, Any] | None = None
+    outdoor_sensor_c: float | None = None
+    outdoor_weather_c: float | None = None
+    window_suspected: bool | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -326,6 +345,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._offsets_at: datetime | None = None
         self.lead_quantile: float = float(options.get(CONF_LEAD_QUANTILE, DEFAULT_LEAD_QUANTILE))
         self._below_since: datetime | None = None  # setpoint_below_current with arrival
+        # input_missing: inputs gone from the entity registry (checked once HA runs)
+        self.missing_inputs: tuple[str, ...] = ()
+        # heat_signal_never_on: checked once per hour (the archive changes hourly)
+        self._heat_check_hour: int | None = None
+        self.heat_signal: dict[str, Any] | None = None
         self.model_config = ModelConfig(
             step_minutes=float(SAMPLE_INTERVAL_MINUTES),
             half_life_days=float(options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)),
@@ -616,6 +640,24 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._unsub_stop = self.hass.bus.async_listen_once(
             EVENT_HOMEASSISTANT_STOP, self._async_handle_stop
         )
+        inputs = frozenset(self.inputs.all_entities)
+
+        @callback
+        def _is_input(data: er.EventEntityRegistryUpdatedData) -> bool:
+            return data["entity_id"] in inputs or data.get("old_entity_id") in inputs
+
+        # an input deleted or renamed in the entity registry: checked at once
+        self._unsubs.append(
+            self.hass.bus.async_listen(
+                er.EVENT_ENTITY_REGISTRY_UPDATED,
+                self._async_refresh_soon,
+                event_filter=_is_input,
+            )
+        )
+        if self.hass.state is not CoreState.running:
+            # input_missing is checked only once HA has started (inputs load in any
+            # order at startup): the first check right then
+            self._unsubs.append(async_at_started(self.hass, self._async_refresh_soon))
 
     @callback
     def _async_unsubscribe(self) -> None:
@@ -704,8 +746,33 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     # ------------------------------------------------------------------ samples
 
     @callback
+    def _async_refresh_soon(self, _event: Any = None) -> None:
+        """Check the inputs now (an input removed or renamed, HA started): the issues at
+        once, the entities at the next (debounced) refresh when the result changed."""
+        if self._unloading:
+            return
+        before = self.missing_inputs
+        self._async_update_input_issues()
+        if self.missing_inputs != before:
+            self.config_entry.async_create_background_task(
+                self.hass, self.async_request_refresh(), f"{DOMAIN}_input_refresh"
+            )
+
+    @callback
+    def _async_update_input_issues(self) -> None:
+        """input_missing: one issue per input gone (only once HA runs)."""
+        self.missing_inputs = self._missing_inputs()
+        if self.hass.state is CoreState.running:
+            async_update_input_issues(
+                self.hass, self.config_entry.entry_id, self.zone_name, self.missing_inputs
+            )
+
+    @callback
     def _async_handle_state_event(self, event: Event[EventStateChangedData]) -> None:
-        if event.data["new_state"] is None or self._unloading:
+        if self._unloading:
+            return
+        if event.data["new_state"] is None:
+            self._async_refresh_soon()  # an input removed: the input_missing check
             return
         entity_id = event.data["entity_id"]
         if entity_id in self._gap_entities:
@@ -815,6 +882,34 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self._below_since = None
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
+    def _missing_inputs(self) -> tuple[str, ...]:
+        """Inputs gone: no state and no entity registry entry (deleted or renamed).
+
+        An input with a registry entry but no state is not loaded (its integration starts
+        later, failed, or the entity is disabled): not reported. Nothing is checked
+        before HA has started (inputs load in any order then): the last result stays.
+        """
+        if self.hass.state is not CoreState.running:
+            return self.missing_inputs
+        registry = er.async_get(self.hass)
+        return tuple(
+            e
+            for e in dict.fromkeys(self.inputs.all_entities)
+            if self.hass.states.get(e) is None and registry.async_get(e) is None
+        )
+
+    def _outdoor_sensor_c(self) -> float | None:
+        sensor = self.inputs.outdoor_sensor
+        return sensor_celsius(self.hass.states.get(sensor)) if sensor else None
+
+    def _outdoor_weather_c(self) -> float | None:
+        weather = self.inputs.weather
+        return (
+            weather_temperature(self.hass.states.get(weather), self.system_unit)
+            if weather
+            else None
+        )
+
     async def _async_get_forecast(self, now: datetime) -> list[ForecastPoint]:
         if self.forecast is None:
             return []
@@ -877,11 +972,20 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         )
         lead_quantile = self.lead_quantile
         unheated = self.inputs.unheated
+        hour = int(now.timestamp() // 3600)
+        # never for an unheated zone (no heat signal by design)
+        heat_check_due = not unheated and hour != self._heat_check_hour
 
         def predict() -> tuple[Any, ...]:
             """The model's predictions (CPU work: run in the executor, under the lock)."""
             parameters = self.model.parameters()
             quality = self.model.quality()
+            status_info = (
+                str(self.model.status(now)),
+                tuple(self.model.status_reasons()),
+                self.model.window_suspected(),
+                self.model.heat_signal_check(now) if heat_check_due else self.heat_signal,
+            )
             hold_cost = self.model.hold_cost(target_c, outdoor)
             estimate: PreheatEstimate | None = None
             coast_c: float | None = None
@@ -911,18 +1015,37 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                     # lead = the heat-up time before the arrival (v0.5 semantics: a
                     # start already past gives the full heat-up from now)
                     lead = None if start is None else minutes - start
-            return parameters, quality, hold_cost, estimate, coast_c, lead
+            return parameters, quality, hold_cost, estimate, coast_c, lead, status_info
 
         try:
-            parameters, quality, hold_cost, estimate, coast_c, lead = await self._async_model_job(
-                predict
-            )
+            (
+                parameters,
+                quality,
+                hold_cost,
+                estimate,
+                coast_c,
+                lead,
+                status_info,
+            ) = await self._async_model_job(predict)
         except MODEL_ERRORS as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="update_failed",
                 translation_placeholders={"zone": self.zone_name, "error": str(err)},
             ) from err
+        model_status, reasons, window_suspected, heat_signal = status_info
+        if heat_check_due:
+            self._heat_check_hour = hour
+            self.heat_signal = heat_signal
+        if indoor is None and model_status != Status.STALE:
+            # the room temperature is missing now (the model sees it a few samples later)
+            model_status = str(Status.NO_TEMPERATURE)
+        never_on = bool(heat_signal and heat_signal.get("never_on"))
+        if never_on:
+            reasons = (*reasons, ISSUE_HEAT_SIGNAL_NEVER_ON)
+        self._async_update_input_issues()
+        if self.missing_inputs:
+            reasons = (*reasons, ISSUE_INPUT_MISSING)
         if indoor is None:
             status = STATUS_NO_TEMPERATURE
         elif unheated:
@@ -1006,9 +1129,22 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             lead_quantile=self.lead_quantile,
             hold_cost=hold_cost,
             last_fit=self.last_fit,
+            model_status=model_status,
+            status_reasons=tuple(dict.fromkeys(reasons)),
+            missing_inputs=self.missing_inputs,
+            heat_signal=heat_signal,
+            outdoor_sensor_c=self._outdoor_sensor_c(),
+            outdoor_weather_c=self._outdoor_weather_c(),
+            window_suspected=window_suspected,
         )
         self._schedule_timers(data, now)
         self._update_setpoint_issue(status, now)
+        async_update_heat_signal_issue(
+            self.hass,
+            self.config_entry.entry_id,
+            self.zone_name,
+            heat_signal if not unheated else None,
+        )
         await self._async_snapshot(force=fitted)
         return data
 

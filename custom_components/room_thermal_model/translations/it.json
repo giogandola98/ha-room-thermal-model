@@ -174,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Preriscalda ora"
+      },
+      "window_suspected": {
+        "name": "Finestra sospetta"
       }
     },
     "sensor": {
@@ -203,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Costo di mantenimento"
+      },
+      "model_status": {
+        "name": "Stato del modello",
+        "state": {
+          "learning": "In apprendimento",
+          "provisional": "Provvisorio",
+          "ready": "Pronto",
+          "stale": "Dati vecchi",
+          "unreliable": "Non affidabile",
+          "no_temperature": "Nessuna temperatura",
+          "no_outdoor": "Nessuna temperatura esterna",
+          "window_open": "Finestra aperta"
+        }
+      },
+      "outdoor_used": {
+        "name": "Temperatura esterna usata"
       }
     }
   },
@@ -294,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone}: dati salvati da una versione più recente",
       "description": "I dati salvati della zona {zone} ({file}) sono stati scritti da una versione più recente di Heatcast, che questa versione non sa leggere. La zona non viene caricata e il file resta intatto. Reinstalla la versione più recente, oppure rimuovi e aggiungi di nuovo la zona per ricominciare l'apprendimento."
+    },
+    "input_missing": {
+      "title": "{zone}: manca l'ingresso {entity}",
+      "description": "La zona {zone} usa {entity}, ma questa entità non esiste più (è stata eliminata o rinominata). La zona continua a funzionare con gli altri ingressi. Riconfigura la zona e scegli di nuovo l'entità (o il suo nuovo nome); questo messaggio sparisce da solo quando l'entità torna."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone}: il riscaldamento non risulta mai acceso",
+      "description": "Negli ultimi 14 giorni ({days} giorni freddi sotto i 12 °C) il segnale di riscaldamento della zona {zone} non è mai stato acceso, quindi Heatcast non può imparare quanto velocemente si scalda e non mostra alcun preriscaldamento. Controlla il segnale di riscaldamento della zona (termostato, fonte di calore, sensore di richiesta): la causa abituale è un termostato che non segnala mai il riscaldamento o un'entità della fonte di calore mai accesa. Se la stanza non ha un riscaldamento proprio, imposta il tipo di emettitore su non riscaldata. Questo messaggio sparisce da solo quando il riscaldamento risulta acceso."
     }
   }
 }

@@ -174,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Preheat now"
+      },
+      "window_suspected": {
+        "name": "Window suspected"
       }
     },
     "sensor": {
@@ -203,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Hold cost"
+      },
+      "model_status": {
+        "name": "Model status",
+        "state": {
+          "learning": "Learning",
+          "provisional": "Provisional",
+          "ready": "Ready",
+          "stale": "Stale",
+          "unreliable": "Unreliable",
+          "no_temperature": "No temperature",
+          "no_outdoor": "No outdoor temperature",
+          "window_open": "Window open"
+        }
+      },
+      "outdoor_used": {
+        "name": "Outdoor temperature used"
       }
     }
   },
@@ -294,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone}: stored data is from a newer version",
       "description": "The stored data of zone {zone} ({file}) was written by a newer version of Heatcast, so this version cannot read it. The zone is not loaded and the file is left untouched. Install the newer version again, or remove and re-add the zone to start learning afresh."
+    },
+    "input_missing": {
+      "title": "{zone}: input {entity} is missing",
+      "description": "The zone {zone} uses {entity}, but this entity no longer exists (it was deleted or renamed). The zone keeps working with its other inputs. Reconfigure the zone and choose the entity again (or its new name); this message goes away by itself when the entity is back."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone}: the heating was never seen on",
+      "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn how fast it heats up and shows no preheat. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on."
     }
   }
 }

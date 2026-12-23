@@ -236,7 +236,10 @@ async def test_unheated_skips_the_heating_step(hass: HomeAssistant) -> None:
     assert coordinator.data.preheat is None and coordinator.data.preheat_minutes is None
     assert coordinator.data.indoor_c == 19.5
     assert coordinator.current_sample().effort == 0.0
-    assert hass.states.get(f"sensor.{SLUG}_preheat_minutes").attributes["reason"] == "unheated"
+    # an unheated zone has no preheat entity (spec §3.7, Task 5.4); the reason is on the status
+    assert hass.states.get(f"sensor.{SLUG}_preheat_minutes") is None
+    status = hass.states.get(f"sensor.{SLUG}_model_status")
+    assert status is not None and status.attributes["preheat_reason"] == "unheated"
 
 
 async def test_heated_zone_without_climate_needs_a_heat_signal(hass: HomeAssistant) -> None:

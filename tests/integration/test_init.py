@@ -68,12 +68,15 @@ async def test_entity_ids_without_arrival(hass: HomeAssistant, fake_model: None)
     entry = await setup_entry(hass, make_entry(hass))
     registry = er.async_get(hass)
     entities = er.async_entries_for_config_entry(registry, entry.entry_id)
-    assert {e.entity_id for e in entities} == {f"sensor.{SLUG}_{k}" for k in BASE_SENSORS}
+    # v1 (Task 5.4) adds the status and two diagnostics (disabled by default)
+    assert {e.entity_id for e in entities} == {
+        f"sensor.{SLUG}_{k}" for k in (*BASE_SENSORS, "model_status", "outdoor_used")
+    } | {f"binary_sensor.{SLUG}_window_suspected"}
     for entity in entities:
         key = entity.entity_id.split(".", 1)[1].removeprefix(f"{SLUG}_")
         assert entity.unique_id == f"{entry.entry_id}_{key}"
         assert entity.translation_key == key
-    diag = {"time_constant", "heating_rate", "dead_time"}
+    diag = {"time_constant", "heating_rate", "dead_time", "outdoor_used", "window_suspected"}
     for entity in entities:
         is_diag = entity.unique_id.removeprefix(f"{entry.entry_id}_") in diag
         assert (entity.entity_category is not None) == is_diag

@@ -1,17 +1,25 @@
-"""Binary sensor platform: preheat now (only with an arrival sensor)."""
+"""Binary sensor platform: preheat now (only with an arrival sensor), window suspected."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.components.binary_sensor import ENTITY_ID_FORMAT, BinarySensorEntity
+from homeassistant.components.binary_sensor import (
+    DOMAIN as BINARY_SENSOR_DOMAIN,
+)
+from homeassistant.components.binary_sensor import (
+    ENTITY_ID_FORMAT,
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+)
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .const import KEY_PREHEAT_NOW
+from .const import KEY_PREHEAT_NOW, KEY_WINDOW_SUSPECTED
 from .coordinator import RTMConfigEntry, RTMCoordinator
-from .entity import RTMEntity
+from .entity import RTMEntity, async_drop_unheated_entities
 
 PARALLEL_UPDATES = 0
 
@@ -21,10 +29,15 @@ async def async_setup_entry(
     entry: RTMConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up binary sensors."""
+    """Set up binary sensors (none for an unheated zone: it never pre-heats)."""
     coordinator = entry.runtime_data
+    if coordinator.inputs.unheated:
+        async_drop_unheated_entities(hass, entry, BINARY_SENSOR_DOMAIN)
+        return
+    entities: list[BinarySensorEntity] = [WindowSuspectedBinarySensor(coordinator)]
     if coordinator.inputs.arrival_sensor:
-        async_add_entities([PreheatNowBinarySensor(coordinator)])
+        entities.insert(0, PreheatNowBinarySensor(coordinator))
+    async_add_entities(entities)
 
 
 class PreheatNowBinarySensor(RTMEntity, BinarySensorEntity):
@@ -66,3 +79,21 @@ class PreheatNowBinarySensor(RTMEntity, BinarySensorEntity):
             "lead_minutes": round(zone.lead_minutes) if zone.lead_minutes is not None else None,
             "lead_quantile": zone.lead_quantile,
         }
+
+
+class WindowSuspectedBinarySensor(RTMEntity, BinarySensorEntity):
+    """Diagnostic: the model suspects an open window (a fall the heat balance does not
+    explain) in the newest hour at its last fit; unknown before the first fit."""
+
+    _attr_device_class = BinarySensorDeviceClass.WINDOW
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: RTMCoordinator) -> None:
+        """Initialize the binary sensor."""
+        super().__init__(coordinator, KEY_WINDOW_SUSPECTED, ENTITY_ID_FORMAT)
+
+    @property
+    def is_on(self) -> bool | None:
+        zone = self.zone
+        return zone.window_suspected if zone else None

@@ -174,6 +174,9 @@
     "binary_sensor": {
       "preheat_now": {
         "name": "Préchauffer maintenant"
+      },
+      "window_suspected": {
+        "name": "Fenêtre suspectée"
       }
     },
     "sensor": {
@@ -203,6 +206,22 @@
       },
       "hold_cost": {
         "name": "Coût de maintien"
+      },
+      "model_status": {
+        "name": "État du modèle",
+        "state": {
+          "learning": "Apprentissage",
+          "provisional": "Provisoire",
+          "ready": "Prêt",
+          "stale": "Données anciennes",
+          "unreliable": "Peu fiable",
+          "no_temperature": "Pas de température",
+          "no_outdoor": "Pas de température extérieure",
+          "window_open": "Fenêtre ouverte"
+        }
+      },
+      "outdoor_used": {
+        "name": "Température extérieure utilisée"
       }
     }
   },
@@ -294,6 +313,14 @@
     "storage_newer_version": {
       "title": "{zone} : données enregistrées par une version plus récente",
       "description": "Les données enregistrées de la zone {zone} ({file}) ont été écrites par une version plus récente de Heatcast, que cette version ne sait pas lire. La zone n'est pas chargée et le fichier reste intact. Réinstallez la version plus récente, ou supprimez puis ajoutez à nouveau la zone pour recommencer l'apprentissage."
+    },
+    "input_missing": {
+      "title": "{zone} : l'entrée {entity} est absente",
+      "description": "La zone {zone} utilise {entity}, mais cette entité n'existe plus (supprimée ou renommée). La zone continue de fonctionner avec ses autres entrées. Reconfigurez la zone et choisissez de nouveau l'entité (ou son nouveau nom) ; ce message disparaît de lui-même quand l'entité revient."
+    },
+    "heat_signal_never_on": {
+      "title": "{zone} : le chauffage n'a jamais été vu allumé",
+      "description": "Au cours des 14 derniers jours ({days} jours froids sous 12 °C), le signal de chauffage de la zone {zone} n'a jamais été actif : Heatcast ne peut pas apprendre à quelle vitesse elle chauffe et n'affiche aucun préchauffage. Vérifiez le signal de chauffage de la zone (thermostat, source de chaleur, capteur de demande) : un thermostat qui ne signale jamais le chauffage, ou une entité de source de chaleur jamais active, en est la cause habituelle. Si la pièce n'a pas de chauffage propre, réglez son type d'émetteur sur non chauffée. Ce message disparaît de lui-même dès que le chauffage est vu allumé."
     }
   }
 }

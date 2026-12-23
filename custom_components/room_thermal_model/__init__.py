@@ -18,7 +18,6 @@ from homeassistant.core import (
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.json import ExtendedJSONEncoder
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
@@ -37,7 +36,6 @@ from .const import (
     DEFAULT_MAX_PREHEAT_MINUTES,
     DOMAIN,
     EMITTER_FLOOR,
-    ISSUE_STORAGE_NEWER_VERSION,
     SERVICE_BACKFILL_STATISTICS,
     SERVICE_EXPORT_DIAGNOSTICS,
     SERVICE_RESET,
@@ -45,6 +43,7 @@ from .const import (
 )
 from .coordinator import RTMConfigEntry, RTMCoordinator
 from .diagnostics import async_get_config_entry_diagnostics
+from .repairs import async_delete_zone_issues
 from .storage import RTMStorage
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
@@ -231,5 +230,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool
 
 async def async_remove_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> None:
     """Delete the stores of the zone (main, archive, v1 backup) when it is removed."""
-    ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_STORAGE_NEWER_VERSION}_{entry.entry_id}")
+    async_delete_zone_issues(hass, entry.entry_id)
     await RTMStorage(hass, entry.entry_id).async_remove()

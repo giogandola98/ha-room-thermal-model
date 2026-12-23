@@ -137,12 +137,24 @@ KEY_HEATING_RATE: Final = "heating_rate"
 KEY_DEAD_TIME: Final = "dead_time"
 KEY_ARRIVAL_TEMPERATURE: Final = "arrival_temperature"
 KEY_HOLD_COST: Final = "hold_cost"
+# v1 (spec §3.7): the status automations gate on, and two diagnostics (disabled by default)
+KEY_MODEL_STATUS: Final = "model_status"
+KEY_OUTDOOR_USED: Final = "outdoor_used"
+KEY_WINDOW_SUSPECTED: Final = "window_suspected"
+# an unheated zone only coasts (spec §3.7): these and nothing else
+UNHEATED_KEYS: Final = frozenset(
+    {KEY_ARRIVAL_TEMPERATURE, KEY_TIME_CONSTANT, KEY_MODEL_STATUS, KEY_MODEL_MATURITY}
+)
 
 # Repairs: target_mode climate + arrival sensor whose setpoint stays below the room
 ISSUE_SETPOINT_BELOW_CURRENT: Final = "setpoint_below_current"
 ISSUE_AFTER_HOURS: Final = 24
 # Repairs: a store written by a newer release (downgrade): setup fails, nothing written
 ISSUE_STORAGE_NEWER_VERSION: Final = "storage_newer_version"
+# Repairs: an input entity gone from the entity registry (deleted or renamed), one per input
+ISSUE_INPUT_MISSING: Final = "input_missing"
+# Repairs: heat signal never on for 14 days in the heating season (Review Focus 2)
+ISSUE_HEAT_SIGNAL_NEVER_ON: Final = "heat_signal_never_on"
 
 # Option ranges
 TARGET_TEMPERATURE_MIN: Final = 5.0

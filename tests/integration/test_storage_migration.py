@@ -161,7 +161,13 @@ async def test_a_v05_store_upgrades_in_place(
     registry = er.async_get(hass)
     own = er.async_entries_for_config_entry(registry, entry.entry_id)
     expected = {f"{p}.{SLUG}_{k}" for p, keys in V05_ENTITIES.items() for k in keys}
-    assert {e.entity_id for e in own} == expected
+    # every v0.5 entity is kept; v1 only adds the status and two diagnostics (Task 5.4)
+    v1_added = {
+        f"sensor.{SLUG}_model_status",
+        f"sensor.{SLUG}_outdoor_used",
+        f"binary_sensor.{SLUG}_window_suspected",
+    }
+    assert {e.entity_id for e in own} == expected | v1_added
     for e in own:
         key = e.entity_id.split(".", 1)[1].removeprefix(f"{SLUG}_")
         assert e.unique_id == f"{entry.entry_id}_{key}"
