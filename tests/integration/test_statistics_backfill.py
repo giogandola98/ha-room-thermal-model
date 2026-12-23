@@ -193,3 +193,39 @@ async def test_the_power_scale_comes_from_the_scale_window(hass: HomeAssistant, 
     hass.states.async_set(EFFORT, "50", {"unit_of_measurement": "%"})
     await async_load_statistics_rows(hass, inputs(effort_sensor=EFFORT), start, end, T0)
     assert len(recorder["calls"]) == n + 1
+
+
+async def test_the_rows_are_built_off_the_event_loop(hass: HomeAssistant, recorder) -> None:
+    """Review fix round 1 (I1): 730 days of rows took ~125 ms on the loop; the row
+    building (hour values, effort scale, HourRow loop) runs in the executor."""
+    import threading
+
+    from custom_components.room_thermal_model import history
+
+    power = "sensor.burner_power"
+    recorder["stats"][power] = series(lambda h: 100.0 * (h % 10))
+    hass.states.async_set(power, "0", {"unit_of_measurement": "W"})
+    threads: list[str] = []
+
+    def spy(real):
+        def wrapper(*args, **kwargs):
+            threads.append(threading.current_thread().name)
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    with (
+        patch.object(history, "_hour_values", spy(history._hour_values)),
+        patch.object(history, "_raw_effort", spy(history._raw_effort)),
+        patch.object(history, "_effort_by_hour", spy(history._effort_by_hour)),
+    ):
+        rows = await async_load_statistics_rows(
+            hass,
+            inputs(heat_source=power),
+            T0 + timedelta(hours=24),
+            T0 + timedelta(hours=HOURS),
+            T0,
+        )
+    assert rows
+    assert threads
+    assert threading.main_thread().name not in threads

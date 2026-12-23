@@ -406,28 +406,48 @@ async def async_load_statistics_rows(
     stats = await _async_statistics(
         hass, inputs, ids, start, end, {"mean", "state", "sum"}, "hourly", strict=True
     )
-    indoor = _hour_values(stats.get(indoor_id), "mean")
-    if not indoor:
+    if not stats.get(indoor_id):
         return []
-    outdoor = _hour_values(stats.get(inputs.outdoor_sensor or ""), "mean")
-    neighbors = [_hour_values(stats.get(e), "mean") for e in inputs.neighbor_sensors]
-    effort: dict[int, float] = {}
-    if effort_id:
-        percent = _unit_is_percent(hass, effort_id)
-        scale_rows = None
-        raw, from_sum = _raw_effort(stats.get(effort_id))
-        if (
-            raw
-            and scale_start is not None
-            and scale_start < start
-            and not _effort_is_percent(raw, percent, from_sum)
-        ):
-            types = {"sum"} if from_sum else {"mean"}
+    percent = _unit_is_percent(hass, effort_id) if effort_id else None
+    scale_rows = None
+    if effort_id and scale_start is not None and scale_start < start:
+        # deciding needs a pass over the effort rows: in the executor too
+        types = await hass.async_add_executor_job(_scale_types, stats.get(effort_id), percent)
+        if types is not None:
             scale = await _async_statistics(
                 hass, inputs, {effort_id}, scale_start, end, types, "effort scale", strict=True
             )
             scale_rows = scale.get(effort_id)
-        effort = _effort_by_hour(stats.get(effort_id), percent, scale_rows)
+    # building 730 days of rows takes ~0.1 s: never on the event loop
+    return await hass.async_add_executor_job(
+        _build_statistics_rows, stats, inputs, effort_id, percent, scale_rows
+    )
+
+
+def _scale_types(rows: list[Any] | None, percent: bool | None) -> set[str] | None:
+    """Statistic types to read for the scale of a power / energy effort sensor (``None``:
+    no scale needed: no data, or a percentage)."""
+    raw, from_sum = _raw_effort(rows)
+    if not raw or _effort_is_percent(raw, percent, from_sum):
+        return None
+    return {"sum"} if from_sum else {"mean"}
+
+
+def _build_statistics_rows(
+    stats: dict[str, list[Any]],
+    inputs: ZoneInputs,
+    effort_id: str | None,
+    percent: bool | None,
+    scale_rows: list[Any] | None,
+) -> list[HourRow]:
+    """The rows of :func:`async_load_statistics_rows` from the read statistics (pure,
+    CPU-bound: run in the executor)."""
+    indoor = _hour_values(stats.get(inputs.room_sensor or ""), "mean")
+    if not indoor:
+        return []
+    outdoor = _hour_values(stats.get(inputs.outdoor_sensor or ""), "mean")
+    neighbors = [_hour_values(stats.get(e), "mean") for e in inputs.neighbor_sensors]
+    effort = _effort_by_hour(stats.get(effort_id), percent, scale_rows) if effort_id else {}
     rows: list[HourRow] = []
     for ts in sorted(indoor):
         mean = indoor[ts]
