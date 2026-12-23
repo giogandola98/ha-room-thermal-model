@@ -106,6 +106,8 @@ class ZoneInputs:
     arrival_sensor: str | None = None
     neighbor_sensors: tuple[str, ...] = ()
     outdoor_mode: str = DEFAULT_OUTDOOR_MODE
+    heat_source_power: str | None = None  # numeric power sensor of the heat source
+    unheated: bool = False  # room without its own heat source (u ≡ 0)
 
     @classmethod
     def from_data(cls, data: Any) -> ZoneInputs:
@@ -136,6 +138,7 @@ class ZoneInputs:
                 self.room_sensor,
                 self.effort_sensor,
                 self.heat_source,
+                self.heat_source_power,
                 self.outdoor_sensor,
                 self.weather,
                 *self.neighbor_sensors,
