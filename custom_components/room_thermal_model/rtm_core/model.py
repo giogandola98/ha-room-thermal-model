@@ -925,7 +925,7 @@ class ZoneModel(ThermalModel):
         step = ring.step_minutes
         u_ring = self._col(ring, "effort")
 
-        def predict(up: HeatUp) -> tuple[float, str | None] | None:
+        def predict(up: HeatUp) -> tuple[float, str | None, float] | None:
             if up.k0 + up.actual_min / step + TOP_LOOKAHEAD_ROWS >= len(ring):
                 return None  # still climbing at the ring end: logged at a later fit
             ts = ring.ts(up.k0)
@@ -939,7 +939,7 @@ class ZoneModel(ThermalModel):
             inp = Inputs(lambda _m, o=o: o, ring.neighbor[up.k0], None, q0, None, h or None)
             cap = self.config.preheat_cap_minutes
             m = time_to_target(p, None, up.t0_c, inp, Plan(0.0), "frozen", up.target_c, cap)
-            return None if m is None or m <= 0 else (m, "frozen")
+            return None if m is None or m <= 0 else (m, "frozen", o)
 
         self.log.merge(heatup_episodes(ring, predict, since_ts=since))
 

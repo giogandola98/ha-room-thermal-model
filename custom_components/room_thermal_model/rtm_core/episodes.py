@@ -357,12 +357,15 @@ def detect_heatups(ring: FineRing) -> list[HeatUp]:
 
 def heatup_episodes(
     ring: FineRing,
-    predict: Callable[[HeatUp], tuple[float, str | None] | None],
+    predict: Callable[[HeatUp], tuple[float, str | None] | tuple[float, str | None, float] | None],
     since_ts: float | None = None,
 ) -> list[Episode]:
     """Episode-log entries of the heat-ups in ``ring`` (:func:`detect_heatups`).
 
-    ``predict(heat_up)`` returns ``(minutes, scenario)``: the model's prediction for it,
+    ``predict(heat_up)`` returns ``(minutes, scenario)`` or ``(minutes, scenario,
+    outdoor_c)`` (the outdoor the prediction used: logged as ``out_c``, so that the log
+    holds what the prediction saw, e.g. the weather or the seasonal profile; default the
+    ring's outdoor sensor at the start): the model's prediction for it,
     which the caller makes with parameters fitted on data before the heat-up started
     (spec §3.6), or ``None`` when it has none (the heat-up is skipped). Heat-ups that
     started before ``since_ts`` are skipped (already logged). ``duty`` = mean reported
@@ -386,7 +389,7 @@ def heatup_episodes(
                 float(pred[0]),
                 up.t0_c,
                 up.target_c,
-                ring.outdoor[up.k0],
+                pred[2] if len(pred) > 2 else ring.outdoor[up.k0],  # type: ignore[misc]
                 pred[1],
                 sum(eff) / len(eff) if eff else None,
             )

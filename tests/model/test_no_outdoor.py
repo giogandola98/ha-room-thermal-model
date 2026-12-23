@@ -237,3 +237,21 @@ def test_the_day_levels_use_the_shared_window_residual(monkeypatch):
     m.load_history(run.samples, replace=True)
     m.fit(run.samples[-1].ts)
     assert calls
+
+
+def test_the_episode_log_records_the_outdoor_the_prediction_used():
+    """Phase 3 review M7: an episode's ``out_c`` is the outdoor its prediction was made
+    with (here the seasonal profile), not the raw sensor column (empty here)."""
+    run = _run()
+    m = ZoneModel(ModelConfig())
+    end = run.samples[-1].ts
+    cut = end - timedelta(days=5)
+    m.load_history([x for x in run.samples if x.ts < cut], replace=True)
+    m.fit(cut)
+    for x in run.samples:
+        if x.ts >= cut:
+            m.add_sample(x)
+    m.fit(end)
+    eps = [e for e in m.log.entries if not e.legacy]
+    assert eps
+    assert all(e.out_c is not None for e in eps), [e.out_c for e in eps]
