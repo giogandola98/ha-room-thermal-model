@@ -45,8 +45,9 @@ anything: it only exposes sensors.
 - Home Assistant 2026.1 or newer.
 - The `recorder` integration (for the history import and the long-term statistics
   back-fill).
-- At least one `climate` entity. An outdoor temperature source (sensor and/or weather
-  entity) is strongly recommended.
+- A room temperature sensor or a `climate` entity per zone (and, for a heated zone
+  without a climate, a heat-source entity). An outdoor temperature source (sensor and/or
+  weather entity) is strongly recommended.
 
 ## Installation
 
@@ -107,26 +108,52 @@ learns afresh from the recorder history).
 ## Configuration
 
 One config entry per zone. Settings → Devices & services → Add integration →
-**Heatcast**.
+**Heatcast**. The flow has three short steps; everything else is in the options.
+**Reconfigure** runs the same steps with the current values and never deletes the stored
+data (after an input or emitter change only the parameters are learnt again).
+
+**1. Room**
 
 | Input | Required | Notes |
 |---|---|---|
 | Zone name | yes | used for entity ids |
-| Climate entity | yes | `current_temperature`, `hvac_action`, target `temperature`, HVAC mode |
-| Room temperature sensor | no | overrides the climate's temperature (e.g. a sensor away from the radiator) |
-| Heating effort sensor (%) | no | valve opening / heating demand 0–100 %; otherwise `hvac_action` is used (heating = 100 %, idle/off = 0 %); if the climate has no `hvac_action`, "mode on and target > current" |
-| Heat source | no | on while the boiler / heat pump really produces heat (binary sensor, switch, or a numeric sensor such as the burner power: > 0 = on). Recommended with a central boiler: thermostats often report `heating` while the boiler is idle. Heating counts only while it is on |
-| Outdoor temperature sensor | no | current value and history |
-| Weather entity | no | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
-| Outdoor temperature source | no | `sensor` (default: the sensor, the weather as fallback), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high in the afternoon (never too low), which makes the room look far better insulated than it is: use `min` or `weather` then. After a change, the data older than the recorder history (10 days by default) is kept, but keeps its outdoor value only at night (sun below −3°), when a sun-warmed sensor and the weather agree |
-| Neighbouring room sensors | no | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
-| Arrival sensor | no | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward)); enables preheat start / preheat now |
+| Room temperature sensor | one of the two | the room temperature (e.g. a sensor away from the radiator); two zones cannot share one |
+| Climate entity | one of the two | `current_temperature`, `hvac_action`, target `temperature`, HVAC mode; the room temperature when no sensor is set; two zones cannot share one |
+| Emitter type | yes (default radiator) | `radiator`, `convector` (or fan coil), `floor` or `unheated`. It sets the emitter-lag search range and the default longest preheat (360 min, 720 for `floor`); a wrong choice still fits, more slowly. `unheated` = a room without its own heat source: no heating step, no preheat (status `unheated`), only the coast and arrival temperature |
+
+**2. Heating signal** (skipped for `unheated`). The form shows the signal it detected on
+the thermostat: `climate_action` (`hvac_action`), `climate_fallback` (no `hvac_action`:
+heating while mode on and target > current + 0.2 K), `vtherm_power` (Versatile Thermostat
+power percentage, falling back to `hvac_action`) or `none` (no thermostat: the heat
+source is the signal). The choice is made once per zone, when the climate is first
+available.
+
+| Input | Required | Notes |
+|---|---|---|
+| Climate entity | pre-filled | as in step 1; without it a heat source is required |
+| Heat source | no | on while the boiler / heat pump really produces heat (binary sensor, switch, or a numeric sensor such as the burner power: > 0 = on). Recommended with a central boiler: thermostats often report `heating` while the boiler is idle. Heating counts only while it is on. Without a climate it is the heat signal itself |
+| Heating demand sensor (%) | no | valve opening / heating demand 0–100 %; the climate when it is unavailable |
+| Heat source power sensor | no | power (or supply temperature) of a modulating source: heat = the climate's demand × power / its running 95th percentile. Its learnt scale is kept across restarts |
+
+**3. Surroundings** (all optional)
+
+| Input | Notes |
+|---|---|
+| Outdoor temperature sensor | current value and history |
+| Weather entity | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
+| Outdoor temperature source | `auto` (default for new zones; for now it reads like `sensor`, the calibration of the weather against the sensor follows), `sensor` (the sensor, the weather as fallback; zones set up before 0.6 keep it), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high in the afternoon (never too low), which makes the room look far better insulated than it is: use `min` or `weather` then. After a change, the data older than the recorder history (10 days by default) is kept, but keeps its outdoor value only at night (sun below −3°), when a sun-warmed sensor and the weather agree |
+| Neighbouring room sensors | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). The form lists the room sensors of your other zones. See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
+| Window sensors, main window direction | stored for the open-window detection and the sun gain (used from a later release) |
+| Arrival sensor | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward), offered when present); enables preheat start / preheat now |
 
 Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
 climate preset temperature; or the value of a sensor), preheat preset (`comfort`), target
-sensor, data half-life (21 days),
-history window (30 days), update interval (5 min), hold after the arrival time (30 min),
-maximum sensor age (360 min), preheat quantile (0.8), longest preheat (360 min, 60–2880).
+sensor, preheat quantile (0.8), house scenario (`auto`, `together`, `alone`; used by the
+house model of a later release), longest preheat (60–2880 min; left at its default it
+follows the emitter type: 360 min, 720 for floor heating), archive retention (730 days,
+90–730), data half-life (21 days), history window (30 days), update interval (5 min),
+hold after the arrival time (30 min), maximum sensor age (360 min). Options the form does
+not show are kept.
 
 **Target modes and setback schedules.** "Follow the climate's target" uses the setpoint
 the climate has *right now*. With a schedule that lowers the setpoint while nobody is
@@ -353,11 +380,12 @@ selection follows Bacher & Madsen (2011).
 
 - **Beta.** 0.6.0 replaces the model and the storage of 0.5. Keep the backup (see
   [Upgrade from 0.5](#upgrade-from-05)) until you are happy with it.
-- **Inputs.** A `climate` entity is still required. Rooms without a thermostat and
-  heat-source adapters for floor heating arrive with 1.0.
-- **Emitters.** The emitter lag is searched on the radiator grid (`τ_h` up to 60 min,
-  dead time up to 20 min). Floor heating is not configurable yet; its slab lag of hours
-  needs the emitter type that arrives with 1.0.
+- **Unheated rooms.** An `unheated` zone never predicts a preheat; its learnt
+  parameters (and so its arrival temperature) need the neighbour coupling of a later
+  release, because without heating contrast the fit is not reliable.
+- **Emitters.** The emitter lag is searched on the grid of the emitter type (radiator:
+  `τ_h` up to 60 min, dead time up to 20 min; floor: `τ_h` up to 6 h, dead time up to
+  3 h).
 - **Back-fill.** The long-term statistics exist only for sensors with a state class (a
   room temperature sensor, not a climate entity), and hold hourly means only: imported
   hours have estimated hour boundaries, weigh half when the next hour is missing, and

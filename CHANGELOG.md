@@ -12,6 +12,25 @@ what is migrated and how to go back.
 
 ### Added
 
+- **Three-step config flow** (room → heating signal → surroundings) with an **emitter
+  type** (radiator, convector, floor, unheated). The **climate entity is optional**: a
+  zone needs a room sensor or a climate, and a heated zone without a climate uses its
+  heat source as the signal. An `unheated` zone skips the heating step and never
+  predicts a preheat (status `unheated`). Two zones may not share a room sensor or a
+  thermostat. Reconfigure runs the same steps and keeps the stored data.
+- **Heat-signal adapters** in use: Versatile Thermostat power percentages, a heating
+  demand sensor, a heat-source power sensor (scaled by its running 95th percentile,
+  kept across restarts), a heat source alone. The adapter is chosen once per zone, when
+  the climate is first available, and the history import uses the same one.
+- New inputs: heat source power sensor, window sensors, main window direction (the last
+  two stored for later releases). New options: house scenario, archive retention
+  (90–730 days). The outdoor mode `auto` is the default for new zones (for now it reads
+  like `sensor`); existing zones keep theirs.
+- Floor heating: the floor emitter-lag grid and a longest preheat of 720 min by default.
+  Left at its default, the longest preheat follows the emitter type.
+- `scripts/check_translations.py` (run in CI): identical keys and placeholders in
+  `strings.json` and the en/it/fr/de translations.
+
 - **Adaptive sensor staleness and partial neighbour mean**: the indoor and neighbour
   sensors count as current for 3 × their own reporting interval (bounded by the maximum
   sensor age); the neighbour mean uses the neighbours that are current, each corrected
@@ -51,5 +70,5 @@ what is migrated and how to go back.
 
 ### Known limitations
 
-- A `climate` entity is still required, floor heating is not configurable yet, and every
-  neighbour sensor must have a value; these come with 1.0.
+- An `unheated` zone has no heating contrast, so its parameters (and its arrival
+  temperature) wait for the neighbour coupling of a later release.
