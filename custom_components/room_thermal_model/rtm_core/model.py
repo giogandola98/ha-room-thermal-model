@@ -73,6 +73,7 @@ from .evaluate import (
     cooling_exposure,
     derive_status,
     empty_rolling,
+    heat_signal_check,
     maturity,
     rolling_origin,
     status_reasons,
@@ -130,6 +131,7 @@ DIURNAL_AMPS_K = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 DAY_LEVEL_ITERATIONS = 3
 NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this without outdoor
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
+WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit's ring
 
 
 # the seasonal outdoor profile: (T_c or None = measured outdoor, daily amplitude K,
@@ -789,6 +791,8 @@ class ZoneModel(ThermalModel):
         ring = self._ring.snapshot()  # samples keep arriving while the executor runs
         self._fit_ring, self._fit_cols = ring, {}
         self._flag_windows(ring)  # the fit's own copy: never the live ring or the archive
+        # the window_suspected diagnostic: a suspected opening in the newest hour
+        self._window_suspected = any(ring.window[-WINDOW_RECENT_ROWS:]) if len(ring) else None
         self._data_end_at_fit = ring.end_ts
         if ring.start_ts is None or not len(ring):
             self._summary = {"status": "insufficient_data", "rows": 0}
@@ -1012,6 +1016,23 @@ class ZoneModel(ThermalModel):
         return float(vals.mean()) if vals.size else None
 
     # -- status and quality ---------------------------------------------------------------
+    def status_reasons(self) -> tuple[str, ...]:
+        """Why the parameters are limited (:func:`rtm_core.evaluate.status_reasons`)."""
+        return status_reasons(self._params)
+
+    def heat_signal_check(self, now: datetime | None = None) -> dict[str, Any] | None:
+        """The heat signal over the last 14 days of ring and archive
+        (:func:`rtm_core.evaluate.heat_signal_check`); None without data."""
+        ref = ts_of(now) if now is not None else self._last_sample_ts
+        if ref is None:
+            return None
+        return heat_signal_check(self._ring, self.archive.columns(), ref)
+
+    def window_suspected(self) -> bool | None:
+        """A suspected window opening in the newest hour at the last fit (the fit's
+        heuristic, :func:`rtm_core.features.window_drop_mask`); None before a fit."""
+        return getattr(self, "_window_suspected", None)
+
     def status(self, now: datetime | None = None) -> Status:
         """The zone's status (spec §3.6, :func:`rtm_core.evaluate.derive_status`); ``now``
         defaults to the newest sample."""
@@ -1150,6 +1171,7 @@ class ZoneModel(ThermalModel):
             dead_time_minutes=float(p.d_min),
             reliable=p.reliable,
             neighbor_weight=k_n / loss if loss > 0 else 0.0,
+            emitter_lag_minutes=float(p.tau_h_min),
         )
 
     def zone_params(self) -> ZoneParams | None:

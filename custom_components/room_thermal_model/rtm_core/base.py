@@ -108,6 +108,8 @@ class ThermalParameters:
     reliable: bool = True  # False: implausible fit (no preheat, parameters not shown)
     # share of the losses going to the neighbouring rooms instead of outdoors (0..1)
     neighbor_weight: float = 0.0
+    # emitter lag (time constant of the emitter, minutes); None = not modelled
+    emitter_lag_minutes: float | None = None
 
     @property
     def time_constant_hours(self) -> float:
@@ -320,6 +322,26 @@ class ThermalModel(ABC):
     @abstractmethod
     def quality(self) -> QualityReport:
         """Return the quality / maturity report."""
+
+    def status(self, now: datetime | None = None) -> str:
+        """The zone's status, one of :class:`rtm_core.evaluate.Status` (spec §3.6).
+        Default for models without the v1 evidence: ``learning`` without reliable
+        parameters, else ``provisional``."""
+        p = self.parameters()
+        return "learning" if p is None or not p.reliable else "provisional"
+
+    def status_reasons(self) -> tuple[str, ...]:
+        """Why the parameters are limited (e.g. ``no_heating_contrast``); default none."""
+        return ()
+
+    def heat_signal_check(self, now: datetime | None = None) -> dict[str, Any] | None:
+        """The heat signal over the last 14 days (``never_on`` among the keys); None when
+        the model keeps no such data."""
+        return None
+
+    def window_suspected(self) -> bool | None:
+        """A suspected window opening now; None when unknown."""
+        return None
 
     @abstractmethod
     def reset(self) -> None:

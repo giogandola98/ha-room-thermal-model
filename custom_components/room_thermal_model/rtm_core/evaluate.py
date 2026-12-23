@@ -592,3 +592,88 @@ def derive_status(
     if heatups < READY_MIN_HEATUPS or not better:
         return Status.PROVISIONAL
     return Status.READY
+
+
+# ----- heat signal never on (spec §3.7 repairs, Review Focus 2) ---------------------------
+HEAT_SIGNAL_DAYS = 14
+HEAT_SIGNAL_COLD_C = 12.0  # a day colder than this (daily mean outdoor) is a heating day
+HEAT_SIGNAL_MIN_COLD_DAYS = 12  # of the 14: covered cold days needed (one or two missing)
+HEAT_SIGNAL_DAY_MIN_HOURS = 12.0  # a day counts with at least this many hours of effort
+HEAT_SIGNAL_ON = 0.01  # an effort above this is "on"
+
+
+def heat_signal_check(
+    ring: Grid,
+    archive_cols: Mapping[str, np.ndarray],
+    now_ts: float,
+    days: int = HEAT_SIGNAL_DAYS,
+    cold_c: float = HEAT_SIGNAL_COLD_C,
+) -> dict[str, Any]:
+    """Whether the heat signal stayed off through the last ``days`` days of the heating
+    season (spec §3.7: the repair "heat signal never on for 14 days").
+
+    The fine ring gives its own rows; the archive gives the hours before the ring start
+    (the roll-up copies ring hours into the archive: inside the ring the ring wins). A
+    day (UTC, counted back from ``now_ts``) is a *cold day* when it has at least
+    ``HEAT_SIGNAL_DAY_MIN_HOURS`` hours with a known effort and its mean outdoor is below
+    ``cold_c``. ``never_on``: at least ``HEAT_SIGNAL_MIN_COLD_DAYS`` cold days and no effort
+    above ``HEAT_SIGNAL_ON`` anywhere in the window. A summer (warm days), a short or
+    patchy history, an unknown effort or a single heating spell never give ``never_on``.
+    """
+    start = now_ts - days * 86400.0
+    ts_l: list[np.ndarray] = []
+    u_l: list[np.ndarray] = []
+    out_l: list[np.ndarray] = []
+    w_l: list[np.ndarray] = []
+    ring_start = ring.start_ts if ring.start_ts is not None and len(ring) else None
+    a_ts = archive_cols.get("ts")
+    if a_ts is not None and len(a_ts):
+        ts = np.asarray(a_ts, dtype=float)
+        sel = (ts >= start) & (ts < now_ts)
+        if ring_start is not None:
+            sel &= ts < ring_start
+        if sel.any():
+
+            def col(name: str) -> np.ndarray:
+                c = archive_cols.get(name)
+                return np.full(len(ts), np.nan) if c is None else np.asarray(c, dtype=float)
+
+            o_s, o_w = col("out_sensor")[sel], col("out_weather")[sel]
+            ts_l.append(ts[sel])
+            u_l.append(col("u_mean")[sel])
+            out_l.append(np.where(np.isfinite(o_s), o_s, o_w))
+            w_l.append(np.ones(int(sel.sum())))
+    if ring_start is not None:
+        n = len(ring)
+        ts = ring_start + np.arange(n) * ring.step_s
+        sel = (ts >= start) & (ts < now_ts)
+        if sel.any():
+            u = np.array([np.nan if v is None else v for v in ring.effort], dtype=float)
+            o = np.array([np.nan if v is None else v for v in ring.outdoor], dtype=float)
+            ts_l.append(ts[sel])
+            u_l.append(u[sel])
+            out_l.append(o[sel])
+            w_l.append(np.full(int(sel.sum()), ring.step_minutes / 60.0))
+    if not ts_l:
+        return {"cold_days": 0, "covered_days": 0, "max_effort": None, "never_on": False}
+    ts_a, u_a, out_a, w_a = (np.concatenate(x) for x in (ts_l, u_l, out_l, w_l))
+    day = np.floor((ts_a - start) / 86400.0).astype(int)
+    known = np.isfinite(u_a)
+    covered = cold = 0
+    for d in range(days):
+        m = day == d
+        hours = float(w_a[m & known].sum())
+        if hours < HEAT_SIGNAL_DAY_MIN_HOURS:
+            continue
+        covered += 1
+        mo = m & np.isfinite(out_a)
+        if mo.any() and float(np.average(out_a[mo], weights=w_a[mo])) < cold_c:
+            cold += 1
+    max_u = float(u_a[known].max()) if known.any() else None
+    never_on = cold >= HEAT_SIGNAL_MIN_COLD_DAYS and max_u is not None and max_u <= HEAT_SIGNAL_ON
+    return {
+        "cold_days": cold,
+        "covered_days": covered,
+        "max_effort": max_u,
+        "never_on": bool(never_on),
+    }
