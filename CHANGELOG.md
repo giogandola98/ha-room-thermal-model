@@ -28,7 +28,7 @@ what is migrated and how to go back.
 ### Changed
 
 - The fit is an integral heat balance over 1-hour windows solved by non-negative least
-  squares (numpy, milliseconds instead of seconds), with forward selection of the
+  squares (numpy; under a second, in the background), with forward selection of the
   neighbour and cold-weather terms, plausibility checks and at most 20 % parameter change
   per day once the model is ready.
 - Predictions come from one forward simulation (preheat minutes, coast, preheat start);

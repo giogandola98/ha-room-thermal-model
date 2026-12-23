@@ -100,6 +100,10 @@ The zone then restarts from its state at the upgrade. Upgrading to 0.6 again lat
 merges the archive that is still there, prefers the backup when 0.5 had started the zone
 afresh, and keeps every archived hour.
 
+Once the backup has been deleted (after the 30 days above) there is nothing left for 0.5
+to read: to downgrade then, remove the zone, install 0.5 and add the zone again (it
+learns afresh from the recorder history).
+
 ## Configuration
 
 One config entry per zone. Settings → Devices & services → Add integration →
@@ -278,7 +282,7 @@ has no effect). The emitter
 lag (`τ_h`, `d`) is chosen on a small grid by the 3-hour forecast error on the fine
 record; a longer lag must win by 2 %. The neighbour exchange and the optional terms are
 kept only when they lower the cross-validated forecast error by at least 3 %. The fit
-takes milliseconds and runs every hour in the background.
+takes under a second and runs every hour in the background.
 
 **Stability and plausibility.** Parameters are published only when they are plausible
 (full heating settles 3–80 K above the surroundings; total loss rate between 1/500 and 1
