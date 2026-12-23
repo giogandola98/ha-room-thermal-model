@@ -195,7 +195,7 @@
     },
     "reset": {
       "name": "Zurücksetzen",
-      "description": "Vergisst alles, was die ausgewählten Zonen gelernt haben (alle Zonen ohne Ziel).",
+      "description": "Vergisst alles, was die ausgewählten Zonen gelernt haben (alle Zonen ohne Ziel). Auch das Stundenarchiv wird gelöscht; das Nachladen der Langzeitstatistiken läuft beim nächsten Start erneut (oder „Statistiken nachladen“ ausführen).",
       "fields": {
         "entity_id": {
           "name": "Entitäten",

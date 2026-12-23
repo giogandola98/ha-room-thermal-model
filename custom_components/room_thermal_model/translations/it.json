@@ -195,7 +195,7 @@
     },
     "reset": {
       "name": "Azzera",
-      "description": "Dimentica tutto ciò che le zone selezionate hanno imparato (tutte le zone senza destinazione).",
+      "description": "Dimentica tutto ciò che le zone selezionate hanno imparato (tutte le zone senza destinazione). Anche l'archivio orario viene cancellato; il recupero delle statistiche a lungo termine viene ripetuto al prossimo avvio (oppure esegui \"Recupera statistiche\").",
       "fields": {
         "entity_id": {
           "name": "Entità",

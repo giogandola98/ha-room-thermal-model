@@ -195,7 +195,7 @@
     },
     "reset": {
       "name": "Réinitialiser",
-      "description": "Oublie tout ce que les zones sélectionnées ont appris (toutes les zones si aucune cible).",
+      "description": "Oublie tout ce que les zones sélectionnées ont appris (toutes les zones si aucune cible). L'archive horaire est aussi effacée ; le rattrapage des statistiques à long terme est relancé au prochain démarrage (ou lancez « Rattraper les statistiques »).",
       "fields": {
         "entity_id": {
           "name": "Entités",

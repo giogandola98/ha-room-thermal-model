@@ -195,7 +195,7 @@
     },
     "reset": {
       "name": "Reset",
-      "description": "Forget everything learnt by the selected zones (all zones without a target).",
+      "description": "Forget everything learnt by the selected zones (all zones without a target). The hourly archive goes too; the long-term statistics back-fill runs again at the next start (or call \"Back-fill statistics\").",
       "fields": {
         "entity_id": {
           "name": "Entities",

@@ -462,3 +462,24 @@ async def test_the_imported_hours_are_saved_before_the_marker_is_cleared(
     main = hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"]
     assert main["backfill_end_ts"] is None
     assert len(stored_archive(hass_storage, entry.entry_id)) >= 55 * 24
+
+
+async def test_reset_makes_the_back_fill_run_again(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Review M3: reset forgets the archive too; the back-fill is pending again and
+    runs at the next start."""
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    await hass.services.async_call(DOMAIN, "reset", {}, blocking=True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(archive_of(entry)) == 0
+    assert entry.runtime_data.backfill_end_ts is not None
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(archive_of(entry)) >= 55 * 24
+    assert entry.runtime_data.backfill_end_ts is None

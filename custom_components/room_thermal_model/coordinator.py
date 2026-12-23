@@ -1155,9 +1155,15 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         return {"rows": 0, "new": 0, "failed": True}
 
     async def async_reset(self) -> None:
-        """Forget everything learnt (learning restarts from live samples)."""
+        """Forget everything learnt (learning restarts from live samples). The archive
+        goes too, so the statistics back-fill is pending again: it runs at the next
+        start (or with the ``backfill_statistics`` service)."""
         self._pending.clear()
         await self._async_model_job(self.model.reset)
+        if isinstance(self.model, ZoneModel):
+            self.backfill_end_ts = (
+                dt_util.utcnow().replace(minute=0, second=0, microsecond=0).timestamp()
+            )
         self.last_fit = None
         self.last_fit_summary = None
         self._dirty = True

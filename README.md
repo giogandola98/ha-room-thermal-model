@@ -363,7 +363,9 @@ selection follows Bacher & Madsen (2011).
   `room_thermal_model.backfill_statistics`, which rebuilds them from the new sensors'
   statistics.
 - To relearn from scratch, call `room_thermal_model.retrain` with `replace: true`, or
-  `room_thermal_model.reset`.
+  `room_thermal_model.reset`. `reset` also forgets the hourly archive; the long-term
+  statistics back-fill then runs again at the next start (or call
+  `room_thermal_model.backfill_statistics`).
 - A diagnostics dump can be refit and scored offline with
   `python -I scripts/replay/replay_fit.py diag_zone.json`.
 
