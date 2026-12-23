@@ -345,7 +345,9 @@ def rolling_origin(
     """Rolling-origin evaluation of a fitted model (spec §3.6).
 
     The scored span of the ring (after ``ROLLING_MIN_TRAIN_DAYS``) is cut into up to
-    ``blocks`` weekly blocks, counted back from the newest data. For each block
+    ``blocks`` weekly blocks, counted back from the newest data. While the ring is
+    short the newest block is ``min(7 d, (span − 2 d)/2)``, so its training data (the
+    rest of the ring) grows with the ring instead of staying at the first 2 days. For each block
     ``fit(cols, ring_before)`` is called with the archive columns (``archive_cols``,
     ``"ts"`` = hour start) and the ring rows from before the block only; ``None`` or an
     unreliable fit skips the block. The returned parameters are scored on the block:
@@ -376,9 +378,11 @@ def rolling_origin(
     t_first = ring.start_ts + ROLLING_MIN_TRAIN_DAYS * _DAY_S
     t_end = ring.start_ts + n * step_s
     block_s = ROLLING_BLOCK_DAYS * _DAY_S
-    n_blocks = min(blocks, math.ceil((t_end - t_first) / block_s - 1e-9)) if t_end > t_first else 0
-    if n_blocks < 1:
+    if t_end <= t_first:
         return res
+    first_s = min(block_s, 0.5 * (t_end - t_first))  # the newest block
+    older = math.ceil((t_end - first_s - t_first) / block_s - 1e-9)
+    n_blocks = min(blocks, 1 + max(0, older))
     per_h = round(60.0 / ring.step_minutes)
     steps = ROLLING_HORIZON_STEPS
     ups = heatup_targets(ring)
@@ -388,8 +392,8 @@ def rolling_origin(
     pred: list[float] = []
     actual: list[float] = []
     for i in range(n_blocks):
-        hi = t_end - i * block_s
-        lo = max(t_first, t_end - (i + 1) * block_s)
+        hi = t_end if i == 0 else t_end - first_s - (i - 1) * block_s
+        lo = max(t_first, hi - (first_s if i == 0 else block_s))
         k_cut = math.ceil((lo - ring.start_ts) / step_s - 1e-9)
         k_hi = n if i == 0 else math.ceil((hi - ring.start_ts) / step_s - 1e-9)
         mask = ts_col + 3600.0 <= lo  # hours that ended before the block
