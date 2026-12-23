@@ -1296,7 +1296,9 @@ class ZoneModel(ThermalModel):
             goal = t_max - margin_k
         floor = floor_c if floor_c is not None and floor_c < start_c else None
         inp = self._inputs(p, out_fn, floor, now)
-        scen = effective_scenario(self.house, cap, self._scenarios(scenario))
+        # the simulation runs from now to the arrival (coast, then heat-up): that horizon
+        # must be validated for the companion node, not only the pre-heat cap
+        scen = effective_scenario(self.house, max(total, 0.0), self._scenarios(scenario))
         mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
         start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
         if start is None:

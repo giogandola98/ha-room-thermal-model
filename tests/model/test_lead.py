@@ -91,3 +91,26 @@ def test_effective_scenario_follows_horizons_ok():
     assert effective_scenario(house, 5 * 60, "alone") == "alone"  # → 6 h
     assert effective_scenario(house, 8 * 60, "together") == "frozen"  # → 12 h: not ok
     assert effective_scenario(house, 30 * 60, "together") == "frozen"  # beyond the grid
+
+
+@pytest.mark.parametrize(("hours", "expected"), [(2, "together"), (5, "together"), (20, "frozen")])
+def test_latest_start_validates_the_scenario_on_its_whole_horizon(
+    trained, monkeypatch, hours, expected
+):
+    """M11 (Task 3.4 fix round 1): the simulation runs from now to the arrival (coast
+    and heat-up), so that horizon picks the scenario, not the pre-heat cap."""
+    import rtm_core.model as model_mod
+
+    m = trained("radiator", 14)
+    m.house = HouseParams(1.0, 0.05, 0.1, 0.0, True, (3, 6))
+    now = _now(m)
+    seen = []
+    real = model_mod.sim_latest_start
+
+    def spy(p, house, start_c, inp, scen, *args):
+        seen.append(scen)
+        return real(p, house, start_c, inp, scen, *args)
+
+    monkeypatch.setattr(model_mod, "sim_latest_start", spy)
+    m.latest_start(now, 19.0, 21.0, now + timedelta(hours=hours), 5.0)
+    assert seen == [expected]
