@@ -17,14 +17,13 @@ from unittest.mock import patch
 import pytest
 import voluptuous as vol
 from freezegun.api import FrozenDateTimeFactory
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
-    async_fire_time_changed,
 )
 
 from custom_components.room_thermal_model.const import (
-    ARCHIVE_SAVE_DELAY_SECONDS,
     CONF_CLIMATE,
     CONF_OUTDOOR_SENSOR,
     CONF_ROOM_SENSOR,
@@ -497,7 +496,7 @@ async def test_saves_scheduled_after_the_back_fill_are_not_swallowed(
 ) -> None:
     """Re-review minor: the direct saves of the back-fill drop Store's pending delayed
     writes, so the "already scheduled" guards are reset: a change scheduled right after
-    is written when its delay expires."""
+    is written (here at HA's final write)."""
     freezer.move_to(NOW)
     set_inputs(hass, full=True)
     entry = await setup_entry(hass, make_entry(hass, full=True))
@@ -513,8 +512,9 @@ async def test_saves_scheduled_after_the_back_fill_are_not_swallowed(
     coordinator._store_extra["probe"] = 1  # a change after the back-fill
     coordinator._schedule_save(now)
     coordinator._schedule_archive_save(now)
-    freezer.tick(timedelta(seconds=ARCHIVE_SAVE_DELAY_SECONDS + 60))
-    async_fire_time_changed(hass)
+    # a pending delayed write is flushed on HA's final write (deterministic, unlike the
+    # loop timers under freezegun): only a write armed after the back-fill is pending
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
     await hass.async_block_till_done(wait_background_tasks=True)
     main = hass_storage[f"{DOMAIN}.{entry.entry_id}"]
     assert main["data"].get("probe") == 1
