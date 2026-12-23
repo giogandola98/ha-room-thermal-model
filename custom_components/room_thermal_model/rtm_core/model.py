@@ -99,7 +99,7 @@ STATE_VERSION = 5
 MODEL_NAME = "ib"  # integral balance
 SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3, 4, 5})
 RING_DAYS = 14.0  # fine ring (spec §3)
-ARCHIVE_DAYS = 730
+ARCHIVE_DAYS = 730  # the default of ModelConfig.archive_days
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
 PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
@@ -408,7 +408,7 @@ class ZoneModel(ThermalModel):
         except ValueError:  # ring start off the step grid (old stores): nothing to keep
             return
         self.archive.extend(rows)
-        self.archive.trim(ARCHIVE_DAYS)
+        self.archive.trim(self.config.archive_days)
 
     def roll_up(self) -> int:
         """Every complete UTC hour of the ring into the archive (the hourly timer of the
@@ -430,7 +430,7 @@ class ZoneModel(ThermalModel):
         the number of new archive hours. Hours inside the ring are never fitted from the
         archive (:meth:`_archive_cols`), and the roll-up replaces them."""
         added = self.archive.merge_backfill(rows)
-        self.archive.trim(ARCHIVE_DAYS)
+        self.archive.trim(self.config.archive_days)
         return added
 
     @staticmethod

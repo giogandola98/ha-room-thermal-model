@@ -35,6 +35,8 @@ class ModelConfig:
     # 360, 720 for floor heating; spec §3.3)
     emitter_type: str = "radiator"
     max_preheat_minutes: float | None = None
+    # retention of the hourly archive in days (option; spec §3: 730)
+    archive_days: float = 730.0
 
     @classmethod
     def from_mapping(cls, data: Any) -> ModelConfig:

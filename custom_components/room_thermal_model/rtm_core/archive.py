@@ -142,7 +142,7 @@ class HourlyArchive:
             arr.flags.writeable = False
         return out
 
-    def trim(self, max_days: int) -> None:
+    def trim(self, max_days: float) -> None:
         """Drop rows older than ``max_days`` relative to the newest row."""
         if not self._rows:
             return
