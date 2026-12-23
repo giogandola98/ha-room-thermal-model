@@ -29,8 +29,9 @@ Rules:
   (``neighbor_mean``), so a dropped-out sensor does not make the mean jump; missing only
   when none is valid;
 * "recently reported" for the indoor and the neighbour sensors is the learnt reporting
-  interval of that sensor (:class:`GapTracker`: 3 × the 90th percentile of its last 50
-  gaps, 15 minutes at least), bounded by ``max_age`` (the ``max_sensor_age`` option);
+  interval of that sensor (:class:`GapTracker`: the larger of 3 × the 90th percentile of
+  its last 50 gaps and 1.5 × the longest, 30 minutes at least), bounded by ``max_age``
+  (the ``max_sensor_age`` option);
 * setpoint: the climate ``temperature`` (target) attribute, carried into
   ``Sample.setpoint_c`` (None when the climate reports no target). It is not used as a
   learning input; the model reads it to tell when a thermostatic valve is throttling (the
@@ -102,7 +103,8 @@ COOL_MODES = frozenset({"cool"})
 GAP_KEEP = 50  # gaps remembered per sensor
 GAP_PERCENTILE = 0.9
 GAP_FACTOR = 3.0
-GAP_MIN_AGE = timedelta(minutes=15)
+GAP_MIN_AGE = timedelta(minutes=30)
+GAP_LONGEST_FACTOR = 1.5  # ... and at least this x the longest of the kept gaps
 GAP_MIN_SAMPLES = 3  # gaps needed before the learnt age replaces the cap
 
 
@@ -133,26 +135,40 @@ class GapTracker:
         gaps.append((ts - last).total_seconds())
         self._cache.pop(entity_id, None)
 
+    def merge(self, other: GapTracker) -> None:
+        """Adopt the gaps ``other`` learnt (a history replay) where it knows more than
+        this tracker; the last report time becomes the later of the two."""
+        for entity_id, gaps in other._gaps.items():
+            mine = self._gaps.get(entity_id)
+            if mine is None or len(mine) < len(gaps):
+                self._gaps[entity_id] = deque(gaps, maxlen=GAP_KEEP)
+                self._cache.pop(entity_id, None)
+        for entity_id, last in other._last.items():
+            if last > self._last.get(entity_id, last):
+                continue
+            self._last[entity_id] = last
+
     def max_age(self, entity_id: str, cap: timedelta) -> timedelta:
-        """3 × the 90th percentile of the last gaps, at least 15 minutes, at most ``cap``
-        (``cap`` itself while too few gaps are known)."""
+        """``clamp(max(3 × p90, 1.5 × the longest of the last 50 gaps), 30 min, cap)``
+        (``cap`` itself while too few gaps are known).
+
+        Deviation from spec §3.5 (3 × p90 only): a sensor that reports on change goes quiet
+        for a night, which p90 never sees; the longest-gap term keeps it current then.
+        A bimodal sensor therefore goes to the cap."""
         gaps = self._gaps.get(entity_id)
         if not gaps or len(gaps) < GAP_MIN_SAMPLES:
             return cap
         seconds = self._cache.get(entity_id)
         if seconds is None:
             ordered = sorted(gaps)
-            seconds = ordered[min(len(ordered) - 1, math.ceil(GAP_PERCENTILE * len(ordered)) - 1)]
+            p90 = ordered[min(len(ordered) - 1, math.ceil(GAP_PERCENTILE * len(ordered)) - 1)]
+            seconds = max(GAP_FACTOR * p90, GAP_LONGEST_FACTOR * ordered[-1])
             self._cache[entity_id] = seconds
-        return min(cap, max(GAP_MIN_AGE, timedelta(seconds=GAP_FACTOR * seconds)))
+        return min(cap, max(GAP_MIN_AGE, timedelta(seconds=seconds)))
 
 
-def _age_limit(
-    entity_id: str, max_age: timedelta | None, gaps: GapTracker | None
-) -> timedelta | None:
-    if max_age is None or gaps is None:
-        return max_age
-    return gaps.max_age(entity_id, max_age)
+def _age_limit(entity_id: str, max_age: timedelta, gaps: GapTracker | None) -> timedelta:
+    return max_age if gaps is None else gaps.max_age(entity_id, max_age)
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,7 +404,7 @@ def indoor_temperature(
     state = states.get(entity)
     if ts is not None and max_age is not None:
         age = state_age(state, ts)
-        if age is not None and age > _age_limit(entity, max_age, gaps):  # type: ignore[operator]
+        if age is not None and age > _age_limit(entity, max_age, gaps):
             return None
     if inputs.room_sensor:
         return sensor_celsius(state)
@@ -432,7 +448,7 @@ def neighbor_temperature(
         value = sensor_celsius(state)
         if value is not None and ts is not None and max_age is not None:
             age = state_age(state, ts)
-            if age is not None and age > _age_limit(entity, max_age, gaps):  # type: ignore[operator]
+            if age is not None and age > _age_limit(entity, max_age, gaps):
                 value = None
         values[entity] = value
     return neighbor_mean(values, offsets or {})

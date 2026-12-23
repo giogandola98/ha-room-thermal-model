@@ -239,5 +239,7 @@ def test_neighbor_points_use_the_valid_sensors_with_offsets() -> None:
         NB1: [{"start": 0.0, "mean": 20.0}, {"start": 3600.0, "mean": 21.0}],
         NB2: [{"start": 0.0, "mean": 18.0}, {"start": 3600.0, "mean": None}],
     }
-    # offsets from the one hour where both report: NB1 +1, NB2 -1; hour 1: 21 - 1
-    assert _neighbor_points(stats, (NB1, NB2)) == [(1800.0, 19.0), (5400.0, 20.0)]
+    # no offsets given: zeros (no window-derived offsets); with them, de-biased
+    assert _neighbor_points(stats, (NB1, NB2)) == [(1800.0, 19.0), (5400.0, 21.0)]
+    offsets = {NB1: 1.0, NB2: -1.0}
+    assert _neighbor_points(stats, (NB1, NB2), offsets) == [(1800.0, 19.0), (5400.0, 20.0)]

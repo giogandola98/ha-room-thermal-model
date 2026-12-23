@@ -670,24 +670,30 @@ def neighbor_mean(values: Mapping[str, float | None], offsets: Mapping[str, floa
     return sum(valid) / len(valid) if valid else None
 
 
+OFFSET_MIN_HOURS = 24  # common all-valid hours needed to (re)compute the offsets
+
+
 def neighbor_offsets(
-    series: Mapping[str, Mapping[int, float]], days: int = OFFSET_DAYS
+    series: Mapping[str, Mapping[int, float]],
+    days: int = OFFSET_DAYS,
+    previous: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
     """Offset of each neighbour: its mean minus the all-valid mean over the last ``days``.
 
     ``series`` maps each neighbour to ``{hour start (epoch s): temperature}``. Only the
     hours where every neighbour has a value count, within ``days`` of the newest such
-    hour; without such hours the offsets are 0 (no basis to de-bias).
+    hour. With fewer than ``OFFSET_MIN_HOURS`` of them there is no basis to re-estimate:
+    the ``previous`` offsets are kept for the neighbours that have one, 0 for the others.
     """
     if not series:
         return {}
+    kept = {k: float((previous or {}).get(k, 0.0)) for k in series}
     common = set.intersection(*(set(s) for s in series.values()))
-    if not common:
-        return dict.fromkeys(series, 0.0)
     hours = sorted(h for h in common if all(math.isfinite(s[h]) for s in series.values()))
-    if not hours:
-        return dict.fromkeys(series, 0.0)
-    hours = [h for h in hours if h > hours[-1] - days * 86400]
+    if hours:
+        hours = [h for h in hours if h > hours[-1] - days * 86400]
+    if len(hours) < OFFSET_MIN_HOURS:
+        return kept
     means = {k: sum(s[h] for h in hours) / len(hours) for k, s in series.items()}
     overall = sum(means.values()) / len(means)
     return {k: m - overall for k, m in means.items()}

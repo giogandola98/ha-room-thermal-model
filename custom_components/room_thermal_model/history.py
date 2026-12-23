@@ -184,9 +184,12 @@ def _load_chunked(
     end: datetime,
     max_age: timedelta | None = None,
     neighbor_offsets: dict[str, float] | None = None,
+    gaps: GapTracker | None = None,
 ) -> list[Sample]:
     """Query the recorder window by window and reduce each one (recorder executor)."""
     reducer = HistoryReducer(inputs, system_unit, max_age, neighbor_offsets)
+    if gaps is not None:
+        reducer.gaps = gaps  # a private tracker of the caller: merged on the event loop
     window = timedelta(days=HISTORY_CHUNK_DAYS)
     entity_ids = inputs.sample_entities
     chunk_start = start
@@ -203,8 +206,12 @@ async def async_load_zone_history(
     days: float,
     max_age: timedelta | None = None,
     neighbor_offsets: dict[str, float] | None = None,
+    gaps: GapTracker | None = None,
 ) -> list[Sample]:
-    """Load ``days`` of history as samples (empty when the recorder is unavailable)."""
+    """Load ``days`` of history as samples (empty when the recorder is unavailable).
+
+    ``gaps``: the live tracker; the reporting gaps learnt during the replay are merged
+    into it afterwards (the replay itself runs on a private tracker in the executor)."""
     if "recorder" not in hass.config.components:
         _LOGGER.debug("Recorder not loaded, skipping history bootstrap for %s", inputs.climate)
         return []
@@ -214,10 +221,14 @@ async def async_load_zone_history(
     end = dt_util.utcnow()
     start = end - timedelta(days=days)
     system_unit = hass.config.units.temperature_unit
+    replay = GapTracker() if gaps is not None else None
     try:
-        return await get_instance(hass).async_add_executor_job(
-            _load_chunked, hass, inputs, system_unit, start, end, max_age, neighbor_offsets
+        samples = await get_instance(hass).async_add_executor_job(
+            _load_chunked, hass, inputs, system_unit, start, end, max_age, neighbor_offsets, replay
         )
+        if gaps is not None and replay is not None:
+            gaps.merge(replay)
+        return samples
     except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
         _LOGGER.warning("Could not read history for %s: %s", inputs.climate, err)
         return []
@@ -236,13 +247,11 @@ def _hourly_neighbor_means(
     series: dict[str, dict[int, float]], offsets: dict[str, float] | None
 ) -> dict[int, float]:
     """``{hour start: neighbour mean}`` over the neighbours valid in that hour, de-biased
-    by their offsets (derived from ``series`` itself when ``offsets`` is ``None``): the
-    same ``neighbor_mean`` as the live sampling."""
-    if offsets is None:
-        offsets = neighbor_offsets(series)
+    by their offsets (``None``: zeros everywhere, as live before the offsets are known):
+    the same ``neighbor_mean`` as the live sampling."""
     out: dict[int, float] = {}
     for hour in {h for s in series.values() for h in s}:
-        mean = neighbor_mean({e: s.get(hour) for e, s in series.items()}, offsets)
+        mean = neighbor_mean({e: s.get(hour) for e, s in series.items()}, offsets or {})
         if mean is not None:
             out[hour] = mean
     return out
@@ -253,7 +262,8 @@ def _neighbor_points(
     entity_ids: tuple[str, ...],
     offsets: dict[str, float] | None = None,
 ) -> list[tuple[float, float]]:
-    """Hourly neighbour mean (partial, de-biased, see ``neighbor_mean``) at mid-hour."""
+    """Hourly neighbour mean (partial, de-biased, see ``neighbor_mean``) at mid-hour.
+    ``offsets=None`` means zeros everywhere."""
     means = _hourly_neighbor_means(_neighbor_series(stats, entity_ids), offsets)
     return sorted((h + 1800.0, m) for h, m in means.items())
 
@@ -310,7 +320,10 @@ async def _async_statistics(
 
 
 async def async_load_neighbor_offsets(
-    hass: HomeAssistant, inputs: ZoneInputs, end: datetime
+    hass: HomeAssistant,
+    inputs: ZoneInputs,
+    end: datetime,
+    previous: dict[str, float] | None = None,
 ) -> dict[str, float] | None:
     """Neighbour offsets (:func:`neighbor_offsets`) from the last 30 days of long-term
     statistics, ``None`` when they cannot be read or there are fewer than two neighbours.
@@ -328,7 +341,7 @@ async def async_load_neighbor_offsets(
     )
     if not stats:
         return None
-    return neighbor_offsets(_neighbor_series(stats, inputs.neighbor_sensors))
+    return neighbor_offsets(_neighbor_series(stats, inputs.neighbor_sensors), previous=previous)
 
 
 async def async_load_neighbor_statistics(
@@ -452,7 +465,7 @@ async def async_load_statistics_rows(
     * ``out_sensor`` = the outdoor sensor's mean; ``out_weather`` is ``None`` (weather
       entities have no statistics); ``nb_mean`` = the partial, offset-corrected mean over
       the neighbour sensors that have a value that hour (``neighbor_mean``, with the
-      stored ``neighbor_offsets`` or, without them, offsets of the window itself).
+      stored ``neighbor_offsets``; zeros when none are known yet).
     * ``u_mean`` / ``q_mean`` from the effort sensor (else the heat source): see
       :func:`_effort_by_hour`; ``None`` when neither has statistics. A power or energy
       sensor is scaled by its 95th percentile from ``scale_start`` to ``end`` when

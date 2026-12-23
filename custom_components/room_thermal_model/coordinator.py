@@ -538,7 +538,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             )
         ):
             return
-        offsets = await async_load_neighbor_offsets(self.hass, self.inputs, now)
+        offsets = await async_load_neighbor_offsets(
+            self.hass, self.inputs, now, self.neighbor_offsets
+        )
         if offsets is None:
             return
         self._offsets_at = now
@@ -632,7 +634,6 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         of successful operation; HA switched off does not count), counted in the main
         store."""
         await self._async_flush_samples()
-        await self._async_refresh_neighbor_offsets(timedelta(hours=24))
         try:
             await self._async_model_job(self.model.roll_up)
         except MODEL_ERRORS:
@@ -644,6 +645,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         await self._async_snapshot(force=True)
         if self._unloading:
             return
+        try:
+            await self._async_refresh_neighbor_offsets(timedelta(hours=24))
+        except Exception:  # noqa: BLE001 - never let the offsets stop the hourly job
+            _LOGGER.warning("Neighbour offsets of %s not refreshed", self.zone_name, exc_info=True)
         if self.backup_ok_hours is not None and self.backup_ok_hours >= BACKUP_KEEP_HOURS:
             await self.storage.async_remove_backup()
             _LOGGER.info("Removed the v1 backup of %s", self.zone_name)
@@ -1086,6 +1091,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                     self.history_days,
                     self.max_age,
                     self.neighbor_offsets or None,
+                    self.gaps,
                 )
                 _LOGGER.debug("History for %s: %d samples", self.zone_name, len(samples))
                 if samples:

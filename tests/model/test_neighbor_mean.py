@@ -63,3 +63,17 @@ def test_offsets_without_common_hours_are_zero() -> None:
     assert neighbor_offsets({"a": {0: 19.0}, "b": {3600: 21.0}}) == {"a": 0.0, "b": 0.0}
     assert neighbor_offsets({"a": {0: 19.0}}) == {"a": 0.0}
     assert neighbor_offsets({}) == {}
+
+
+def test_offsets_need_24_common_hours_else_keep_the_previous_ones() -> None:
+    short = {
+        "a": {h * 3600: 19.0 for h in range(23)},
+        "b": {h * 3600: 21.0 for h in range(23)},
+        "c": {h * 3600: 30.0 for h in range(23)},
+    }
+    previous = {"a": -0.5, "b": 0.5}
+    # 23 common hours: not enough; a and b keep theirs, the new neighbour c gets 0
+    assert neighbor_offsets(short, previous=previous) == {"a": -0.5, "b": 0.5, "c": 0.0}
+    assert neighbor_offsets(short) == {"a": 0.0, "b": 0.0, "c": 0.0}
+    enough = {k: {h * 3600: v for h in range(24)} for k, v in {"a": 19.0, "b": 21.0}.items()}
+    assert neighbor_offsets(enough, previous=previous) == {"a": -1.0, "b": 1.0}

@@ -332,7 +332,7 @@ def test_gap_tracker_uses_three_times_the_90th_percentile() -> None:
     fast = GapTracker()
     for i in range(12):
         fast.update("sensor.fast", T0 + timedelta(seconds=30 * i))
-    assert fast.max_age("sensor.fast", cap) == timedelta(minutes=15)
+    assert fast.max_age("sensor.fast", cap) == timedelta(minutes=30)
     slow = GapTracker()
     for i in range(12):
         slow.update("sensor.slow", T0 + timedelta(hours=5 * i))
@@ -410,3 +410,66 @@ def test_history_replay_learns_the_gaps_too() -> None:
     assert by_ts[T0 + timedelta(hours=7)].indoor_c == 19.5
     late = [s for s in samples if s.ts > T0 + timedelta(hours=8, minutes=1)]
     assert late and all(s.indoor_c is None for s in late)
+
+
+def test_on_change_sensor_with_a_long_quiet_night_is_not_stale() -> None:
+    """Bimodal reporting (49 gaps of 5 min, one of 8 h): 1.5 x the longest gap wins over
+    3 x p90, so the limit is the cap rather than 15 minutes."""
+    gaps = GapTracker()
+    cap = timedelta(minutes=360)
+    t = T0
+    gaps.update(ROOM, t)
+    for _ in range(49):
+        t += timedelta(minutes=5)
+        gaps.update(ROOM, t)
+    t += timedelta(hours=8)
+    gaps.update(ROOM, t)
+    assert gaps.max_age(ROOM, cap) == cap
+    # a milder case: the longest gap 2 h -> 1.5 x 120 = 180 min
+    mild = GapTracker()
+    t = T0
+    mild.update(ROOM, t)
+    for _ in range(20):
+        t += timedelta(minutes=5)
+        mild.update(ROOM, t)
+    t += timedelta(hours=2)
+    mild.update(ROOM, t)
+    assert mild.max_age(ROOM, cap) == timedelta(minutes=180)
+
+
+def test_gap_tracker_merge_keeps_the_richer_history() -> None:
+    live, replay = GapTracker(), GapTracker()
+    for i in range(10):
+        replay.update(ROOM, T0 + timedelta(hours=i))
+    live.update(ROOM, T0 + timedelta(hours=10))  # one report since the restart
+    live.merge(replay)
+    cap = timedelta(minutes=360)
+    assert live.max_age(ROOM, cap) == timedelta(minutes=180)
+    live.update(ROOM, T0 + timedelta(hours=11))  # continues after the replay
+    assert live.max_age(ROOM, cap) == timedelta(minutes=180)
+
+
+async def test_history_replay_hands_the_learnt_gaps_to_the_live_tracker(hass) -> None:
+    """After a restart an hourly sensor has no blind period: the replay's gaps are adopted."""
+    from unittest.mock import patch
+
+    from custom_components.room_thermal_model import history
+
+    room = ZoneInputs(climate=CLIMATE, room_sensor=ROOM)
+    rows = {
+        ROOM: [_reported(ROOM, "19.5", T0 + timedelta(hours=i)) for i in range(10)],
+        CLIMATE: [_climate_at(T0, current=19.0, action="idle")],
+    }
+
+    class Recorder:
+        async def async_add_executor_job(self, func, *args):
+            return func(*args)
+
+    hass.config.components.add("recorder")
+    live = GapTracker()
+    with (
+        patch("homeassistant.components.recorder.get_instance", return_value=Recorder()),
+        patch.object(history, "_fetch_states", return_value=rows),
+    ):
+        await history.async_load_zone_history(hass, room, 0.5, timedelta(minutes=360), gaps=live)
+    assert live.max_age(ROOM, timedelta(minutes=360)) == timedelta(minutes=180)
