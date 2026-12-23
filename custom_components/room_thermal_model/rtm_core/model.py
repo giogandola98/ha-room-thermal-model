@@ -55,6 +55,7 @@ from .emitter import (
     open_loop_sse,
     room_terms,
     search_lag,
+    window_sse,
 )
 from .episodes import (
     TOP_LOOKAHEAD_ROWS,
@@ -63,7 +64,7 @@ from .episodes import (
     detect_heatups,
     heatup_episodes,
 )
-from .estimate import fit_zone, limit_step, select_model
+from .estimate import C_MAX, fit_zone, limit_step, select_model
 from .evaluate import (
     Status,
     _empty_rolling,
@@ -105,6 +106,22 @@ NEIGHBOR_CURRENT_MAX_AGE_S = 3 * 3600.0
 PARAM_HISTORY = 24  # fits kept to predict a heat-up with the data before it
 HOUSE_HORIZONS_H = (3, 6, 12, 24)  # horizons the companion node is validated on
 P50, P80, P90 = 0.5, 0.8, 0.9
+# no outdoor sensor and no weather entity (spec §3.5 "Neither: seasonal constant; status
+# no_outdoor, wider band"): the outdoor temperature is a level the fit learns ...
+SEASONAL_MEAN_C = 10.0  # first guess: a mid-latitude northern climate ...
+SEASONAL_AMP_K = 8.0  # ... coldest around 20 January
+SEASONAL_COLDEST_DOY = 20.0
+SEASONAL_ITERATIONS = 8  # constant refits until c ≈ 0 (the constant carries the gains)
+SEASONAL_C_TOL = 0.01  # K/h
+# ... plus a daily cycle of the learnt amplitude, warmest at 15:00 UTC (the core has no
+# time zone: 1–2 h early in central Europe); without it the night cooling, faster than
+# the mean outdoor explains, doubles b on the synthetic rooms (0.235 vs 0.12)
+DIURNAL_PEAK_UTC_H = 15.0
+DIURNAL_AMPS_K = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+# ... and a level per UTC day (weather fronts), estimated from the windows' residuals;
+# a prediction carries the newest day's level
+DAY_LEVEL_ITERATIONS = 3
+NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this without outdoor
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
 
 
@@ -246,6 +263,9 @@ class ZoneModel(ThermalModel):
         self._heatups = 0
         self._was_ready = False
         self._outdoor_ref: float | None = None
+        self._seasonal_c: float | None = None
+        self._seasonal_amp = 0.0
+        self._seasonal_days: dict[int, float] = {}
         self._calibration = Calibration.from_log(self.log, 0.0)
 
     # -- data ingestion -------------------------------------------------------------------
@@ -449,11 +469,145 @@ class ZoneModel(ThermalModel):
         keep = cols["ts"] + 3600 <= before_ts
         return {k: np.asarray(v)[keep] for k, v in cols.items()}
 
+    @property
+    def seasonal_outdoor_c(self) -> float | None:
+        """The constant outdoor temperature of a zone with neither an outdoor sensor nor a
+        weather entity (``None`` when outdoor data exists)."""
+        return self._seasonal_c
+
+    @property
+    def seasonal_outdoor_amp(self) -> float:
+        """Daily amplitude (K) of the seasonal outdoor profile."""
+        return self._seasonal_amp
+
+    def _seasonal_at(
+        self,
+        ts: np.ndarray | float,
+        tc: float | None = None,
+        amp: float | None = None,
+        days: dict[int, float] | None = None,
+    ):
+        """The seasonal outdoor profile at epoch seconds ``ts``."""
+        tc = self._seasonal_c if tc is None else tc
+        amp = self._seasonal_amp if amp is None else amp
+        days = self._seasonal_days if days is None else days
+        assert tc is not None
+        t = np.asarray(ts, dtype=float)
+        h = (t / 3600.0) % 24.0
+        v = tc + amp * np.sin(2.0 * np.pi * (h - DIURNAL_PEAK_UTC_H + 6.0) / 24.0)
+        if days:
+            keys = np.array(sorted(days), dtype=float)
+            vals = np.array([days[int(k)] for k in keys], dtype=float)
+            i = np.searchsorted(keys, np.floor(t / 86400.0), "right") - 1
+            v = v + vals[np.clip(i, 0, len(keys) - 1)]
+        return v
+
+    def _ring_ts(self, ring: FineRing) -> np.ndarray:
+        return float(ring.start_ts or 0.0) + ring.step_s * np.arange(len(ring), dtype=float)
+
     @staticmethod
-    def _out(ring: FineRing) -> np.ndarray:
+    def _measured_out(ring: FineRing) -> np.ndarray:
         out = nan_array(ring.outdoor)
         wx = nan_array(ring.weather)
         return np.where(np.isfinite(out), out, wx)
+
+    def _out(self, ring: FineRing) -> np.ndarray:
+        """Outdoor per ring row: the sensor, else the weather; a ring without either in
+        seasonal-constant mode gets the constant."""
+        out = self._measured_out(ring)
+        if self._seasonal_c is not None and not np.isfinite(out).any():
+            return np.asarray(self._seasonal_at(self._ring_ts(ring)), dtype=float)
+        return out
+
+    def _seasonal_cols(self, cols: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Archive columns with the seasonal profile as the outdoor sensor (mid-hour)."""
+        if self._seasonal_c is None or not len(cols.get("ts", ())):
+            return cols
+        ts = np.asarray(cols["ts"], dtype=float) + 1800.0
+        return {**cols, "out_sensor": np.asarray(self._seasonal_at(ts), dtype=float)}
+
+    def _learn_seasonal(
+        self, ring: FineRing, quantum: float, now_ts: float
+    ) -> tuple[float, float, dict[int, float]]:
+        """The seasonal outdoor profile ``(T_c, amplitude, day levels)`` of a zone without
+        outdoor data.
+
+        With an outdoor profile known up to its level ``T_c`` the balance holds
+        ``b·T_c + c``: only the sum is identified. ``T_c`` is chosen so that ``c ≈ 0`` (it
+        then carries the internal gains too, as v0.5's ``use_outdoor=False`` fit did) and
+        ``c`` never hits its ±0.5 K/h clip: refits moving ``T_c`` by ``c / b``. The daily
+        amplitude is the one of :data:`DIURNAL_AMPS_K` with the lowest error of the ring
+        windows (:func:`rtm_core.emitter.window_sse`). Then a level per UTC day (weather
+        fronts): the windows' weighted mean residual of the day / ``b``, refitted
+        :data:`DAY_LEVEL_ITERATIONS` times. Without the daily cycle and the day levels the
+        unmeasured outdoor biases ``b`` (0.235 vs 0.12 on the synthetic room, seed 1).
+        All at the incumbent lag, else the emitter grid's middle. The first ``T_c`` is the
+        previous one, else a mid-latitude seasonal curve (it only sets where the iteration
+        starts)."""
+        tc0 = self._seasonal_c
+        if tc0 is None:
+            doy = (now_ts / 86400.0) % 365.25
+            tc0 = SEASONAL_MEAN_C - SEASONAL_AMP_K * math.cos(
+                2.0 * math.pi * (doy - SEASONAL_COLDEST_DOY) / 365.25
+            )
+        cands = lag_candidates(self.emitter)
+        tau, d = self._lag() or cands[len(cands) // 2]
+        q = self._q(ring, (tau, d))
+        prep = prepare_ring(ring)
+        ts = self._ring_ts(ring)
+        best: tuple[float, float, float] | None = None  # (rmse, tc, amp)
+        flat: dict[int, float] = {}
+        for amp in DIURNAL_AMPS_K:
+            tc = tc0
+            p = None
+            for _ in range(SEASONAL_ITERATIONS):
+                out = np.asarray(self._seasonal_at(ts, tc, amp, flat), dtype=float)
+                w = windows_from_ring(ring, q, out, None, None, prep=prep)
+                p = fit_zone(w, (), quantum=quantum, tau_h_min=tau, d_min=d)
+                if p.b_o <= 0 or p.reason in ("too_few_windows", "no_heating_contrast"):
+                    p = None
+                    break
+                tc += p.c / p.b_o
+                if abs(p.c) < SEASONAL_C_TOL:
+                    break
+            if p is None:
+                continue
+            out = np.asarray(self._seasonal_at(ts, tc, amp, flat), dtype=float)
+            w = windows_from_ring(ring, q, out, None, None, prep=prep)
+            sse, n = window_sse(p._replace(c=0.0), w)
+            if n > 0 and (best is None or math.sqrt(sse / n) < best[0]):
+                best = (math.sqrt(sse / n), tc, amp)
+        if best is None:
+            return float(tc0), 0.0, {}
+        _, tc, amp = best
+        if not DAY_LEVEL_ITERATIONS:
+            return float(tc), float(amp), {}
+        # a level per day: the windows' mean residual of the day / b (a level δ lowers
+        # ∫(T − T_out) by δ·hours, i.e. raises the predicted change by b·δ·hours)
+        days: dict[int, float] = {}
+        for _ in range(DAY_LEVEL_ITERATIONS):
+            out = np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)
+            w = windows_from_ring(ring, q, out, None, None, prep=prep)
+            p = fit_zone(w, (), quantum=quantum, tau_h_min=tau, d_min=d)
+            if p.b_o <= 0 or not len(w.y):
+                break
+            pred = p.a * w.Iq - p.b_o * w.Iout + p.c * w.hours
+            e = np.asarray(w.y, dtype=float) - pred
+            wt = np.asarray(w.w, dtype=float)
+            hrs = np.asarray(w.hours, dtype=float)
+            ok = np.isfinite(e) & np.isfinite(wt) & (wt > 0)
+            day = np.floor(np.asarray(w.ts, dtype=float) / 86400.0).astype(int)
+            new = dict(days)
+            for dd in np.unique(day[ok]):
+                sel = ok & (day == dd)
+                den = p.b_o * float((wt[sel] * hrs[sel] ** 2).sum())
+                if den > 0:
+                    num = float((wt[sel] * e[sel] * hrs[sel]).sum())
+                    new[int(dd)] = days.get(int(dd), 0.0) + num / den
+            mean = sum(new.values()) / len(new) if new else 0.0
+            tc += mean + p.c / p.b_o
+            days = {k: v - mean for k, v in new.items()}
+        return float(tc), float(amp), days
 
     def _pipeline(self, ring: FineRing, cols: dict[str, np.ndarray], quantum: float):
         """Window builders of ``ring`` + archive ``cols`` per lag (memoised)."""
@@ -515,9 +669,20 @@ class ZoneModel(ThermalModel):
         if ring.start_ts is None or not len(ring):
             self._summary = {"status": "insufficient_data", "rows": 0}
             return dict(self._summary)
-        self._log_heatups(ring)
         cols = self._archive_cols(ring.start_ts)
         quantum = estimate_quantum(ring)
+        no_outdoor = not np.isfinite(self._measured_out(ring)).any() and not any(
+            np.isfinite(np.asarray(cols.get(k, ()), dtype=float)).any()
+            for k in ("out_sensor", "out_weather")
+        )
+        if no_outdoor:
+            self._seasonal_c, self._seasonal_amp, self._seasonal_days = self._learn_seasonal(
+                ring, quantum, now_ts
+            )
+            cols = self._seasonal_cols(cols)
+        else:
+            self._seasonal_c, self._seasonal_amp, self._seasonal_days = None, 0.0, {}
+        self._log_heatups(ring)
         out, nb, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum)
         old = self._params
         lag = search_lag(
@@ -552,6 +717,13 @@ class ZoneModel(ThermalModel):
             old=self._last_good,
             incumbent_terms=None if old is None else old.terms,
         )
+        if self._seasonal_c is not None and new.b_o > 0 and abs(new.c) < C_MAX - 1e-9:
+            # the profile's level only trades with c (b·ΔT_c): the same model with c = 0;
+            # c at its clip is not a pure level offset, so it is left alone
+            self._seasonal_c += new.c / new.b_o
+            new = new._replace(c=0.0)
+            out = self._out(ring)
+            cols = self._seasonal_cols(cols)
         better_by = self._better_by(ring, out, nb, prep, new)
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready:  # the 20 %/day rule applies once the zone is ready
@@ -596,6 +768,11 @@ class ZoneModel(ThermalModel):
             "quantum_k": quantum,
             "better_by": round(better_by, 4),
             "measured_dead_time_min": measured_dead_time(ring),
+            "outdoor_mode": "seasonal_constant" if self._seasonal_c is not None else "measured",
+            "seasonal_outdoor_c": (
+                None if self._seasonal_c is None else round(self._seasonal_c, 3)
+            ),
+            "seasonal_outdoor_amp_k": self._seasonal_amp,
             "rolling": {
                 k: (round(v, 4) if isinstance(v, float) else v) for k, v in self._rolling.items()
             },
@@ -709,7 +886,10 @@ class ZoneModel(ThermalModel):
             and self._last_outdoor_ts is not None
             and ref - self._last_outdoor_ts <= max(cfg.outdoor_max_gap_minutes * 60.0, 86400.0)
         )
-        has_out = recent_out or (self._params is not None and self._outdoor_ref is not None)
+        # (a zone on the seasonal constant has none: status no_outdoor)
+        has_out = recent_out or (
+            self._params is not None and self._outdoor_ref is not None and self._seasonal_c is None
+        )
         # usable data = a ring row with an indoor value that is not excluded
         last_ok = None
         ring = self._ring
@@ -732,6 +912,16 @@ class ZoneModel(ThermalModel):
             return 0.0, "heating"
         off_h, nights = self._exposure
         return maturity(self._heatups, off_h, nights, self._rolling)
+
+    def _mult(self, q: float, wide: bool) -> float:
+        """Calibrated duration multiplier at quantile ``q``; ``wide`` (no outdoor data)
+        widens its distance from the median by ``NO_OUTDOOR_BAND``."""
+        c = self._calibration
+        m = c.quantile(q)
+        if not wide:
+            return m
+        mid = c.quantile(P50)
+        return max(0.0, mid + NO_OUTDOOR_BAND * (m - mid))
 
     def _calibration_dict(self) -> dict[str, Any]:
         c = self._calibration
@@ -862,13 +1052,21 @@ class ZoneModel(ThermalModel):
     def _outdoor_fn(
         self, now: datetime, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
     ) -> tuple[Callable[[float], float] | None, str]:
-        """Outdoor along the horizon (spec §3.3): forecast → current → 24-h ring mean →
-        seasonal mean of the archive."""
+        """Outdoor along the horizon (spec §3.3, §3.5): forecast → current → the seasonal
+        constant of a zone without outdoor data → 24-h ring mean → seasonal mean of the
+        archive."""
         now_ts = ts_of(now)
         pts = _curve(now_ts, outdoor_c, forecast)
         if pts:
             used = any(t > now_ts for t, _ in pts) or outdoor_c is None
             return _interp_fn(pts, now_ts), ("forecast" if used else "current")
+        if self._seasonal_c is not None:
+            tc, amp, days = self._seasonal_c, self._seasonal_amp, dict(self._seasonal_days)
+
+            def seasonal(m: float) -> float:
+                return float(self._seasonal_at(now_ts + 60.0 * m, tc, amp, days))
+
+            return seasonal, "seasonal_constant"
         for value, source in (
             (self._outdoor_ref, "model_reference"),
             (self._seasonal_outdoor(now_ts), "seasonal_mean"),
@@ -966,14 +1164,16 @@ class ZoneModel(ThermalModel):
         t_max = self._max_reachable(p, out_used, max_c)
         if full is not None and t_max is not None and target_c > t_max + 1e-9 and full > 0:
             full = None  # the cap (max setpoint) holds the room below the target
-        calib = self._calibration
+        wide = source == "seasonal_constant"
         reason["calibration"] = self._calibration_dict()
+        if wide:
+            reason["band_widened_by"] = NO_OUTDOOR_BAND
         p50 = p80 = p90 = minutes = None
         if full is not None:
-            p50, p80, p90 = (full * calib.quantile(q) for q in (P50, P80, P90))
+            p50, p80, p90 = (full * self._mult(q, wide) for q in (P50, P80, P90))
             if together is not None:  # the cautious quantiles never below `together`
                 p80, p90 = max(p80, together), max(p90, together)
-            minutes = full * calib.quantile(quantile) if quantile is not None else p50
+            minutes = full * self._mult(quantile, wide) if quantile is not None else p50
             if together is not None and quantile is not None and quantile >= P80:
                 minutes = max(minutes, together)
         reason["status"] = "ok" if minutes is not None else "unreachable"
@@ -993,7 +1193,7 @@ class ZoneModel(ThermalModel):
             minutes_alone=alone,
             minutes_together=together,
             scenario=scen,
-            confidence=CONFIDENCE.get(status, "low"),
+            confidence="low" if wide else CONFIDENCE.get(status, "low"),
         )
 
     def coast(
@@ -1049,7 +1249,7 @@ class ZoneModel(ThermalModel):
         p = self._params
         if p is None or not p.reliable:
             return None
-        out_fn, _ = self._outdoor_fn(now, outdoor_c, forecast)
+        out_fn, source = self._outdoor_fn(now, outdoor_c, forecast)
         if out_fn is None:
             return None
         total = (arrival - now).total_seconds() / 60.0
@@ -1061,7 +1261,7 @@ class ZoneModel(ThermalModel):
         floor = floor_c if floor_c is not None and floor_c < start_c else None
         inp = self._inputs(p, out_fn, floor, now)
         scen = effective_scenario(self.house, cap, self._scenarios(scenario))
-        mult = self._calibration.quantile(quantile if quantile is not None else P50)
+        mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
         start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
         if start is None:
             if t_max is not None and goal < target_c:
@@ -1111,6 +1311,9 @@ class ZoneModel(ThermalModel):
             "last_fit_ts": self._last_fit_ts,
             "data_end_at_fit": self._data_end_at_fit,
             "outdoor_ref": self._outdoor_ref,
+            "seasonal_outdoor_c": self._seasonal_c,
+            "seasonal_outdoor_amp": self._seasonal_amp,
+            "seasonal_outdoor_days": [[k, v] for k, v in sorted(self._seasonal_days.items())],
             "rolling": dict(self._rolling),
             "exposure": list(self._exposure),
             "heatups": self._heatups,
@@ -1171,6 +1374,20 @@ class ZoneModel(ThermalModel):
         model._last_fit_ts = data.get("last_fit_ts")
         model._data_end_at_fit = data.get("data_end_at_fit")
         model._outdoor_ref = data.get("outdoor_ref")
+        sc = data.get("seasonal_outdoor_c")
+        model._seasonal_c = (
+            float(sc) if isinstance(sc, (int, float)) and math.isfinite(sc) else None
+        )
+        try:
+            model._seasonal_days = {
+                int(k): float(v) for k, v in data.get("seasonal_outdoor_days") or []
+            }
+        except (TypeError, ValueError):
+            model._seasonal_days = {}
+        amp = data.get("seasonal_outdoor_amp")
+        model._seasonal_amp = (
+            float(amp) if isinstance(amp, (int, float)) and math.isfinite(amp) else 0.0
+        )
         rolling = data.get("rolling")
         model._rolling = (
             {**_empty_rolling(), **rolling} if isinstance(rolling, dict) else (_empty_rolling())

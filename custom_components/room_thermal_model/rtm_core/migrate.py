@@ -15,7 +15,9 @@ v0.5 state → v1 state:
 3. the v0.5 parameters are mapped to the new form until the first refit, so entities
    never go unknown: ``b_o = b·(1 − w)``, ``k_n = b·w`` (with the ``"neighbor"`` term
    when ``w > 0``), ``c`` clipped to ±0.5 K/h, ``τ_h = 0``, ``d`` as stored; the fit is
-   due at once (``last_fit_ts`` cleared).
+   due at once (``last_fit_ts`` cleared). A zone fitted without outdoor data
+   (``use_outdoor=False``) keeps its preheat: ``c / b`` becomes the seasonal outdoor
+   constant and ``c = 0`` (status ``no_outdoor``).
 """
 
 from __future__ import annotations
@@ -46,7 +48,9 @@ def _legacy_params(params: Any) -> ZoneParams | None:
     if not all(math.isfinite(v) for v in (a, b, c, d, w)):
         return None
     w = min(1.0, max(0.0, w))
-    reliable = bool(params.get("reliable", True)) and bool(params.get("use_outdoor", True))
+    reliable = _legacy_bool(params.get("reliable", True))
+    if not _legacy_bool(params.get("use_outdoor", True)):
+        c = 0.0  # its c / b becomes the seasonal outdoor constant (_seasonal_constant)
     return ZoneParams(
         a=max(0.0, a),
         b_o=max(0.0, b * (1.0 - w)),
@@ -60,6 +64,27 @@ def _legacy_params(params: Any) -> ZoneParams | None:
         reliable=reliable,
         reason=None if reliable else "implausible",
     )
+
+
+def _legacy_bool(v: Any) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() not in ("false", "0", "no", "")
+    return bool(v)
+
+
+def _seasonal_constant(params: Any) -> float | None:
+    """A v0.5 zone fitted without outdoor data (``use_outdoor=False``) learnt
+    ``dT/dt = a·u − b·T + c``: the same balance as a constant outdoor ``c / b`` with
+    ``c = 0`` (spec §3.5: seasonal constant)."""
+    if not isinstance(params, dict) or _legacy_bool(params.get("use_outdoor", True)):
+        return None
+    try:
+        b, c = float(params["b"]), float(params["c"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(b) and math.isfinite(c)) or b <= 0:
+        return None
+    return c / b
 
 
 def _legacy_episodes(rows: Any) -> EpisodeLog:
@@ -93,6 +118,7 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
         ring = None
     archive_rows = []
     ring_dict = None
+    last_outdoor: float | None = None  # no outdoor value in the grid: none known
     if ring is not None and ring.start_ts is not None and len(ring):
         end = ring.end_ts or ring.start_ts
         cut = math.floor((end - RING_DAYS * 86400.0) / 3600.0) * 3600.0
@@ -105,6 +131,10 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
             archive_rows = [r._replace(flags=r.flags | F_LEGACY) for r in rows]
             ring.trim_before(cut)
         ring_dict = ring.to_dict()
+        for k in range(len(ring) - 1, -1, -1):
+            if ring.outdoor[k] is not None or ring.weather[k] is not None:
+                last_outdoor = ring.ts(k)
+                break
     archive = HourlyArchive()
     archive.extend(archive_rows)
     params = _legacy_params(state.get("params"))
@@ -123,6 +153,7 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
         "ring": ring_dict,
         "pending": [list(r) for r in state.get("pending") or [] if isinstance(r, list)],
         "last_sample_ts": state.get("last_sample_ts"),
+        "last_outdoor_ts": last_outdoor,
         "archive": archive.to_dict(),
         "params": p_dict,
         "last_good": p_dict if params is not None and params.reliable else None,
@@ -131,6 +162,7 @@ def migrate_state_v4(state: dict[str, Any]) -> dict[str, Any]:
         "last_fit_ts": None,  # refit at once
         "data_end_at_fit": None,
         "outdoor_ref": float(out_ref) if isinstance(out_ref, (int, float)) else None,
+        "seasonal_outdoor_c": _seasonal_constant(state.get("params")),
         "episodes": _legacy_episodes(state.get("episode_errors")).to_list(),
         "summary": {"status": "migrated", "from_version": int(state["version"])},
     }

@@ -1,0 +1,144 @@
+"""A zone with neither an outdoor sensor nor a weather entity (spec §3.5: "Neither:
+seasonal constant; status ``no_outdoor``, wider band")."""
+
+from __future__ import annotations
+
+import copy
+from datetime import timedelta
+from functools import cache
+
+import baseline_v05
+import pytest
+
+from rtm_core import ModelConfig, ZoneModel
+from rtm_core import synthetic as syn
+from rtm_core.evaluate import Status
+from rtm_core.ring import dt_of
+
+
+@cache
+def _run(days: int = 14) -> syn.SyntheticRun:
+    return syn.generate(syn.no_outdoor_room(), days, windows=False)
+
+
+@cache
+def _state(days: int = 14) -> dict:
+    run = _run(days)
+    m = ZoneModel(ModelConfig())
+    m.load_history(run.samples, replace=True)
+    m.fit(run.samples[-1].ts)
+    return m.to_dict()
+
+
+def _model() -> ZoneModel:
+    return ZoneModel.from_dict(_state(), ModelConfig())
+
+
+def test_seasonal_constant_outdoor_gives_a_reliable_fit():
+    m = _model()
+    spec = syn.no_outdoor_room()
+    p = m.zone_params()
+    assert m.last_fit_summary()["status"] == "ok"
+    assert p is not None and p.reliable, p
+    assert p.a == pytest.approx(spec.a, rel=0.1)
+    # the unmeasured outdoor still biases b upwards (0.148 here; 0.235 with a plain
+    # constant, 0.12 with the outdoor measured)
+    assert p.b_o == pytest.approx(spec.b, rel=0.3)
+    summary = m.last_fit_summary()
+    assert summary["outdoor_mode"] == "seasonal_constant"
+    assert summary["seasonal_outdoor_c"] == pytest.approx(m.seasonal_outdoor_c)
+    assert abs(p.c) < 0.05  # the constant carries the internal gains: c ≈ 0
+
+
+def test_preheat_uses_the_seasonal_constant_and_reports_no_outdoor():
+    m = _model()
+    now = dt_of(m.ring.end_ts)
+    est = m.preheat(now, 17.0, 21.0, None)
+    assert est.reachable and est.minutes is not None and est.minutes > 0
+    assert est.reason["outdoor_source"] == "seasonal_constant"
+    # the profile at now: level + daily cycle + the newest day's level
+    assert est.outdoor_used_c == pytest.approx(float(m._seasonal_at(m.ring.end_ts)))
+    assert m.status(now) == Status.NO_OUTDOOR
+    assert est.confidence == "low"
+    # the truth at the real (unmeasured) outdoor of the ring end: a cold front (the last
+    # day 4 K below the run mean); the newest day level carries it (truth at the run
+    # mean: 123 min)
+    spec = syn.no_outdoor_room()
+    truth = syn.true_preheat_minutes(spec, 17.0, 21.0, _run().outdoor[-1])
+    assert truth is not None
+    assert est.minutes_full_power == pytest.approx(truth, rel=0.1)
+
+
+def test_the_band_is_wider_without_outdoor():
+    from rtm_core.model import NO_OUTDOOR_BAND, P50, P80, P90
+
+    m = _model()
+    now = dt_of(m.ring.end_ts)
+    est = m.preheat(now, 17.0, 21.0, None)
+    cal = m._calibration
+    assert est.reason["band_widened_by"] == NO_OUTDOOR_BAND > 1.0
+    for q, minutes in ((P80, est.minutes_p80), (P90, est.minutes_p90)):
+        spread = cal.quantile(q) - cal.quantile(P50)
+        assert spread > 0
+        assert minutes / est.minutes_full_power == pytest.approx(
+            cal.quantile(P50) + NO_OUTDOOR_BAND * spread
+        )
+    # with a measured outdoor value the band is the calibration's own
+    normal = m.preheat(now, 17.0, 21.0, 5.0)
+    assert normal.reason["outdoor_source"] == "current"
+    assert normal.minutes_p80 / normal.minutes_full_power == pytest.approx(cal.quantile(P80))
+
+
+def test_lead_and_coast_work_without_outdoor():
+    m = _model()
+    now = dt_of(m.ring.end_ts)
+    assert m.coast(now, 20.0, 240.0, None) is not None
+    start = m.latest_start(now, 18.0, 21.0, now + timedelta(hours=8), None)
+    assert start is not None and 0.0 < start < 8 * 60
+
+
+def test_seasonal_constant_round_trips():
+    m = _model()
+    again = ZoneModel.from_dict(m.to_dict(), ModelConfig())
+    assert again.seasonal_outdoor_c == pytest.approx(m.seasonal_outdoor_c)
+    now = dt_of(m.ring.end_ts)
+    assert again.preheat(now, 17.0, 21.0, None) == m.preheat(now, 17.0, 21.0, None)
+
+
+def test_a_zone_with_an_outdoor_sensor_has_no_seasonal_constant(trained):
+    m = trained("radiator", 14)
+    assert m.seasonal_outdoor_c is None
+    assert m.last_fit_summary()["outdoor_mode"] == "measured"
+
+
+@cache
+def _v05_state() -> dict:
+    run = syn.generate(syn.no_outdoor_room(), 14, windows=False)
+    old = baseline_v05.RCThermalModel(baseline_v05.ModelConfig())
+    old.load_history(run.samples, replace=True)
+    old.fit(run.samples[-1].ts)
+    state = old.to_dict()
+    assert state["params"]["use_outdoor"] is False
+    return state
+
+
+def test_migrated_v05_zone_without_outdoor_keeps_a_preheat():
+    state = copy.deepcopy(_v05_state())
+    m = ZoneModel.from_dict(state, ModelConfig())
+    now = dt_of(m.ring.end_ts)
+    p = m.zone_params()
+    assert p is not None and p.reliable and p.reason is None
+    assert m.seasonal_outdoor_c is not None
+    est = m.preheat(now, 17.0, 21.0, None)  # first refresh, before any refit
+    assert est.reason["status"] == "ok" and est.minutes is not None
+    assert est.reason["outdoor_source"] == "seasonal_constant"
+    assert m.status(now) == Status.NO_OUTDOOR
+    # the same minutes as v0.5 (the constant carries v0.5's c / b)
+    old = baseline_v05.RCThermalModel.from_dict(
+        copy.deepcopy(_v05_state()), baseline_v05.ModelConfig()
+    )
+    v05 = old.preheat(now, 17.0, 21.0, None)
+    assert est.minutes_full_power == pytest.approx(v05.minutes, rel=0.05)
+    # the refit stays in the mode
+    m.fit(now + timedelta(hours=1))
+    assert m.zone_params().reliable and m.seasonal_outdoor_c is not None

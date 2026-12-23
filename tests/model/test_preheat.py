@@ -68,12 +68,14 @@ def test_preheat_slow_underfloor_relative(run_of):
 
 
 def test_no_outdoor_room_reports_no_outdoor(trained, run_of):
-    """v1 needs an outdoor temperature (v0.5 had a no-outdoor mode): it says so."""
+    """Without outdoor data v1 falls back to a seasonal profile (spec: "Neither: seasonal
+    constant; status no_outdoor, wider band") and says so."""
     m = trained("no_outdoor", 14)
     now = run_of("no_outdoor", 14).samples[-1].ts
     est = m.preheat(now, 17.0, 21.0, None)
-    assert est.minutes is None
-    assert str(m.status(now)) in ("no_outdoor", "learning")
+    assert est.minutes is not None
+    assert est.reason["outdoor_source"] == "seasonal_constant"
+    assert str(m.status(now)) == "no_outdoor"
 
 
 def test_unreachable_on_very_cold_outdoor(trained, run_of):
