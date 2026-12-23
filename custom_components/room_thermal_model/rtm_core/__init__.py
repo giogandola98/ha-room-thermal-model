@@ -1,4 +1,4 @@
-"""Pure-Python thermal model core (stdlib only, no Home Assistant imports)."""
+"""Pure-Python thermal model core (standard library + numpy, no Home Assistant imports)."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ from .base import (
     ThermalModel,
     ThermalParameters,
 )
-from .model import RCThermalModel
+from .model import ZoneModel
 
 
 def create_model(config: ModelConfig | None = None) -> ThermalModel:
-    """Factory used by the integration (single backend for now)."""
-    return RCThermalModel(config or ModelConfig())
+    """Factory used by the integration (the v1 zone model)."""
+    return ZoneModel(config or ModelConfig())
 
 
 __all__ = [
@@ -24,9 +24,9 @@ __all__ = [
     "ModelConfig",
     "PreheatEstimate",
     "QualityReport",
-    "RCThermalModel",
     "Sample",
     "ThermalModel",
     "ThermalParameters",
+    "ZoneModel",
     "create_model",
 ]

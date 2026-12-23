@@ -1,156 +1,157 @@
-"""Parameter recovery, robustness and fitting internals."""
+"""The fit pipeline of the facade (``ZoneModel.fit``): roll-up → archive → lag search on
+the ring → term selection → step limit → plausibility → rolling origin → calibration."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+import time
+from datetime import timedelta
 
+import numpy as np
 import pytest
 
-from rtm_core import ModelConfig, RCThermalModel
+from rtm_core import ModelConfig, ZoneModel
 from rtm_core import synthetic as syn
-from rtm_core.cooling import cooling_tau
-from rtm_core.deadtime import tangent_dead_time
-from rtm_core.fit import A_MIN, B_MIN, build_dataset, solve_linear, solve_projected
-
-
-def _rel(est: float, true: float) -> float:
-    return abs(est - true) / true
-
-
-@pytest.mark.parametrize("name", ["radiator", "fast_radiator", "underfloor"])
-def test_parameter_recovery_clean(trained, name):
-    spec = syn.ROOMS[name]()
-    p = trained(name, 14).parameters()
-    assert p is not None
-    assert _rel(p.heating_rate_k_per_h, spec.a) < 0.15
-    assert _rel(p.loss_rate_per_h, spec.b) < 0.15
-    assert abs(p.dead_time_minutes - spec.dead_time_minutes) <= 10
-
-
-@pytest.mark.parametrize("name", ["radiator", "fast_radiator", "underfloor"])
-def test_gains_c_recovered(trained, name):
-    spec = syn.ROOMS[name]()
-    p = trained(name, 14).parameters()
-    # c is an additive term (0.1-0.5 K/h here) that the fit trades off against b·(T - Tout),
-    # so its relative error reaches ~30 % (the absolute error stays ~0.15 K/h); assert an
-    # absolute tolerance, which is still small against the heating gain a (>= 1.5 K/h)
-    assert abs(p.gains_k_per_h - spec.c) < 0.2
-
-
-@pytest.mark.parametrize("name", ["radiator", "fast_radiator", "underfloor"])
-def test_parameter_recovery_with_unflagged_windows(trained, run_of, name):
-    spec = syn.ROOMS[name]()
-    assert run_of(name, 14, True).windows, "scenario must contain window openings"
-    p = trained(name, 14, True).parameters()
-    assert _rel(p.heating_rate_k_per_h, spec.a) < 0.15
-    assert _rel(p.loss_rate_per_h, spec.b) < 0.15
-    assert abs(p.dead_time_minutes - spec.dead_time_minutes) <= 15
+from rtm_core.archive import HourlyArchive
+from rtm_core.estimate import limit_step
+from rtm_core.model import STATE_VERSION
+from rtm_core.ring import dt_of
+from rtm_core.types import ZoneParams
 
 
 @pytest.mark.parametrize("name", ["radiator", "fast_radiator"])
-def test_glitch_guard_drops_single_step_spikes(name):
+def test_parameter_recovery_clean(trained, name):
     spec = syn.ROOMS[name]()
-    run = syn.generate(spec, 14, windows=False, disturbances=False)
-
-    def fitted(samples):
-        m = RCThermalModel(ModelConfig())
-        m.load_history(samples, replace=True)
-        m.fit(samples[-1].ts)
-        return m
-
-    def rows(m, now):
-        return len(build_dataset(m._grid, m.config, now.timestamp()).k)
-
-    clean_model = fitted(run.samples)
-    clean = clean_model.parameters()
-    spiked = list(run.samples)
-    n_spikes = 0
-    for n, i in enumerate(range(600, len(spiked), 1200)):  # one spike every 20 h
-        n_spikes += 1
-        spiked[i] = replace(spiked[i], indoor_c=spiked[i].indoor_c + (4.0 if n % 2 else -4.0))
-    spiked_model = fitted(spiked)
-    guarded = spiked_model.parameters()
-    assert guarded.heating_rate_k_per_h == pytest.approx(clean.heating_rate_k_per_h, rel=0.03)
-    assert guarded.loss_rate_per_h == pytest.approx(clean.loss_rate_per_h, rel=0.03)
-    assert guarded.gains_k_per_h == pytest.approx(clean.gains_k_per_h, abs=0.05)
-    assert _rel(guarded.heating_rate_k_per_h, spec.a) < 0.15
-    assert _rel(guarded.loss_rate_per_h, spec.b) < 0.15
-    # the guard dropped the rows around the spikes (each spike touches two grid steps)
-    now = run.samples[-1].ts
-    assert rows(clean_model, now) - rows(spiked_model, now) >= n_spikes
+    p = trained(name, 14).zone_params()
+    assert p is not None and p.reliable
+    assert p.a == pytest.approx(spec.a, rel=0.05)
+    assert p.b_o == pytest.approx(spec.b, rel=0.05)
+    assert p.c == pytest.approx(spec.c, abs=0.05)
+    assert p.d_min == spec.dead_time_minutes and p.tau_h_min == 0.0
 
 
-def test_no_outdoor_room_learns_equilibrium(trained):
-    m = trained("no_outdoor", 14)
-    s = m.last_fit_summary()
-    assert s["mode"] == "no_outdoor"
-    spec = syn.no_outdoor_room()
-    p = m.parameters()
-    assert _rel(p.heating_rate_k_per_h, spec.a) < 0.25
-    assert abs(p.dead_time_minutes - spec.dead_time_minutes) <= 10
+def test_parameter_recovery_with_unflagged_windows(trained):
+    spec = syn.radiator_room()
+    p = trained("radiator", 14, True).zone_params()
+    assert p is not None and p.reliable
+    assert p.a == pytest.approx(spec.a, rel=0.05)
+    assert p.b_o == pytest.approx(spec.b, rel=0.05)
 
 
 def test_fit_summary_is_reported(trained):
-    s = trained("radiator", 14).last_fit_summary()
-    assert s["status"] == "ok" and s["mode"] == "outdoor"
-    assert set(s["criterion"]) == {str(m) for m in range(0, 91, 5)}
-    assert "cooling_tau_h" in s["cross_check"] and "tangent_dead_time_min" in s["cross_check"]
+    m = trained("radiator", 14)
+    s = m.last_fit_summary()
+    assert s["status"] == "ok" and s["model"] == "ib"
+    for key in (
+        "lag",
+        "terms",
+        "params",
+        "rolling",
+        "calibration",
+        "maturity",
+        "model_status",
+        "fit_seconds",
+        "archive_rows",
+        "neighbor_ring_short",
+    ):
+        assert key in s, key
+    # ledger: the measured dead time (SmartPI cross-check) reaches the diagnostics; the
+    # radiator's true dead time is 20 min, the per-cycle first +0.1 K comes a bit earlier
+    assert 5.0 <= s["measured_dead_time_min"] <= 30.0
+    assert s["lag"]["d_min"] == m.zone_params().d_min
+    # the rolling-origin callbacks ran: blocks fitted and scored
+    assert s["rolling"]["blocks"] >= 1
+    assert s["rolling"]["n_3h"] > 0 and s["rolling"]["rmse_3h"] is not None
+    assert s["rolling"]["rmse_3h"] < s["rolling"]["persistence_rmse_3h"]
 
 
 def test_insufficient_data(run_of):
-    run = run_of("radiator", 2)
-    m = RCThermalModel(ModelConfig())
-    m.load_history(run.samples[:60], replace=True)  # one hour
-    assert not m.fit_due(run.samples[59].ts)
-    s = m.fit(run.samples[59].ts)
+    run = run_of("radiator", 14)
+    m = ZoneModel(ModelConfig())
+    m.load_history(run.samples[:24], replace=True)  # two hours
+    s = m.fit(run.samples[23].ts)
     assert s["status"] == "insufficient_data"
-    assert m.parameters() is None
+    assert m.parameters() is None and m.zone_params() is None
 
 
 def test_fit_due_cadence(run_of):
-    run = run_of("radiator", 2)
-    m = RCThermalModel(ModelConfig())
-    m.load_history(run.samples[: 6 * 60], replace=True)
-    now = run.samples[6 * 60 - 1].ts
+    run = run_of("radiator", 14)
+    m = ZoneModel(ModelConfig())
+    assert not m.fit_due(run.samples[-1].ts)  # nothing yet
+    m.load_history(run.samples, replace=True)
+    now = run.samples[-1].ts
     assert m.fit_due(now)
     m.fit(now)
-    assert not m.fit_due(now)
-    later = run.samples[7 * 60].ts
-    assert not m.fit_due(later)  # no new data yet
-    for s in run.samples[6 * 60 : 7 * 60 + 1]:
-        m.add_sample(s)
-    assert m.fit_due(later)
+    assert not m.fit_due(now + timedelta(minutes=30))
+    assert not m.fit_due(now + timedelta(hours=2))  # no new data since the fit
+    last = run.samples[-1]
+    for i in range(1, 13):
+        m.add_sample(last.__class__(last.ts + timedelta(minutes=5 * i), *_rest(last)))
+    assert m.fit_due(now + timedelta(hours=2))
 
 
-def test_weak_excitation_uses_cross_check_fallbacks():
-    # 18 h, mostly free cooling: < 3 h of heating → b taken from cooling segments
-    spec = syn.radiator_room(eco_c=15.0, comfort_c=15.0, front_amp=0.5)
-    run = syn.generate(spec, 0.75, initial_temp=20.0, windows=False, disturbances=False)
-    m = RCThermalModel(ModelConfig())
+def _rest(sample):
+    return (sample.indoor_c, sample.outdoor_c, sample.effort)
+
+
+def test_refits_accumulate_history_and_limit_the_step(run_of):
+    run = run_of("radiator", 14)
+    m = ZoneModel(ModelConfig())
     m.load_history(run.samples, replace=True)
-    s = m.fit(run.samples[-1].ts)
-    assert s["status"] == "ok"
-    assert "loss_rate_from_cooling" in s["fallbacks"]
-    assert m.parameters().loss_rate_per_h == pytest.approx(
-        1 / s["cross_check"]["cooling_tau_h"], rel=1e-3
-    )
+    m.fit(run.samples[-1].ts)
+    first = m.zone_params()
+    m.fit(run.samples[-1].ts + timedelta(hours=1))
+    assert len(m._history) == 2
+    assert m.zone_params().a == pytest.approx(first.a, rel=0.01)
 
 
-def test_cross_checks_on_synthetic_room(trained):
-    g = trained("radiator", 14)._grid
-    cool = cooling_tau(g)
-    dead = tangent_dead_time(g)
-    assert cool is not None and 5 < cool.tau_hours < 25
-    assert dead is not None and 5 < dead.minutes < 60
+def test_limit_step_bounds_a_ready_model():
+    old = ZoneParams(2.0, 0.1, 0.0, 0.1, 0.0, 0.0, 0.0, 10, (), True, None)
+    new = old._replace(a=4.0, b_o=0.05)
+    out = limit_step(new, old, 1.0, 0.0)
+    assert out.a == pytest.approx(2.4) and out.b_o == pytest.approx(0.08)
 
 
-def test_solve_linear_and_projection():
-    m = [[4.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0]]
-    x = solve_linear(m, [1.0, 2.0, 3.0])
-    for i in range(3):
-        assert sum(m[i][j] * x[j] for j in range(3)) == pytest.approx([1.0, 2.0, 3.0][i])
-    assert solve_linear([[1.0, 2.0], [2.0, 4.0]], [1.0, 2.0]) is None
-    # unconstrained optimum has a < 0 and b < 0 → projected and re-solved
-    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-    theta, proj = solve_projected(eye, [-1.0, -2.0, 0.5])
-    assert theta == [A_MIN, B_MIN, 0.5] and set(proj) == {"a", "b"}
+def test_production_shaped_fit_is_fast(run_of):
+    """Ledger 117: a 14-day ring plus a 730-day archive fits within 3 s."""
+    run = run_of("radiator", 14)
+    m = ZoneModel(ModelConfig())
+    m.load_history(run.samples, replace=True)
+    m.fit(run.samples[-1].ts)
+    rows = m.archive.rows()
+    assert not rows  # 14 days fit in the ring: build the 730 days from its roll-up
+    from rtm_core.rollup import rollup
+
+    ring = m.ring
+    u = np.array([np.nan if e is None else e for e in ring.effort])
+    hours = rollup(ring, u, None, ring.end_ts, u, (0.0, 20.0))
+    span = len(hours) * 3600
+    archive = HourlyArchive()
+    for i in range(1, 730 * 86400 // span + 1):
+        archive.extend(r._replace(ts=r.ts - i * span) for r in hours)
+    archive.trim(730)
+    assert len(archive) > 17000
+    m.archive = archive
+    t0 = time.perf_counter()
+    s = m.fit(run.samples[-1].ts + timedelta(hours=1))
+    elapsed = time.perf_counter() - t0
+    assert s["status"] == "ok" and s["archive_rows"] > 17000
+    print(f"\nproduction-shaped fit: {elapsed:.2f} s")
+    assert elapsed < 3.0, elapsed
+
+
+def test_state_version_and_model_name(trained):
+    d = trained("radiator", 14).to_dict()
+    assert d["version"] == STATE_VERSION == 5 and d["model"] == "ib"
+
+
+def test_fit_time_is_reported(trained):
+    s = trained("radiator", 14).last_fit_summary()
+    assert 0.0 < s["fit_seconds"] < 3.0
+
+
+def test_reset_parameters_keeps_the_data(trained):
+    m = trained("radiator", 14)
+    rows = len(m.ring)
+    m.reset_parameters()
+    assert m.parameters() is None and len(m.ring) == rows
+    assert m.fit_due(dt_of(m.ring.end_ts))

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 
-from rtm_core import ModelConfig, RCThermalModel, Sample
+from rtm_core import ModelConfig, Sample, ZoneModel
 from rtm_core.grid import Grid, resample, ts_of
 
 T0 = datetime(2025, 1, 6, 0, 0, tzinfo=UTC)
@@ -71,12 +71,12 @@ def test_grid_dict_round_trip_is_compact():
 
 def test_incremental_equals_batch(run_of):
     run = run_of("radiator", 2)
-    batch = RCThermalModel(ModelConfig())
+    batch = ZoneModel(ModelConfig())
     batch.load_history(run.samples, replace=True)
-    live = RCThermalModel(ModelConfig())
+    live = ZoneModel(ModelConfig())
     for s in run.samples:
         live.add_sample(s)
-    gb, gl = batch._grid, live._grid
+    gb, gl = batch.ring, live.ring
     n = min(len(gb), len(gl))
     assert n > 500
     off = round((gl.start_ts - gb.start_ts) / gb.step_s)
@@ -87,25 +87,29 @@ def test_incremental_equals_batch(run_of):
 
 
 def test_merge_history_and_trim(run_of):
-    run = run_of("radiator", 3)
+    """The fine ring keeps 14 days (+ up to one day before a trim); older hours go to
+    the archive."""
+    run = run_of("radiator", 17)
     half = len(run.samples) // 2
-    m = RCThermalModel(ModelConfig(history_days=2.0))
+    m = ZoneModel(ModelConfig())
     for s in run.samples[half:]:
         m.add_sample(s)
     m.load_history(run.samples[:half], replace=False)
-    g = m._grid
+    g = m.ring
     span_days = len(g) * g.step_s / 86400
-    assert span_days <= 2.0 + 1e-6
+    assert span_days <= 15.0 + 1e-6
     assert g.end_ts >= ts_of(run.samples[-1].ts) - 300
+    assert len(m.archive) >= 2 * 24
+    assert max(r.ts for r in m.archive.rows()) + 3600 <= g.start_ts + 1e-6
 
 
 def test_old_live_samples_are_ignored():
-    m = RCThermalModel(ModelConfig())
+    m = ZoneModel(ModelConfig())
     for k in range(0, 60):
         m.add_sample(Sample(at(k), 20.0, 5.0, 0.0))
-    n = len(m._grid)
+    n = len(m.ring)
     m.add_sample(Sample(at(-600), 30.0, 5.0, 1.0))
-    assert len(m._grid) == n
+    assert len(m.ring) == n
 
 
 def test_setpoint_locf_and_round_trip():

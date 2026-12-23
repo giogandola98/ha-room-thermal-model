@@ -1,10 +1,13 @@
 """Per-row feature helpers on the fine ring: staircase interpolation and row masks.
 
-- :func:`interpolate_steps`: linear interpolation of the indoor staircase (moved here from
-  ``fit.py``, which re-exports it).
+- :func:`interpolate_steps`: linear interpolation of the indoor staircase.
 - :func:`throttle_mask`: rows whose reported effort is not the heat delivered (valve
-  throttling near the setpoint), derived from :func:`rtm_core.episodes.learning_effort`.
+  throttling near the setpoint, derived from :func:`rtm_core.episodes.learning_effort`
+  and checked against the room's climbs by :func:`band_throttles`).
 - :func:`glitch_mask`: isolated indoor jumps that revert within two rows.
+- :func:`ineffective_mask` (part of the throttle mask): heating runs without effect.
+- :func:`window_drop_mask`: unflagged window openings (a fast fall), the facade's guard
+  until the open-window detector (spec §3.5).
 - :func:`windows_from_ring` / :func:`windows_from_archive`: integral heat-balance windows
   (spec §3.2) for :func:`rtm_core.estimate.fit_zone`; :func:`archive_weights`.
 """
@@ -15,7 +18,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .episodes import learning_effort
+from .episodes import learning_effort, merged_runs
 from .lag import hourly_state, lowpass
 from .ring import FineRing
 from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
@@ -23,6 +26,16 @@ from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
 GLITCH_JUMP_K = 1.5  # an isolated jump larger than this between consecutive rows is a glitch
 MAX_INTERP_HOURS = 3.0  # longest plateau bridged by the change-point interpolation
 GLITCH_MAX_ROWS = 2  # ...if the value is back within GLITCH_JUMP_K of the baseline by then
+INEFFECTIVE_ROWS = 36  # 3 h of reported heating ...
+INEFFECTIVE_BELOW_K = 1.5  # ... starting this far below the setpoint ...
+INEFFECTIVE_SHARE = 0.4  # ... rising less than this share of the room's own climbs
+FULL_EFFORT_ON = 0.99  # reported full heat
+BAND_RATE_SHARE = 0.6  # the setpoint band throttles when the climb slows below this share
+BAND_MIN_ROWS = 72  # full-heat rows (6 h) needed inside and outside the band to tell
+DROP_K = 0.6  # window-drop guard: a fall of this much ...
+DROP_ROWS = 3  # ... within this many rows (15 min) ...
+DROP_REL = 1.5  # ... and by more than this × the room's 99th-percentile 15-minute fall
+DROP_HOLD_ROWS = 24  # rows marked after the lowest point (2 h)
 COLD_REF_C = 20.0  # T_ref of the cold-gain term a1·q·(T_ref − T_out) (spec §3.1)
 ARCHIVE_HALF_LIFE_D = 60.0  # archive weight max(floor, 0.5^(age / half-life))
 ARCHIVE_WEIGHT_FLOOR = 0.15
@@ -78,16 +91,153 @@ def interpolate_steps(
     return out
 
 
+def ineffective_mask(ring: FineRing) -> list[bool]:
+    """Reported heating that delivers no heat (boiler idle, heating season not started
+    while the thermostat calls for heat): the reported effort is not the heat delivered.
+
+    Every stretch of ``INEFFECTIVE_ROWS`` (3 h) inside a heating run (effort > 0.5,
+    pauses of known idle rows up to 15 min merged) that starts at least
+    ``INEFFECTIVE_BELOW_K`` (1.5 K) below the setpoint (rows without a setpoint: any) is a
+    full-power climb; its rise is compared with the room's own climbs: a stretch rising
+    less than ``INEFFECTIVE_SHARE`` (40 %) of the median over the runs of each run's best
+    stretch is marked (per run, so that two days of boiler off — one long run — do not
+    outweigh the daily climbs; a room warmed only by the weather rises too, but far slower
+    than its heated climbs). A stretch starting in the first 3 h of a run is marked only
+    when the stretch 3 h later is weak too (a floor rises little while its slab warms).
+    A room whose climbs are all slow (floor heating) is not affected; a ring holding only
+    climbs without heat cannot tell them apart (nothing marked). A room at full heat that
+    settles below its setpoint (an undersized emitter in hard frost) is marked too: no
+    bias, only less data."""
+    n = len(ring)
+    mask = [False] * n
+    ind = ring.indoor
+    sp = ring.setpoint if len(ring.setpoint) == n else [None] * n
+    span = INEFFECTIVE_ROWS
+    stretches: list[tuple[int, float, int]] = []
+    run_best: list[float] = []
+    for k, j in merged_runs(ring):
+        best = None
+        for i in range(k, j - span + 2):
+            t0 = ind[i]
+            if t0 is None or (sp[i] is not None and t0 > sp[i] - INEFFECTIVE_BELOW_K):
+                continue
+            seg = [t for t in ind[i : i + span] if t is not None]
+            rise = max(seg) - t0
+            stretches.append((i, rise, k))
+            best = rise if best is None else max(best, rise)
+        if best is not None:
+            run_best.append(best)
+    if not stretches:
+        return mask
+    run_best.sort()
+    ref = run_best[len(run_best) // 2]
+    cut = INEFFECTIVE_SHARE * ref
+    weak = {i for i, rise, _ in stretches if rise < cut}
+    for i, _rise, k in stretches:
+        # a stretch starting in the first 3 h of a run may be the emitter's lag (a floor
+        # rises little in its first hours): marked only when the stretch 3 h later is weak
+        # too
+        if i in weak and (i >= k + span or i + span in weak):
+            for r in range(i, i + span):
+                mask[r] = True
+    return mask
+
+
+def band_throttles(ring: FineRing, band: list[bool], dead: list[bool]) -> bool:
+    """Whether the room's heating really slows down in the setpoint band (a valve that
+    throttles) or keeps its pace up to the setpoint (an on/off thermostat whose heat is
+    the full heat, e.g. an undersized radiator whose whole climb lies in the band).
+
+    Compares the mean rise per hour of the reported-full-heat rows (effort ≥ 0.99) inside
+    the band (``band``) with the one outside it (rows of ``dead`` heating runs, window
+    openings, glitches and excluded rows left out):
+    a band rate below ``BAND_RATE_SHARE`` (60 %) of the outside rate, or too few rows of
+    either (``BAND_MIN_ROWS``), keeps the band rule."""
+    n = len(ring)
+    max_rows = int(round(MAX_INTERP_HOURS * 60.0 / ring.step_minutes))
+    t = _as_float(interpolate_steps(ring.indoor, ring.excluded, max_rows, GLITCH_JUMP_K), n)
+    t[np.asarray(glitch_mask(ring.indoor), dtype=bool)] = np.nan
+    eff = nan_array(ring.effort)
+    on = np.nan_to_num(eff) >= FULL_EFFORT_ON
+    rise = np.r_[t[1:] - t[:-1], np.nan]
+    ok = on & np.isfinite(rise) & ~np.asarray(dead, dtype=bool)
+    ok &= ~np.asarray(ring.window, dtype=bool) & ~np.asarray(ring.excluded, dtype=bool)
+    inside = ok & np.asarray(band, dtype=bool)
+    outside = ok & ~np.asarray(band, dtype=bool)
+    if inside.sum() < BAND_MIN_ROWS or outside.sum() < BAND_MIN_ROWS:
+        return True
+    rate_in, rate_out = float(rise[inside].mean()), float(rise[outside].mean())
+    return rate_out <= 0 or rate_in < BAND_RATE_SHARE * rate_out
+
+
 def throttle_mask(ring: FineRing) -> list[bool]:
-    """True where the ring's reported effort is dropped by :func:`learning_effort`.
+    """True where the ring's reported effort is not the heat delivered: rows dropped by
+    :func:`learning_effort` (valve throttling near the setpoint), unless the room's climbs
+    keep their pace in that band (:func:`band_throttles`), and heating runs without
+    effect (:func:`ineffective_mask`).
 
     Only rows that *have* an effort count (a missing effort is "unknown", not throttling).
-    Regulation plateaus are not included: this is the valve-throttling criterion alone.
+    Regulation plateaus are not included.
     """
     learned = learning_effort(ring)
-    return [
+    dead = ineffective_mask(ring)
+    band = [
         raw is not None and kept is None for raw, kept in zip(ring.effort, learned, strict=True)
     ]
+    if not band_throttles(ring, band, dead):
+        band = [False] * len(band)
+    return [
+        raw is not None and (b or off) for raw, b, off in zip(ring.effort, band, dead, strict=True)
+    ]
+
+
+def window_drop_mask(ring: FineRing) -> list[bool]:
+    """Suspected window openings that nobody flagged: the room falls within ``DROP_ROWS``
+    rows (15 min) by at least ``DROP_K`` (0.6 K, 2.4 K/h) and by more than
+    ``DROP_REL`` (1.5) × the room's own 99th-percentile 15-minute fall (a leaky room
+    cools that fast through its envelope after every heat-up); the rows from the fall
+    until ``DROP_HOLD_ROWS`` (2 h) after its lowest point are marked (the walls cooled
+    less than the air: the recovery is not the room's dynamics either). Glitches (an
+    isolated jump that reverts, :func:`glitch_mask`) are left out. A minimal guard until
+    the open-window detector of spec §3.5."""
+    n = len(ring)
+    mask = [False] * n
+    glitch = glitch_mask(ring.indoor)
+    ind = [None if g else v for v, g in zip(ring.indoor, glitch, strict=True)]
+    t = nan_array(ind)
+    if n <= DROP_ROWS:
+        return mask
+    falls = t[:-DROP_ROWS] - t[DROP_ROWS:]
+    falls = falls[np.isfinite(falls)]
+    cut = DROP_K
+    if falls.size:
+        cut = max(DROP_K, DROP_REL * float(np.percentile(falls, 99)))
+    k = 0
+    while k < n:
+        t0 = ind[k]
+        if t0 is None:
+            k += 1
+            continue
+        fall = None
+        for j in range(k + 1, min(n, k + DROP_ROWS + 1)):
+            v = ind[j]
+            if v is not None and t0 - v >= cut:
+                fall = j
+                break
+        if fall is None:
+            k += 1
+            continue
+        low, low_t = fall, ind[fall]
+        j = fall + 1
+        while j < n and (v := ind[j]) is not None and low_t is not None and v <= low_t + 0.05:
+            if v < low_t:
+                low, low_t = j, v
+            j += 1
+        stop = min(n, low + DROP_HOLD_ROWS + 1)
+        for i in range(k, stop):
+            mask[i] = True
+        k = stop
+    return mask
 
 
 def glitch_mask(

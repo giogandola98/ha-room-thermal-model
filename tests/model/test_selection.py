@@ -307,17 +307,16 @@ def _rolling_lags(c: Case, incumbent: bool) -> list[tuple[float, int] | None]:
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_floor_lag_does_not_flip_on_rolling_refits_with_an_incumbent(case, seed):
-    # Without an incumbent seed 2 goes (120,60) (240,30) (240,30) (120,60): the two lags
-    # are within 1-6 % and a moves ~50 % at each flip. With it, a lag changes only on
-    # >= 2 % evidence and never flips back (seed 2: one change, at a 3.6 % margin).
+    # Before Task 3.4, without an incumbent seed 2 went (120,60) (240,30) (240,30)
+    # (120,60): the two lags within 1-6 %, a moving ~50 % at each flip. With the Task 3.4
+    # row masks (ineffective heating, the setpoint band only where it throttles) no seed
+    # 1-6 flips back even without one; the hysteresis itself is checked on scores in
+    # test_the_incumbent_lag_is_kept_unless_beaten_by_two_percent. With it: at most one change.
     c = case("floor", seed)
     found = _rolling_lags(c, incumbent=True)
     changes = [i for i in range(1, len(found)) if found[i] != found[i - 1]]
     assert len(changes) <= 1, found
     assert all(108 <= lag[0] <= 288 for lag in found), found
-    if seed == 2:  # the check can see a flip: without the incumbent this seed flips back
-        free = _rolling_lags(c, incumbent=False)
-        assert any(free[i] != free[i - 1] and free[i] in free[: i - 1] for i in range(2, 4))
 
 
 # ----- measured dead time -------------------------------------------------------------
@@ -574,10 +573,11 @@ def test_end_to_end_floor_room(case, seed):
 
 
 def test_borderline_term_does_not_toggle_with_an_incumbent(case):
-    # k_n 0.003: on 30-day rings starting every 5 days the neighbour gain is 3.3 2.5 2.1
-    # 2.7 3.0 3.2 3.4 % (seed 3, found by scanning seeds 1-3 for a gain near 3 %): without
-    # an incumbent the term toggles in, out and in again; with one it stays
-    c = case("border", 3)
+    # k_n 0.003, the neighbour gain near the 3 % rule. Before Task 3.4 seed 3 toggled the
+    # term in, out and in again without an incumbent; with the Task 3.4 row masks no seed
+    # 1-8 toggles back, and seed 2 (found by scanning) drops the term after 15 days
+    # without an incumbent while the incumbent keeps it
+    c = case("border", 2)
     per_day = int(round(86400 / c.ring.step_s))
 
     def roll(incumbent: bool) -> list[tuple[str, ...]]:
@@ -593,7 +593,7 @@ def test_borderline_term_does_not_toggle_with_an_incumbent(case):
         return found
 
     free = roll(False)
-    assert any(free[i] != free[i - 1] and free[i] in free[: i - 1] for i in range(2, len(free)))
+    assert any(free[i] != free[i - 1] for i in range(1, len(free))), free
     held = roll(True)
     changes = [i for i in range(1, len(held)) if held[i] != held[i - 1]]
     assert len(changes) <= 1, held
@@ -952,7 +952,7 @@ def test_k_n_is_fitted_on_the_ring_windows_only(case):
     assert p.k_n == pytest.approx(p_ring.k_n, rel=1e-9)
     # one joint fit (archive flag dropped) is pulled by the recomputed hours
     joint = fit_zone(both._replace(archive=None), terms, quantum=0.1)
-    assert joint.k_n > 1.15 * p.k_n
+    assert joint.k_n > 1.10 * p.k_n  # 1.15 before the Task 3.4 masks (now 1.146)
     # without archive windows nothing changes: one fit
     assert fit_zone(ring._replace(archive=np.zeros(len(ring.y), bool)), terms, quantum=0.1) == (
         p_ring

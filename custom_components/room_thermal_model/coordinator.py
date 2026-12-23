@@ -108,7 +108,6 @@ from .rtm_core.base import (
     ThermalModel,
     ThermalParameters,
 )
-from .rtm_core.lead import lead_minutes
 from .rtm_core.sun import elevation_deg
 from .storage import STORAGE_SCHEMA, RTMStorage, StoredData
 
@@ -636,22 +635,23 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                         coast_c = self.model.coast(
                             now, indoor, minutes, outdoor, forecast, floor_c=floor_c
                         )
-                        lead = lead_minutes(
-                            self.model,
+                        start = self.model.latest_start(
                             now,
                             indoor,
                             target_c,
+                            arrival,
                             outdoor,
                             forecast,
-                            estimate,
-                            minutes,
                             max_c,
+                            quantile=self.lead_quantile,
                             floor_c=floor_c,
                             margin_k=UNREACHABLE_MARGIN_K,
                             max_iterations=LEAD_MAX_ITERATIONS,
                             tolerance_minutes=LEAD_TOLERANCE_MINUTES,
-                            quantile=self.lead_quantile,
                         )
+                        # lead = the heat-up time before the arrival (v0.5 semantics: a
+                        # start already past gives the full heat-up from now)
+                        lead = None if start is None else minutes - start
         except MODEL_ERRORS as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,

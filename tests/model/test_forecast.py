@@ -1,4 +1,5 @@
-"""Forecast averaging and the duration solve."""
+"""Outdoor temperature along the horizon (spec §3.3): forecast → current → 24-h ring
+mean → seasonal mean of the archive → none."""
 
 from __future__ import annotations
 
@@ -7,70 +8,65 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from rtm_core import ForecastPoint
-from rtm_core.forecast import mean_outdoor, solve_duration
+from rtm_core.model import _curve, _interp_fn
 
-NOW = datetime(2025, 1, 6, 12, 0, tzinfo=UTC)
+NOW = datetime(2026, 1, 10, 6, 0, tzinfo=UTC)
+T0 = NOW.timestamp()
 
 
-def h(x: float) -> datetime:
-    return NOW + timedelta(hours=x)
+def _fc(*pairs):
+    return [ForecastPoint(NOW + timedelta(hours=h), v) for h, v in pairs]
 
 
 def test_constant_and_empty():
-    assert mean_outdoor([], NOW, h(2)) is None
-    assert mean_outdoor([], NOW, h(2), current=4.0) == 4.0
-    assert mean_outdoor([ForecastPoint(h(1), 3.0)], NOW, h(5)) == 3.0  # clamped both sides
+    assert _curve(T0, None, []) == []
+    f = _interp_fn(_curve(T0, 5.0, []), T0)
+    assert f(0.0) == 5.0 and f(600.0) == 5.0
 
 
-def test_linear_ramp_trapezoid():
-    fc = [ForecastPoint(h(0), 0.0), ForecastPoint(h(4), 8.0)]
-    assert mean_outdoor(fc, NOW, h(4)) == pytest.approx(4.0)
-    assert mean_outdoor(fc, NOW, h(2)) == pytest.approx(2.0)
-    # edge interpolation inside a segment: mean over [1 h, 3 h] = value at 2 h
-    assert mean_outdoor(fc, h(1), h(3)) == pytest.approx(4.0)
-
-
-def test_clamping_after_last_point():
-    fc = [ForecastPoint(h(0), 0.0), ForecastPoint(h(2), 4.0)]
-    # ramp mean 2 over the first 2 h, then 4 for 2 h → 3
-    assert mean_outdoor(fc, NOW, h(4)) == pytest.approx(3.0)
+def test_linear_ramp_and_clamping():
+    f = _interp_fn(_curve(T0, None, _fc((0, 8.0), (3, -1.0))), T0)
+    assert f(0.0) == pytest.approx(8.0)
+    assert f(90.0) == pytest.approx(3.5)
+    assert f(180.0) == pytest.approx(-1.0)
+    assert f(600.0) == pytest.approx(-1.0)  # held after the last point
 
 
 def test_current_reading_anchors_start():
-    fc = [ForecastPoint(h(-1), 100.0), ForecastPoint(h(2), 6.0)]
-    # current 0 at now, ramp to 6 at 2 h → mean 3; the stale point is ignored
-    assert mean_outdoor(fc, NOW, h(2), current=0.0) == pytest.approx(3.0)
-    assert mean_outdoor(fc, NOW, NOW, current=0.0) == 0.0
+    # the forecast says 8 °C now, the sensor 6 °C: the sensor wins at now, the forecast later
+    f = _interp_fn(_curve(T0, 6.0, _fc((0, 8.0), (2, 4.0))), T0)
+    assert f(0.0) == pytest.approx(6.0)
+    assert f(60.0) == pytest.approx(5.0)
+    assert f(120.0) == pytest.approx(4.0)
 
 
-def test_solve_duration_fixed_point_matches_brute_force():
-    # duration (min) shrinks with warmer outdoor; outdoor warms 2 K/h
-    def minutes_for(tout: float) -> float:
-        return 120.0 - 5.0 * tout
-
-    def outdoor_for(m: float) -> float:
-        return 0.0 + 2.0 * (m / 60.0) / 2.0  # mean of a ramp over [0, m]
-
-    d, tout, info = solve_duration(minutes_for, outdoor_for)
-    assert abs(d - minutes_for(outdoor_for(d))) < 0.6
-    # exact: d = 120 − 5·d/60 → d = 120 / (1 + 5/60)
-    assert d == pytest.approx(120 / (1 + 5 / 60), abs=0.6)
-    assert tout == pytest.approx(outdoor_for(d), abs=0.05)
+def test_sources_through_the_facade(trained, run_of):
+    now = run_of("radiator", 14).samples[-1].ts
+    m = trained("radiator", 14)
+    fc = [ForecastPoint(now + timedelta(hours=h), 5.0 - h) for h in range(4)]
+    assert m.preheat(now, 17.0, 21.0, 5.0, fc).reason["outdoor_source"] == "forecast"
+    assert m.preheat(now, 17.0, 21.0, 5.0).reason["outdoor_source"] == "current"
+    empty = [ForecastPoint(now + timedelta(hours=1), None)]
+    assert m.preheat(now, 17.0, 21.0, 5.0, empty).reason["outdoor_source"] == "current"
+    assert m.preheat(now, 17.0, 21.0, None).reason["outdoor_source"] == "model_reference"
+    m._outdoor_ref = None
+    assert m.preheat(now, 17.0, 21.0, None).reason["status"] == "no_outdoor"
 
 
-def test_solve_duration_bisection_when_fixed_point_oscillates():
-    # strongly coupled: plain iteration diverges/oscillates, bisection must converge
-    def minutes_for(tout: float) -> float:
-        return max(0.0, 300.0 - 40.0 * tout)
+def test_seasonal_mean_from_the_archive(trained, run_of):
+    from rtm_core.archive import HourlyArchive
+    from rtm_core.types import HourRow
 
-    def outdoor_for(m: float) -> float:
-        return m / 60.0  # mean outdoor grows 1 K per hour of horizon
-
-    d, _, info = solve_duration(minutes_for, outdoor_for)
-    assert info["method"] == "bisection"
-    assert abs(d - minutes_for(outdoor_for(d))) < 0.5
-
-
-def test_solve_duration_unreachable():
-    d, tout, info = solve_duration(lambda t: None, lambda m: -20.0)
-    assert d is None and tout == -20.0
+    now = run_of("radiator", 14).samples[-1].ts
+    m = trained("radiator", 14)
+    m._outdoor_ref = None
+    a = HourlyArchive()
+    year_ago = int(now.timestamp() - 365 * 86400) // 3600 * 3600
+    a.extend(
+        HourRow(year_ago + 3600 * i, 18.0, 18.0, 18.0, 3.0, None, None, 0.0, 0.0, None, 19.0, 60, 0)
+        for i in range(48)
+    )
+    m.archive = a
+    est = m.preheat(now, 17.0, 21.0, None)
+    assert est.reason["outdoor_source"] == "seasonal_mean"
+    assert est.outdoor_used_c == pytest.approx(3.0)

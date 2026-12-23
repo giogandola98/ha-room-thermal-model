@@ -95,6 +95,34 @@ def lowpass(
     return q
 
 
+def transit_state(
+    u: np.ndarray,
+    tau_min: float,
+    d_rows: int,
+    k: int,
+    step_min: float = 5.0,
+    *,
+    undelayed: np.ndarray | None = None,
+) -> tuple[float, tuple[float, ...]] | None:
+    """Emitter state for a forward simulation that starts at row ``k`` of ``u`` (rows
+    ``< k`` are the past): the undelayed lag state after row ``k − d_rows − 1`` and the
+    inputs of rows ``k − d_rows .. k − 1``, still in transit (they arrive over the first
+    ``d_rows`` rows of the simulation). ``None`` when one of them is unknown or the past
+    is too short. ``undelayed``: ``lowpass(u, tau_min, 0)`` when already computed.
+    """
+    u = np.asarray(u, dtype=float)
+    if d_rows < 0 or k - d_rows < 1 or k > len(u):
+        return None
+    h = u[k - d_rows : k]
+    if not np.isfinite(h).all():
+        return None
+    f = lowpass(u[: k - d_rows], tau_min, 0, step_min) if undelayed is None else undelayed
+    q0 = float(f[k - d_rows - 1])
+    if not math.isfinite(q0):
+        return None
+    return q0, tuple(float(x) for x in h)
+
+
 def hourly_state(u_mean: np.ndarray, tau_min: float, d_min: float) -> np.ndarray:
     """Hour mean of the emitter state from hourly means of ``u`` (consecutive hours).
 

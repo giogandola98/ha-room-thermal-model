@@ -16,7 +16,7 @@ for _p in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1])
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from rtm_core import ModelConfig, RCThermalModel  # noqa: E402
+from rtm_core import ModelConfig, ZoneModel  # noqa: E402
 from rtm_core import synthetic as syn  # noqa: E402
 
 ROOMS = syn.ROOMS
@@ -30,15 +30,15 @@ def synthetic_run(name: str, days: float, windows: bool = False) -> syn.Syntheti
 @cache
 def _trained_state(name: str, days: float, windows: bool) -> dict:
     run = synthetic_run(name, days, windows)
-    model = RCThermalModel(ModelConfig())
+    model = ZoneModel(ModelConfig())
     model.load_history(run.samples, replace=True)
     model.fit(run.samples[-1].ts)
     return model.to_dict()
 
 
-def trained_model(name: str, days: float, windows: bool = False) -> RCThermalModel:
+def trained_model(name: str, days: float, windows: bool = False) -> ZoneModel:
     """Fresh model restored from a cached trained state (tests may not share instances)."""
-    return RCThermalModel.from_dict(_trained_state(name, days, windows), ModelConfig())
+    return ZoneModel.from_dict(_trained_state(name, days, windows), ModelConfig())
 
 
 @pytest.fixture

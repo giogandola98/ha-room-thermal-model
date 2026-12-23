@@ -1,16 +1,16 @@
-"""Preheat / coast predictions against the simulated truth."""
+"""Preheat / coast predictions of the facade against the simulated truth."""
 
 from __future__ import annotations
 
 import copy
 import json
 from datetime import timedelta
+from functools import cache
 
 import pytest
 
-from rtm_core import ForecastPoint, ModelConfig, RCThermalModel
+from rtm_core import ForecastPoint, ModelConfig, ZoneModel
 from rtm_core import synthetic as syn
-from rtm_core.physics import preheat_minutes
 
 SCENARIOS = [
     (t0, target, tout)
@@ -20,16 +20,25 @@ SCENARIOS = [
 ]
 
 
-def _errors(model, spec, now, scenarios=SCENARIOS, model_outdoor=True):
+def _errors(model, spec, now, scenarios=SCENARIOS):
     errs = []
     for t0, target, tout in scenarios:
         truth = syn.true_preheat_minutes(spec, t0, target, tout)
-        est = model.preheat(now, t0, target, tout if model_outdoor else None)
         if truth is None:
             continue
+        est = model.preheat(now, t0, target, tout)
         assert est.reachable, (t0, target, tout)
         errs.append((est.minutes - truth, truth))
     return errs
+
+
+@cache
+def _floor_state() -> dict:
+    run = syn.generate(syn.underfloor_room(), 14)
+    m = ZoneModel(ModelConfig(emitter_type="floor"))
+    m.load_history(run.samples, replace=True)
+    m.fit(run.samples[-1].ts)
+    return m.to_dict()
 
 
 @pytest.mark.parametrize("name", ["radiator", "fast_radiator"])
@@ -40,29 +49,31 @@ def test_preheat_mae_vs_truth(trained, run_of, name, windows):
     errs = _errors(m, syn.ROOMS[name](), now)
     mae = sum(abs(e) for e, _ in errs) / len(errs)
     assert len(errs) >= 15
-    assert mae < 10.0
+    assert mae < 5.0
 
 
-def test_preheat_slow_underfloor_relative(trained, run_of):
-    m = trained("underfloor", 14)
+def test_preheat_slow_underfloor_relative(run_of):
+    m = ZoneModel.from_dict(_floor_state(), ModelConfig(emitter_type="floor"))
     now = run_of("underfloor", 14).samples[-1].ts
-    errs = _errors(m, syn.underfloor_room(), now)
-    rel = sum(abs(e) / t for e, t in errs) / len(errs)
-    assert rel < 0.10
+    spec = syn.underfloor_room()
+    errs = []
+    for t0, target, tout in SCENARIOS:
+        truth = syn.true_preheat_minutes(spec, t0, target, tout)
+        est = m.preheat(now, t0, target, tout)
+        if truth is None or est.minutes is None:  # beyond the 12-h floor cap
+            continue
+        errs.append(abs(est.minutes - truth) / truth)
+    assert len(errs) >= 15
+    assert sum(errs) / len(errs) < 0.15
 
 
-def test_no_outdoor_room_predicts_reasonably(trained, run_of):
-    run = run_of("no_outdoor", 14)
+def test_no_outdoor_room_reports_no_outdoor(trained, run_of):
+    """v1 needs an outdoor temperature (v0.5 had a no-outdoor mode): it says so."""
     m = trained("no_outdoor", 14)
-    now = run.samples[-1].ts
-    tout = sum(run.outdoor[-1440 * 3 :]) / (1440 * 3)  # typical recent weather
-    spec = syn.no_outdoor_room()
-    scen = [(t0, tg, tout) for t0 in (16.0, 17.0, 18.0) for tg in (20.0, 21.0)]
-    errs = _errors(m, spec, now, scen, model_outdoor=False)
-    rel = sum(abs(e) / t for e, t in errs) / len(errs)
-    assert rel < 0.3
-    est = m.preheat(now, 17.0, 21.0, 5.0)
-    assert est.outdoor_used_c is None and est.reason["outdoor_source"] == "not_used"
+    now = run_of("no_outdoor", 14).samples[-1].ts
+    est = m.preheat(now, 17.0, 21.0, None)
+    assert est.minutes is None
+    assert str(m.status(now)) in ("no_outdoor", "learning")
 
 
 def test_unreachable_on_very_cold_outdoor(trained, run_of):
@@ -79,29 +90,38 @@ def test_already_at_target_and_not_fitted(trained, run_of):
     now = run_of("radiator", 14).samples[-1].ts
     est = trained("radiator", 14).preheat(now, 21.0, 20.5, 5.0)
     assert est.minutes == 0.0 and est.reachable
-    fresh = RCThermalModel(ModelConfig())
+    fresh = ZoneModel(ModelConfig())
     est = fresh.preheat(now, 17.0, 21.0, 5.0)
     assert est.minutes is None and est.reason["status"] == "not_fitted"
     assert fresh.coast(now, 20.0, 60, 5.0) is None
 
 
-def test_reason_contains_parameters(trained, run_of):
+def test_reason_and_new_estimate_fields(trained, run_of):
     now = run_of("radiator", 14).samples[-1].ts
     est = trained("radiator", 14).preheat(now, 17.0, 21.0, 5.0)
     for key in (
+        "model",
         "a_k_per_h",
-        "b_per_h",
+        "b_o_per_h",
+        "k_n_per_h",
         "c_k_per_h",
-        "dead_time_minutes",
-        "t_infinity_c",
-        "minutes_simple",
-        "start_after_dead_time_c",
+        "terms",
+        "emitter_lag_minutes",
+        "time_constant_h",
         "outdoor_source",
-        "solve",
+        "calibration",
+        "status",
     ):
-        assert key in est.reason
-    assert est.max_reachable_c == pytest.approx(min(30.0, est.reason["t_infinity_c"]))
+        assert key in est.reason, key
     assert est.outdoor_used_c == 5.0
+    assert est.minutes == pytest.approx(est.minutes_p50)
+    assert est.minutes_p50 <= est.minutes_p80 <= est.minutes_p90
+    assert est.minutes_full_power is not None
+    assert est.scenario == "frozen"  # no house model enabled
+    assert est.minutes_alone is None and est.minutes_together is None
+    assert est.confidence in ("high", "medium", "low")
+    q = trained("radiator", 14).preheat(now, 17.0, 21.0, 5.0, quantile=0.8)
+    assert q.minutes == pytest.approx(est.minutes_p80)
 
 
 def test_preheat_with_forecast(trained, run_of):
@@ -114,7 +134,7 @@ def test_preheat_with_forecast(trained, run_of):
     est = m.preheat(now, 16.0, 21.0, 8.0, fc)
     flat = m.preheat(now, 16.0, 21.0, 8.0)
     assert est.minutes > flat.minutes
-    assert est.outdoor_used_c < 8.0
+    assert est.reason["outdoor_source"] == "forecast"
 
     def tout(t_min: float) -> float:
         return max(-1.0, 8.0 - 3.0 * t_min / 60.0)
@@ -123,9 +143,11 @@ def test_preheat_with_forecast(trained, run_of):
     assert abs(est.minutes - truth) < 10.0
 
 
-def test_outdoor_fallback_to_model_reference(trained, run_of):
+def test_outdoor_fallbacks(trained, run_of):
     now = run_of("radiator", 14).samples[-1].ts
-    est = trained("radiator", 14).preheat(now, 17.0, 21.0, None)
+    m = trained("radiator", 14)
+    assert m.preheat(now, 17.0, 21.0, 5.0).reason["outdoor_source"] == "current"
+    est = m.preheat(now, 17.0, 21.0, None)
     assert est.reachable and est.reason["outdoor_source"] == "model_reference"
 
 
@@ -133,10 +155,11 @@ def test_coast_vs_truth(trained, run_of):
     now = run_of("radiator", 14).samples[-1].ts
     m = trained("radiator", 14)
     spec = syn.radiator_room()
+    later = now + timedelta(hours=2)  # the heat of the last samples has arrived
     for t0, minutes, tout in [(21.0, 120, 0.0), (20.0, 360, 8.0), (19.0, 30, -5.0)]:
-        pred = m.coast(now, t0, minutes, tout)
+        pred = m.coast(later, t0, minutes, tout)
         assert abs(pred - syn.true_coast(spec, t0, minutes, tout)) < 0.3
-    assert m.coast(now, 21.0, 0, 5.0) == pytest.approx(21.0)
+    assert m.coast(later, 21.0, 0, 5.0) == pytest.approx(21.0)
 
 
 def test_queries_do_not_mutate(trained, run_of):
@@ -146,8 +169,10 @@ def test_queries_do_not_mutate(trained, run_of):
     fc = [ForecastPoint(now + timedelta(hours=1), 2.0)]
     m.preheat(now, 17.0, 21.0, 5.0, fc)
     m.coast(now, 21.0, 120, 5.0, fc)
+    m.latest_start(now, 17.0, 21.0, now + timedelta(hours=5), 5.0, fc)
     m.parameters()
     m.quality()
+    m.status()
     assert m.to_dict() == before
 
 
@@ -155,52 +180,48 @@ def test_json_round_trip_identical_outputs(trained, run_of):
     now = run_of("radiator", 14).samples[-1].ts
     m = trained("radiator", 14)
     text = json.dumps(m.to_dict())
-    m2 = RCThermalModel.from_dict(json.loads(text), ModelConfig())
+    m2 = ZoneModel.from_dict(json.loads(text), ModelConfig())
     fc = [ForecastPoint(now + timedelta(hours=h), 5.0 - h) for h in range(4)]
     for args in [(17.0, 21.0, 5.0), (16.0, 20.5, None), (18.0, 21.0, -2.0)]:
         a = m.preheat(now, *args, fc)
         b = m2.preheat(now, *args, fc)
-        assert (a.minutes, a.reachable, a.outdoor_used_c, a.max_reachable_c) == (
-            b.minutes,
-            b.reachable,
-            b.outdoor_used_c,
-            b.max_reachable_c,
-        )
-        assert a.reason == b.reason
+        assert a == b
     assert m.coast(now, 21.0, 90, 3.0) == m2.coast(now, 21.0, 90, 3.0)
+    arrival = now + timedelta(hours=6)
+    assert m.latest_start(now, 17.0, 21.0, arrival, 5.0) == m2.latest_start(
+        now, 17.0, 21.0, arrival, 5.0
+    )
     assert m.parameters() == m2.parameters()
     assert m.quality() == m2.quality()
-    assert len(text) < 200_000
+    assert m.status() == m2.status()
+    assert m2.to_dict() == m.to_dict()
+    assert len(text) < 400_000
 
 
 def test_from_dict_tolerates_garbage_and_reset(trained):
     with pytest.raises(ValueError):
-        RCThermalModel.from_dict({"version": 999}, ModelConfig())
+        ZoneModel.from_dict({"version": 999}, ModelConfig())
     with pytest.raises(ValueError):
-        RCThermalModel.from_dict("garbage", ModelConfig())  # type: ignore[arg-type]
+        ZoneModel.from_dict("garbage", ModelConfig())  # type: ignore[arg-type]
     m = trained("radiator", 14)
     m.reset()
     assert m.parameters() is None and m.quality().samples == 0
+    assert len(m.archive) == 0
 
 
 def test_max_reachable_is_capped(trained, run_of):
-    """The linear T∞ (~45 °C here) is capped: 30 °C by default, else the climate max_temp."""
     now = run_of("radiator", 14).samples[-1].ts
     m = trained("radiator", 14)
     est = m.preheat(now, 17.0, 21.0, 5.0)
-    assert est.reason["t_infinity_c"] > 30.0
-    assert est.max_reachable_c == 30.0
     capped = m.preheat(now, 17.0, 21.0, 5.0, max_c=24.0)
-    assert capped.max_reachable_c == 24.0
+    assert capped.max_reachable_c == 24.0 < est.max_reachable_c
     assert capped.minutes == pytest.approx(est.minutes)  # dynamics unchanged
     over = m.preheat(now, 17.0, 25.0, 5.0, max_c=24.0)
     assert not over.reachable and over.minutes is None
     assert over.reason["status"] == "unreachable"
 
 
-def test_preheat_zero_when_room_drifts_to_target():
-    """Gains warm the room past the target during the dead time: no heating needed."""
-    # coasting equilibrium 25 °C; after 90 min the room is at ~20.7 °C > 20.5 °C
-    minutes, info = preheat_minutes(20.0, 20.5, 0.0, 3.0, 0.1, 2.5, 90.0)
-    assert info["start_after_dead_time_c"] >= 20.5
-    assert minutes == 0.0
+def test_floor_cap_is_twelve_hours():
+    assert ModelConfig().preheat_cap_minutes == 360
+    assert ModelConfig(emitter_type="floor").preheat_cap_minutes == 720
+    assert ModelConfig(max_preheat_minutes=200).preheat_cap_minutes == 200

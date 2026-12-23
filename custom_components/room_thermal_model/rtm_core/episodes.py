@@ -1,4 +1,4 @@
-"""Heating runs, the episode log, thermostat regulation mask, heat-up rate.
+"""Heating runs, the throttling effort rule, the heat-up detector and the episode log.
 
 - :class:`Episode` / :class:`EpisodeLog` (spec §3.6): the permanent log of real heat-ups
   with the minutes the model predicted for them; :mod:`rtm_core.calibrate` turns it into
@@ -10,8 +10,6 @@ heating power ``a`` but dominate the regression and drag ``a`` towards the stead
 loss. Likewise a run with the heat source off (boiler idle, heating season not started)
 looks like "heating with no effect".
 
-- :func:`regulation_mask`: inside every heating run, the rows after the run reached its
-  highest temperature are regulation (or ineffective heating) and are not learnt from.
 - :func:`learning_effort`: a thermostatic valve throttles inside its proportional band
   while the thermostat still reports "heating" (effort 1), so with on/off effort those
   rows have an unknown effort and would teach a heating rate well below the full power.
@@ -22,13 +20,9 @@ looks like "heating with no effect".
   would miss the throttled eco part. Without a setpoint the detection falls back to
   ``APPROACH_BAND_K`` of the run's top (old history). A real effort sensor (valve
   opening, fractional values) measures the throttling and is kept as is.
-- :func:`episode_heating_rate`: the full-effort heating rate measured directly on the
-  heat-up part of real episodes (the room was idle before, the temperature rose), with
-  the loss and gains of the current parameters added back. Robust (median) and
-  independent of the regression, it replaces ``a`` when the two disagree. A heat-up is
-  often reported as several runs separated by short pauses (burner cycling, a valve
-  briefly closing): runs with pauses up to ``MERGE_PAUSE_MINUTES`` form one episode and
-  the measured rate is divided by the duty cycle of the effort over the climb.
+- :func:`detect_heatups` / :func:`heatup_episodes`: the real heat-ups of a ring and their
+  episode-log entries (heating runs with pauses up to ``MERGE_PAUSE_MINUTES`` are one
+  heat-up). Heating runs without effect are :func:`rtm_core.features.ineffective_mask`'s.
 """
 
 from __future__ import annotations
@@ -101,21 +95,6 @@ def merged_runs(
     return out
 
 
-def regulation_mask(grid: Grid, tolerance_k: float = PLATEAU_TOLERANCE_K) -> list[bool]:
-    """True for heating rows after the run's maximum temperature (minus tolerance)."""
-    mask = [False] * len(grid)
-    ind = grid.indoor
-    for k, j in heating_runs(grid):
-        temps = [(i, t) for i in range(k, j + 1) if (t := ind[i]) is not None]
-        if not temps:
-            continue
-        top = max(t for _, t in temps)
-        reach = next(i for i, t in temps if t >= top - tolerance_k)
-        for i in range(reach + 1, j + 1):
-            mask[i] = True
-    return mask
-
-
 def on_off_effort(effort: list[float | None]) -> bool:
     """True when the effort is reported on/off (``hvac_action``), not a measured opening.
 
@@ -148,7 +127,7 @@ def learning_effort(
 ) -> list[float | None]:
     """Effort to learn from, None where the reported effort is not the heat delivered.
 
-    - ``regulation`` rows (see :func:`regulation_mask`);
+    - ``regulation`` rows (caller-supplied, e.g. regulation plateaus);
     - with on/off effort, every reported-heating row (any effort > 0, so short blips too)
       that is throttling. A row with a *known* setpoint throttles when the room is within
       ``setpoint_band_k`` below that setpoint; a row without one falls back to ``band_k``
@@ -183,102 +162,6 @@ def learning_effort(
             elif t >= top_cut:
                 effort[i] = None
     return effort
-
-
-@dataclass
-class EpisodeRate:
-    a_k_per_h: float  # median full-effort heating rate (loss and gains added back)
-    episodes: int
-    rates: list[float]
-
-
-def episode_heating_rate(
-    grid: Grid,
-    b: float,
-    c: float,
-    d_steps: int,
-    use_outdoor: bool,
-    min_episodes: int = 2,
-) -> EpisodeRate | None:
-    """Median ``a`` over heat-up episodes, or None with fewer than ``min_episodes``.
-
-    Episode: a heating run (pauses ≤ ``MERGE_PAUSE_MINUTES`` merged, see
-    :func:`merged_runs`) preceded by at least ``d_steps + 1`` rows without heating.
-    The heat-up part goes from ``start + d_steps`` (heat has arrived) to the row at which
-    the valve starts throttling, i.e. the room reaches its setpoint band (``SETPOINT_BAND_K``
-    below the known setpoint) or, with no setpoint, ``EPISODE_TOP_BAND_K`` below the run's top.
-    When the run opens with the valve already throttling against a lower setpoint (overnight
-    eco held around ~17 °C before the morning comfort target), those leading throttled rows
-    are skipped and only the genuine full-power climb is measured. The heat-up must last
-    ``MIN_EPISODE_MINUTES`` and rise by ``MIN_EPISODE_RISE_K``. Over that part
-    ``a = (ΔT/Δt + b·(mean T − mean Tout) − c) / duty`` where ``duty`` is the mean effort
-    that acted on the climb (``u[i − d]``; 1 for an uninterrupted run).
-    """
-    eff, ind, out, exc = grid.effort, grid.indoor, grid.outdoor, grid.excluded
-    setpoint = _setpoint_column(grid)
-    step_h = grid.step_minutes / 60.0
-    pre = d_steps + 1
-    rates: list[float] = []
-    on_off = on_off_effort(eff)
-    band = EPISODE_TOP_BAND_K if on_off else 1e-9
-    for k, j in merged_runs(grid):
-        if k < pre or any(e is None or e > ON_EFFORT for e in eff[k - pre : k]):
-            continue
-        s = k + d_steps
-        if s > j:
-            continue
-        seg = range(s, j + 1)
-        if any(exc[i] or ind[i] is None for i in seg):
-            continue
-        top = max(ind[i] for i in seg)  # type: ignore[type-var]
-
-        def throttling(i: int, top: float = top) -> bool:
-            """True where a reported-heating row is really the valve throttling."""
-            if not on_off:
-                return ind[i] >= top - band  # type: ignore[operator]
-            sp = setpoint[i]
-            if sp is not None:
-                return ind[i] >= sp - SETPOINT_BAND_K  # type: ignore[operator]
-            return ind[i] >= top - band  # type: ignore[operator]
-
-        # skip a throttled opening (eco regulation at a lower setpoint), then take the
-        # genuine full-power climb up to where the valve starts throttling again
-        start = s
-        while start <= j and throttling(start):
-            start += 1
-        if start > j:
-            continue
-        e_end = start
-        while e_end < j and not throttling(e_end + 1):
-            e_end += 1
-        if e_end < j and throttling(e_end + 1):
-            e_end += 1  # include the row that just reached the setpoint band
-        # the rise starts at the lowest temperature of the kept climb
-        s = min(range(start, e_end + 1), key=lambda i: ind[i])  # type: ignore[arg-type,return-value]
-        dur_h = (e_end - s) * step_h
-        rise = ind[e_end] - ind[s]  # type: ignore[operator]
-        if dur_h * 60.0 < MIN_EPISODE_MINUTES or rise < MIN_EPISODE_RISE_K:
-            continue
-        temps = [ind[i] for i in range(s, e_end + 1)]
-        mean_t = sum(temps) / len(temps)  # type: ignore[arg-type]
-        if use_outdoor:
-            outs = [v for i in range(s, e_end + 1) if (v := out[i]) is not None]
-            if not outs:
-                continue
-            mean_out = sum(outs) / len(outs)
-        else:
-            mean_out = 0.0
-        acting = [eff[i - d_steps] for i in range(s, e_end)]
-        duty = sum(e for e in acting if e is not None) / len(acting)
-        if duty < MIN_DUTY:
-            continue
-        rates.append((rise / dur_h + b * (mean_t - mean_out) - c) / min(1.0, duty))
-    if len(rates) < min_episodes:
-        return None
-    srt = sorted(rates)
-    n = len(srt)
-    med = srt[n // 2] if n % 2 else 0.5 * (srt[n // 2 - 1] + srt[n // 2])
-    return EpisodeRate(med, n, [round(r, 4) for r in rates])
 
 
 # ----- episode log (spec §3.6) ---------------------------------------------------------

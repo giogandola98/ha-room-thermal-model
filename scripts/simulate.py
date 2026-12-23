@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Learning-curve simulation of the Heatcast on synthetic rooms.
+"""Learning-curve simulation of Heatcast (v1 ``ZoneModel``) on synthetic rooms.
 
 Standalone: imports only ``rtm_core`` (no Home Assistant). For each synthetic room the
 raw samples are fed online with ``add_sample``; every simulated hour ``fit_due`` is
 checked and a fit runs when due and at least ``--fit-hours`` have passed since the
 previous one (hourly fits for 30 days × 3 rooms would take minutes of CPU).
 
-Per day it prints the learnt parameters, the holdout forecast RMSE vs the persistence
-baseline, the heat-up duration MAE, the maturity and the preheat error versus the
-simulated truth for a reference scenario (17 → 21 °C at the current outdoor mean).
+Per day it prints the learnt parameters, the held-out (rolling-origin) 3-hour RMSE vs
+the persistence baseline, the heat-up duration MAE, the maturity, the status and the
+full-power preheat error versus the simulated truth for a reference scenario
+(17 → 21 °C at the current outdoor mean).
 
     python scripts/simulate.py [--days 30] [--fit-hours 24]
 """
@@ -25,7 +26,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parent.parent / "custom_components" / "room_thermal_model")
 )
 
-from rtm_core import ModelConfig, RCThermalModel  # noqa: E402
+from rtm_core import ModelConfig, ZoneModel  # noqa: E402
 from rtm_core import synthetic as syn  # noqa: E402
 
 REF_START_C = 17.0
@@ -39,14 +40,15 @@ def _fmt(v: float | None, spec: str = ".2f") -> str:
 
 def run_room(spec: syn.RoomSpec, days: int, fit_hours: float) -> dict[int, float | None]:
     run = syn.generate(spec, days)
-    model = RCThermalModel(ModelConfig())
+    emitter = "floor" if "floor" in spec.name else "radiator"
+    model = ZoneModel(ModelConfig(emitter_type=emitter))
     print(
         f"\n=== {spec.name}: true a={spec.a} b={spec.b} (tau {1 / spec.b:.1f} h) "
         f"c={spec.c} d={spec.dead_time_minutes:.0f} min, outdoor={spec.has_outdoor}"
     )
     print(
         " day      a      b(tau h)       c     d   rmse/base    durMAE  mat   "
-        "preheat pred/true (err)"
+        "status        preheat pred/true (err)"
     )
     errors: dict[int, float | None] = {}
     next_hour = run.start + timedelta(hours=1)
@@ -80,7 +82,7 @@ def run_room(spec: syn.RoomSpec, days: int, fit_hours: float) -> dict[int, float
     return errors
 
 
-def _report(model: RCThermalModel, run: syn.SyntheticRun, spec: syn.RoomSpec, now, day: int):
+def _report(model: ZoneModel, run: syn.SyntheticRun, spec: syn.RoomSpec, now, day: int):
     p = model.parameters()
     q = model.quality()
     m = run.minute(now)
@@ -91,15 +93,16 @@ def _report(model: RCThermalModel, run: syn.SyntheticRun, spec: syn.RoomSpec, no
     pred_s = "  -  "
     if p is not None:
         est = model.preheat(now, REF_START_C, REF_TARGET_C, tout if spec.has_outdoor else None)
-        if est.minutes is not None and truth is not None:
-            err = est.minutes - truth
-            pred_s = f"{est.minutes:5.0f}/{truth:4.0f} ({err:+5.1f})"
+        full = est.minutes_full_power  # the truth is the full-power climb (no calibration)
+        if full is not None and truth is not None:
+            err = full - truth
+            pred_s = f"{full:5.0f}/{truth:4.0f} ({err:+5.1f})"
         print(
             f" {day:3d} {p.heating_rate_k_per_h:6.2f} {p.loss_rate_per_h:6.3f}"
             f"({p.time_constant_hours:5.1f}) {p.gains_k_per_h:6.2f} {p.dead_time_minutes:5.0f}"
             f"  {_fmt(q.rmse_c)}/{_fmt(q.baseline_rmse_c)}"
             f"  {_fmt(q.duration_mae_minutes, '6.1f')}"
-            f"  {q.maturity:4.2f}   {pred_s}"
+            f"  {q.maturity:4.2f}   {model.status(now).value:<12s}  {pred_s}"
         )
     else:
         print(f" {day:3d}  (not fitted yet)")

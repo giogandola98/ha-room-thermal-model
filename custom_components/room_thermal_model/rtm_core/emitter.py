@@ -101,7 +101,8 @@ def open_loop_data(
     require: Sequence[str] = (),
 ) -> OpenLoopData:
     """:class:`OpenLoopData` of ``ring``: heating starts every 30 minutes (``u`` > 0.05 in
-    some row of the 3 hours, known measured ``T`` at the start).
+    some row of the 3 hours, known measured ``T`` at the start, no window opening in the
+    3 hours).
 
     A start is kept only when every ``q`` in ``qs`` is known over its 3 hours and, for each
     input named in ``require`` (``"neighbor"`` → ``nb``, ``"solar"`` → ``sun``), that input
@@ -126,6 +127,9 @@ def open_loop_data(
     starts = np.arange(0, n - h_rows, stride)
     idx = starts[:, None] + np.arange(h_rows)[None, :]
     keep = (np.nan_to_num(u)[idx] > HEATING_U).any(axis=1) & np.isfinite(t[starts])
+    # a window opening inside the 3 hours: its loss is not modelled, the rest of the
+    # trajectory would carry it
+    keep &= ~np.asarray(prep.window, dtype=bool)[idx].any(axis=1)
     for q in qs:
         keep &= np.isfinite(np.asarray(q)[idx]).all(axis=1)
     for name, arr in (("neighbor", nb_a), ("solar", sun_a)):
@@ -213,8 +217,9 @@ def open_loop_sse(
     update, inputs held over each row: ``q`` = the emitter state of the row, the
     measured-effort :func:`lowpass`; measured outdoor, neighbour, sun; only the terms in
     ``p.terms``). Returns ``(sum of squared errors, number of points)`` against the
-    measured ``T`` at rows ``start+1 .. start+h_rows``. Runs with a non-finite needed
-    value are skipped. ``starts`` defaults to ``data.starts``.
+    measured ``T`` at rows ``start+1 .. start+h_rows``, each run up to its first
+    non-finite measured ``T``; runs with a non-finite input are skipped. ``starts``
+    defaults to ``data.starts``.
     """
     starts = data.starts if starts is None else starts
     h_rows = data.h_rows
@@ -226,16 +231,22 @@ def open_loop_sse(
     zero = np.zeros_like(out)
     nb_a = data.nb if (data.nb is not None and k_n > 0) else zero
     sun_a = data.sun if (data.sun is not None and s > 0) else zero
-    ok = np.isfinite(t[idx]).all(axis=1)
+    ok = np.isfinite(t[idx[:, 0]])
     for arr in (q, out, nb_a, sun_a):
         ok &= np.isfinite(arr[idx[:, :-1]]).all(axis=1)
     idx = idx[ok]
+    if not len(idx):
+        return 0.0, 0
     rows = idx[:, :-1]
     T = room_rollout(p, t[idx[:, 0]], q[rows], out[rows], nb_a[rows], sun_a[rows], data.step_min)
-    sse = 0.0
-    for j in range(h_rows):
-        sse += float(((T[:, j] - t[idx[:, j + 1]]) ** 2).sum())
-    return sse, int(ok.sum()) * h_rows
+    # each run is scored up to its first unusable measured T (missing, excluded, window,
+    # throttled): the rows after it are not the free response the simulation describes.
+    # Requiring complete runs instead leaves a room that regulates at a setpoint nearly
+    # every time it heats (eco → comfort on a valve) without any score.
+    meas = t[idx[:, 1:]]
+    valid = np.cumprod(np.isfinite(meas), axis=1).astype(bool)
+    err = np.where(valid, T - np.nan_to_num(meas), 0.0)
+    return float((err**2).sum()), int(valid.sum())
 
 
 def window_sse(p: ZoneParams, windows: Windows) -> tuple[float, float]:

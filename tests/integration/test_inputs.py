@@ -17,7 +17,7 @@ from custom_components.room_thermal_model.inputs import (
     indoor_temperature,
     outdoor_temperature,
 )
-from custom_components.room_thermal_model.rtm_core import ModelConfig, RCThermalModel
+from custom_components.room_thermal_model.rtm_core import ModelConfig, ZoneModel
 from custom_components.room_thermal_model.rtm_core.grid import ts_of
 
 from .conftest import CLIMATE, EFFORT, MISSING, OUTDOOR, ROOM, WEATHER, climate_attrs
@@ -245,9 +245,9 @@ def test_history_does_not_fill_downtime() -> None:
     assert samples[-1].ts <= T0 + timedelta(hours=3, minutes=10)
     assert samples[-1].indoor_c == 17.0
 
-    model = RCThermalModel(ModelConfig())
+    model = ZoneModel(ModelConfig())
     model.load_history(samples, replace=True)
-    grid = model._grid
+    grid = model.ring
     downtime = [
         grid.indoor[k]
         for k in range(len(grid))

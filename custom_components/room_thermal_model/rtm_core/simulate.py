@@ -62,7 +62,10 @@ class Inputs(NamedTuple):
     now (``sun`` ``None`` = no sun). ``nb0``: neighbour mean now (``None`` or NaN =
     unknown: imputed as the room temperature now, held frozen, so the exchange starts at
     0). ``q0``: emitter state now (0..1). ``floor_c``: setback floor the thermostat holds
-    (``None`` = none).
+    (``None`` = none). ``u_transit``: the inputs of the last ``d`` minutes (one per
+    5-minute step, oldest first), still on their way (:func:`rtm_core.lag.transit_state`);
+    then ``q0`` is the lag state before them. ``None`` (or a length other than the dead
+    time in steps): the input in transit is taken as the steady input of state ``q0``.
     """
 
     out: Callable[[float], float]
@@ -70,6 +73,7 @@ class Inputs(NamedTuple):
     sun: Callable[[float], float] | None
     q0: float
     floor_c: float | None
+    u_transit: tuple[float, ...] | None = None
 
 
 def _rows(minutes: float) -> int:
@@ -164,7 +168,13 @@ def trajectory(
         else np.zeros(n)
     )
     d_rows = int(round(p.d_min / STEP_MIN))
-    q = lowpass(_plan_u(plan, n), p.tau_h_min, d_rows, STEP_MIN, q0=inp.q0)
+    u = _plan_u(plan, n)
+    h = inp.u_transit
+    if d_rows and h is not None and len(h) == d_rows:
+        q = lowpass(np.r_[np.asarray(h, dtype=float), u], p.tau_h_min, d_rows, STEP_MIN, q0=inp.q0)
+        q = q[d_rows:]
+    else:
+        q = lowpass(u, p.tau_h_min, d_rows, STEP_MIN, q0=inp.q0)
     if n == 0:
         return np.array([float(t0_c)])
     coupled = house is not None and house.enabled and k_n > 0 and scenario in ("together", "alone")

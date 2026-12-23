@@ -8,9 +8,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, fields
+from datetime import datetime, timedelta
 from typing import Any
+
+UNREACHABLE_MARGIN_K = 0.5  # an unreachable target becomes max reachable − this
+LEAD_MAX_ITERATIONS = 10
+LEAD_TOLERANCE_MINUTES = 0.5
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,32 @@ class ModelConfig:
     # Outdoor temperature changes slowly and is often reported sparsely (weather entity):
     # its last value is carried forward for longer than indoor/effort values.
     outdoor_max_gap_minutes: float = 180.0
+    # v1 (ZoneModel): emitter type of the zone (lag grid of the emitter search:
+    # "radiator", "convector", "floor") and the pre-heat horizon cap in minutes (None =
+    # 360, 720 for floor heating; spec §3.3)
+    emitter_type: str = "radiator"
+    max_preheat_minutes: float | None = None
+
+    @classmethod
+    def from_mapping(cls, data: Any) -> ModelConfig:
+        """Config from a stored or dumped ``asdict`` mapping: keys this version does not
+        know (or a value of the wrong kind) are dropped, so a document of another version
+        still gives a config."""
+        if not isinstance(data, dict):
+            return cls()
+        known = {f.name for f in fields(cls)}
+        kw = {k: v for k, v in data.items() if k in known}
+        try:
+            return cls(**kw)
+        except (TypeError, ValueError):
+            return cls()
+
+    @property
+    def preheat_cap_minutes(self) -> float:
+        """Horizon cap of the pre-heat simulation (spec §3.3)."""
+        if self.max_preheat_minutes is not None:
+            return float(self.max_preheat_minutes)
+        return 720.0 if self.emitter_type == "floor" else 360.0
 
 
 @dataclass(frozen=True)
@@ -93,6 +123,14 @@ class PreheatEstimate:
     minutes_full_power: float | None = None
     minutes_p50: float | None = None
     minutes_p80: float | None = None
+    # v1: calibrated p90, the house scenario used and the minutes under each scenario
+    # (None without a companion node: nothing to choose), and a confidence word
+    # ("high" = ready, "medium" = provisional, "low" otherwise)
+    minutes_p90: float | None = None
+    minutes_alone: float | None = None
+    minutes_together: float | None = None
+    scenario: str | None = None
+    confidence: str | None = None
 
 
 @dataclass
@@ -180,6 +218,84 @@ class ThermalModel(ABC):
         ``floor_c``: the thermostat holds this setpoint (a setback), so the room does not
         cool below it. None when the model is not usable (not fitted, unreliable).
         """
+
+    def latest_start(
+        self,
+        now: datetime,
+        start_c: float,
+        target_c: float,
+        arrival: datetime,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+        max_c: float | None = None,
+        quantile: float | None = None,
+        scenario: str = "auto",
+        *,
+        floor_c: float | None = None,
+        margin_k: float = UNREACHABLE_MARGIN_K,
+        max_iterations: int = LEAD_MAX_ITERATIONS,
+        tolerance_minutes: float = LEAD_TOLERANCE_MINUTES,
+    ) -> float | None:
+        """Latest start of full heating, in minutes from ``now``, that still has the room
+        at ``target_c`` at ``arrival``; ``None`` when no start can be determined (no
+        outdoor data, unreliable model). ``arrival − start`` is the lead (the heat-up
+        time): a start ≤ 0 means it should already have started, ``−x`` = ``x`` minutes
+        ago (the lead is then the full heat-up from now, as in v0.5).
+
+        The room coasts until the start, not below ``floor_c`` (a setback the thermostat
+        holds). An unreachable target is replaced by the maximum reachable temperature
+        minus ``margin_k``. ``quantile`` selects the duration quantile (None = central).
+
+        This default works on any model through :meth:`preheat` and :meth:`coast` (the
+        v0.5 fixed point: lead → start temperature after coasting → new duration);
+        :class:`rtm_core.model.ZoneModel` overrides it with the forward simulator.
+        """
+        total = (arrival - now).total_seconds() / 60.0
+        estimate = self.preheat(now, start_c, target_c, outdoor_c, forecast, max_c)
+        goal = target_c
+        if estimate.minutes is None:
+            if (
+                estimate.reachable
+                or estimate.reason.get("status") in ("no_outdoor", "unreliable")
+                or estimate.max_reachable_c is None
+            ):
+                return None
+            goal = estimate.max_reachable_c - margin_k
+            estimate = self.preheat(now, start_c, goal, outdoor_c, forecast, max_c)
+            if estimate.minutes is None:
+                return 0.0  # already near the maximum: start now
+        if quantile is not None:
+            estimate = self.preheat(now, start_c, goal, outdoor_c, forecast, max_c, quantile)
+            if estimate.minutes is None:
+                return None
+        assert estimate.minutes is not None
+        lead = max(0.0, estimate.minutes)
+        # From a future start the forecast describes the outdoor temperature; the value
+        # measured now would wrongly anchor the curve there.
+        future_outdoor = None if any(p.outdoor_c is not None for p in forecast) else outdoor_c
+        for _ in range(max_iterations):
+            wait = total - lead
+            if wait <= 0:
+                break
+            t_start = self.coast(now, start_c, wait, outdoor_c, forecast, floor_c=floor_c)
+            if t_start is None:
+                break
+            nxt = self.preheat(
+                now + timedelta(minutes=wait),
+                t_start,
+                goal,
+                future_outdoor,
+                forecast,
+                max_c,
+                quantile=quantile,
+            ).minutes
+            if nxt is None:
+                break
+            converged = abs(nxt - lead) < tolerance_minutes
+            lead = nxt
+            if converged:
+                break
+        return total - lead
 
     def hold_cost(self, target_c: float, outdoor_c: float | None) -> tuple[float, float] | None:
         """(K/h lost while holding ``target_c``, share of full power needed) or None."""

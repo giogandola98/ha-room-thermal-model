@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from .base import ModelConfig, Sample, ThermalModel
+from .base import ForecastPoint, ModelConfig, Sample, ThermalModel
 from .episodes import (  # noqa: F401  (re-exported: the one heat-up rule)
     EFFORT_ON,
     MAX_PAUSE_ROWS,
@@ -148,6 +148,98 @@ def predict_heatups(model: ThermalModel, ring: Grid, ups: Sequence[HeatUp]) -> l
     return out
 
 
+def _folds(protocol: str, t_start: float, t_end: float) -> list[tuple[float, float]]:
+    """Scored intervals ``[lo, hi)`` of a protocol (see :func:`evaluate_model`)."""
+    if protocol == "block":
+        length = BLOCK_DAYS * 86400.0
+        return [
+            (t_start + i * length, t_start + (i + 1) * length)
+            for i in range(math.ceil((t_end - t_start) / length))
+        ]
+    step = REFIT_DAYS * 86400.0
+    first = t_start + WARMUP_DAYS * 86400.0
+    return [
+        (first + i * step, first + (i + 1) * step)
+        for i in range(max(0, math.ceil((t_end - first) / step)))
+    ]
+
+
+def evaluate_open_loop(
+    factory: Callable[[], ThermalModel],
+    run: SyntheticRun,
+    horizon_h: int = 6,
+) -> dict[str, Any]:
+    """Open-loop coasting error ``horizon_h`` hours ahead on one synthetic run, rolling
+    protocol (the folds of :func:`evaluate_model`: after ``WARMUP_DAYS`` a model fitted
+    on all earlier data predicts the origins of the next ``REFIT_DAYS``). The samples up
+    to each origin are fed to the model (``add_sample``, no refit) before it predicts, so
+    the state it starts from (emitter heat still on its way, current neighbour) is the
+    origin's.
+
+    Origins are every hour whose next ``horizon_h`` hours have no heating (the
+    ``"coast"`` origins of :func:`open_loop_errors`); the prediction is ``model.coast`` from the
+    measured indoor temperature, with the recorded outdoor temperature of those hours as
+    an hourly forecast (both models get the same outdoor knowledge). Returns ``n``,
+    ``bias``, ``mae``, ``rmse`` (K) of predicted − actual and the persistence ``rmse``
+    on the same origins (``persistence_rmse``).
+    """
+    cfg = ModelConfig()
+    ring = resample(run.samples, cfg.step_minutes, cfg.max_gap_minutes, cfg.outdoor_max_gap_minutes)
+    empty = {"n": 0, "bias": None, "mae": None, "rmse": None, "persistence_rmse": None}
+    if ring.start_ts is None:
+        return empty
+    per_h = round(60.0 / ring.step_minutes)
+    stamped = [(s.ts.timestamp(), s) for s in run.samples]
+    errs: list[float] = []
+    pers: list[float] = []
+    for lo, hi in _folds("rolling", ring.start_ts, ring.end_ts or ring.start_ts):
+        k_lo = max(0, math.ceil((lo - ring.start_ts) / ring.step_s - 1e-9))
+        k_hi = min(len(ring), math.ceil((hi - ring.start_ts) / ring.step_s - 1e-9))
+        if k_lo >= k_hi:
+            continue
+        train = [s for t, s in stamped if t < lo]
+        if not train:
+            continue
+        model = factory()
+        model.load_history(train, replace=True)
+        model.fit(dt_of(lo))
+        feed = [(t, s) for t, s in stamped if lo <= t < hi]
+        fed = 0
+        steps = horizon_h * per_h
+        for k in range(k_lo - k_lo % per_h, k_hi, per_h):
+            if k < k_lo:
+                continue
+            while fed < len(feed) and feed[fed][0] <= ring.ts(k):  # the state up to k
+                model.add_sample(feed[fed][1])
+                fed += 1
+            t0 = ring.indoor[k]
+            then_k = k + steps
+            if t0 is None or then_k >= len(ring) or (t1 := ring.indoor[then_k]) is None:
+                continue
+            if any(_heating(ring, i) for i in range(k, then_k + 1)):
+                continue
+            fc = [
+                ForecastPoint(dt_of(ring.ts(j)), v)
+                for j in range(k, min(len(ring), then_k + 1), per_h)
+                if (v := ring.outdoor[j]) is not None
+            ]
+            p = model.coast(dt_of(ring.ts(k)), t0, steps * ring.step_minutes, ring.outdoor[k], fc)
+            if p is None:
+                continue
+            errs.append(p - t1)
+            pers.append(t0 - t1)
+    if not errs:
+        return empty
+    n = len(errs)
+    return {
+        "n": n,
+        "bias": sum(errs) / n,
+        "mae": sum(abs(e) for e in errs) / n,
+        "rmse": math.sqrt(sum(e * e for e in errs) / n),
+        "persistence_rmse": math.sqrt(sum(e * e for e in pers) / n),
+    }
+
+
 def evaluate_model(
     factory: Callable[[], ThermalModel],
     run: SyntheticRun,
@@ -180,20 +272,7 @@ def evaluate_model(
     stamped = [(s.ts.timestamp(), s) for s in run.samples]
     pred: list[float | None] = []
     actual: list[float] = []
-    if protocol == "block":
-        length = BLOCK_DAYS * 86400.0
-        folds = [
-            (t_start + i * length, t_start + (i + 1) * length)
-            for i in range(math.ceil((t_end - t_start) / length))
-        ]
-    else:
-        step = REFIT_DAYS * 86400.0
-        first = t_start + WARMUP_DAYS * 86400.0
-        folds = [
-            (first + i * step, first + (i + 1) * step)
-            for i in range(max(0, math.ceil((t_end - first) / step)))
-        ]
-    for lo, hi in folds:
+    for lo, hi in _folds(protocol, t_start, t_end):
         chunk = [u for u in ups if lo <= ring.ts(u.k0) < hi]
         if not chunk:
             continue
