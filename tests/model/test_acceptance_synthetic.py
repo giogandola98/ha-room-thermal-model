@@ -4,8 +4,10 @@ baseline, rolling protocol, seeds 1–3.
 Bound of every case: ``max(1.10 × v0.5, 1.05 × oracle)``. The oracle is the same metric,
 scored on the same protocol and inputs by the room's true synthetic parameters
 (:class:`_Oracle`). A model that recovers the truth must not fail because v0.5's bias
-happened to help (fast_radiator_room seed 1: v0.5 4.77, oracle 6.75, v1 6.69 min).
-Each test prints the bound that applied.
+happened to help (fast_radiator_room seed 1: v0.5 4.77, oracle 6.68, v1 6.69 min).
+The oracle bound only applies to rooms the a/b/c/d oracle describes: no valve band
+(``trv_band_k == 0``) and no burner cycling (``burner_duty == 1``); the others use
+1.10 × v0.5 only. Each test prints the bound that applied.
 
 - heat-up MAE (``baseline_v05.json``);
 - 6-h open-loop coasting RMSE (``baseline_v05_open_loop.json``);
@@ -77,9 +79,17 @@ class _Oracle:
         )
 
 
+def _oracle_describes(spec: syn.RoomSpec) -> bool:
+    """Whether the a/b/c/d oracle is the room's physics (no valve band, no burner
+    cycling)."""
+    return spec.trv_band_k == 0 and spec.burner_duty == 1
+
+
 @cache
 def _oracle(kind: str, name: str, seed: int) -> dict:
     spec = SCENARIOS[name](seed=seed)
+    if not _oracle_describes(spec):
+        return {"mae": None, "rmse": None}
     if kind == "mae":
         return evaluate_model(lambda: _Oracle(spec), _run(name, seed), "rolling")
     return evaluate_open_loop(lambda: _Oracle(spec), _run(name, seed), OPEN_LOOP_H)
@@ -135,3 +145,12 @@ def test_v1_six_hour_open_loop_rmse_is_within_the_acceptance_bound(name, seed):
     bound, which = _bound(base["rmse"], _oracle("rmse", name, seed)["rmse"])
     print(f"\n{name}/{seed} RMSE {res['rmse']:.3f} <= {bound:.3f}: {which}")
     assert res["rmse"] <= bound, (res, which)
+
+
+def test_the_oracle_bound_is_only_for_rooms_the_oracle_describes():
+    """The a/b/c/d oracle has no valve band and no burner cycling: rooms with either
+    use 1.10 × v0.5 only."""
+    for name in ("trv_room", "trv_cycling_room", "trv_eco_comfort_room"):
+        assert _oracle("mae", name, 1)["mae"] is None, name
+        assert _oracle("rmse", name, 1)["rmse"] is None, name
+    assert _oracle("mae", "fast_radiator_room", 1)["mae"] is not None
