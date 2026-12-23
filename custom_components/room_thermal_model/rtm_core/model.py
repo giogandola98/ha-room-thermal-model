@@ -269,6 +269,8 @@ class ZoneModel(ThermalModel):
         self._seasonal_c: float | None = None
         self._seasonal_amp = 0.0
         self._seasonal_days: dict[int, float] = {}
+        self._fit_ring: FineRing | None = None
+        self._fit_cols: dict[str, np.ndarray] = {}
         self._calibration = Calibration.from_log(self.log, 0.0)
 
     # -- data ingestion -------------------------------------------------------------------
@@ -534,6 +536,19 @@ class ZoneModel(ThermalModel):
             return np.asarray(self._seasonal_at(self._ring_ts(ring)), dtype=float)
         return out
 
+    def _col(self, ring: FineRing, name: str) -> np.ndarray:
+        """``indoor`` / ``effort`` / ``out`` of ``ring`` as a float array. Memoised for
+        the fit's snapshot (:attr:`_fit_ring`, unchanged while the fit runs): rolling
+        origin and the episode log read them per origin. Never memoised for the live
+        ring, which changes."""
+        if ring is not self._fit_ring:
+            return self._out(ring) if name == "out" else nan_array(getattr(ring, name))
+        if name not in self._fit_cols:
+            self._fit_cols[name] = (
+                self._out(ring) if name == "out" else nan_array(getattr(ring, name))
+            )
+        return self._fit_cols[name]
+
     def _seasonal_cols(self, cols: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         """Archive columns with the seasonal profile as the outdoor sensor (mid-hour)."""
         if self._seasonal_c is None or not len(cols.get("ts", ())):
@@ -626,11 +641,11 @@ class ZoneModel(ThermalModel):
 
     def _pipeline(self, ring: FineRing, cols: dict[str, np.ndarray], quantum: float):
         """Window builders of ``ring`` + archive ``cols`` per lag (memoised)."""
-        out = self._out(ring)
+        out = self._col(ring, "out")
         nb_a = nan_array(ring.neighbor)
         nb = nb_a if np.isfinite(nb_a).any() else None
         prep = prepare_ring(ring)
-        u = nan_array(ring.effort)
+        u = self._col(ring, "effort")
         step = ring.step_minutes
         has_archive = len(cols.get("ts", ())) > 0
         memo_q: dict[tuple[float, int], np.ndarray] = {}
@@ -675,10 +690,17 @@ class ZoneModel(ThermalModel):
         return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
 
     def fit(self, now: datetime) -> dict[str, Any]:
+        try:
+            return self._fit(now)
+        finally:
+            self._fit_ring, self._fit_cols = None, {}
+
+    def _fit(self, now: datetime) -> dict[str, Any]:
         t_start = time.perf_counter()
         now_ts = ts_of(now)
         self._last_fit_ts = now_ts
         ring = self._ring.snapshot()  # samples keep arriving while the executor runs
+        self._fit_ring, self._fit_cols = ring, {}
         self._flag_windows(ring)  # the fit's own copy: never the live ring or the archive
         self._data_end_at_fit = ring.end_ts
         if ring.start_ts is None or not len(ring):
@@ -694,6 +716,7 @@ class ZoneModel(ThermalModel):
             self._seasonal_c, self._seasonal_amp, self._seasonal_days = self._learn_seasonal(
                 ring, quantum, now_ts
             )
+            self._fit_cols.pop("out", None)
             cols = self._seasonal_cols(cols)
         else:
             self._seasonal_c, self._seasonal_amp, self._seasonal_days = None, 0.0, {}
@@ -737,7 +760,8 @@ class ZoneModel(ThermalModel):
             # c at its clip is not a pure level offset, so it is left alone
             self._seasonal_c += new.c / new.b_o
             new = new._replace(c=0.0)
-            out = self._out(ring)
+            self._fit_cols.pop("out", None)
+            out = self._col(ring, "out")
             cols = self._seasonal_cols(cols)
         better_by = self._better_by(ring, out, nb, prep, new)
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
@@ -827,11 +851,11 @@ class ZoneModel(ThermalModel):
         """``simulate(params, ring, k, minutes, plan)`` of :func:`rolling_origin`: open loop
         from row ``k`` with the recorded outdoor, the neighbours frozen at row ``k`` and
         the emitter state of the ring at row ``k``."""
-        out = self._out(ring)
+        out = self._col(ring, "out")
         n = len(ring)
         t0 = ring.indoor[k]
         assert t0 is not None
-        q0, h = self._transit(p, nan_array(ring.effort), k)
+        q0, h = self._transit(p, self._col(ring, "effort"), k, ring)
         fwd = out[k:]
         known = np.flatnonzero(np.isfinite(fwd))
         if known.size == 0:
@@ -855,9 +879,9 @@ class ZoneModel(ThermalModel):
         last = max((ep.ts for ep in self.log.entries if not ep.legacy), default=None)
         # the newest logged heat-up is re-evaluated (it may have been in progress)
         since = self._history[0][0] if last is None else max(float(last), self._history[0][0])
-        out = self._out(ring)
+        out = self._col(ring, "out")
         step = ring.step_minutes
-        u_ring = nan_array(ring.effort)
+        u_ring = self._col(ring, "effort")
 
         def predict(up: HeatUp) -> tuple[float, str | None] | None:
             if up.k0 + up.actual_min / step + TOP_LOOKAHEAD_ROWS >= len(ring):
@@ -866,7 +890,7 @@ class ZoneModel(ThermalModel):
             p = next((p for end, p in reversed(self._history) if end <= ts), None)
             if p is None:
                 return None
-            q0, h = self._transit(p, u_ring, up.k0)
+            q0, h = self._transit(p, u_ring, up.k0, ring)
             o = float(out[up.k0]) if math.isfinite(out[up.k0]) else self._outdoor_ref
             if o is None:
                 return None
@@ -1041,23 +1065,26 @@ class ZoneModel(ThermalModel):
             gap[r] = held
         return np.r_[u, gap]
 
-    def _transit(self, p: ZoneParams, u: np.ndarray, k: int) -> tuple[float, tuple[float, ...]]:
-        """``(q0, u_transit)`` for a simulation from row ``k`` of the effort ``u``
-        (:func:`rtm_core.lag.transit_state`); unknown → the delayed state, nothing in
-        transit."""
+    def _transit(
+        self, p: ZoneParams, u: np.ndarray, k: int, ring: FineRing | None = None
+    ) -> tuple[float, tuple[float, ...]]:
+        """``(q0, u_transit)`` for a simulation from row ``k`` of the effort ``u`` of
+        ``ring`` (default: the live ring; ``u`` may run past its end with the pending
+        samples) (:func:`rtm_core.lag.transit_state`); unknown → the delayed state,
+        nothing in transit. Capped by :meth:`_plateau_heat`."""
         d_rows = int(round(p.d_min / self.config.step_minutes))
         st = transit_state(u, p.tau_h_min, d_rows, k, self.config.step_minutes)
         if st is None:
             q = lowpass(u[:k], p.tau_h_min, d_rows, self.config.step_minutes)
             fin = q[np.isfinite(q)]
             st = (float(fin[-1]) if fin.size else 0.0), ()
-        cap = self._plateau_heat(p, u, k)
+        cap = self._plateau_heat(p, u, k, self._ring if ring is None else ring)
         if cap is None:
             return st
         q0, h = st
         return min(q0, cap), tuple(min(v, cap) for v in h)
 
-    def _plateau_heat(self, p: ZoneParams, u: np.ndarray, k: int) -> float | None:
+    def _plateau_heat(self, p: ZoneParams, u: np.ndarray, k: int, ring: FineRing) -> float | None:
         """The heat delivered by a room that holds a plateau while it reports heating.
 
         This applies when the ``PLATEAU_ROWS`` (30 min) of ring rows before row ``k``
@@ -1069,15 +1096,14 @@ class ZoneModel(ThermalModel):
         The emitter state and the heat in transit are capped at this value. Without the
         cap, a coast that starts at the switch-off runs 10–15 min of full heat too warm
         (``trv_cycling_room``, seed 1: +0.3 K after 6 h)."""
-        ring = self._ring
         n = min(k, len(ring))
         w = PLATEAU_ROWS
         if p.a <= 0 or n < w or k < w:
             return None
         if not (np.nan_to_num(np.asarray(u[k - w : k], dtype=float)) > 0).any():
             return None
-        temp = nan_array(ring.indoor)[n - w : n]
-        out = self._out(ring)[n - w : n]
+        temp = self._col(ring, "indoor")[n - w : n]
+        out = self._col(ring, "out")[n - w : n]
         if not (np.isfinite(temp).all() and np.isfinite(out).all()):
             return None
         hours = np.arange(w) * ring.step_minutes / 60.0
