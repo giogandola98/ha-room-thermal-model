@@ -98,6 +98,8 @@ RING_DAYS = 14.0  # fine ring (spec §3)
 ARCHIVE_DAYS = 730
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
+PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
+PLATEAU_SLOPE_K_H = 0.3  # ... (|dT/dt| below this) receives only the heat it loses
 STATE_MAX_AGE_S = 1800.0  # newest data older than this: the emitter state is unknown
 DEFAULT_QUANTUM = 0.1  # sensor resolution (K) when the ring cannot tell
 OUTDOOR_REF_HOURS = 24.0
@@ -1032,11 +1034,44 @@ class ZoneModel(ThermalModel):
         transit."""
         d_rows = int(round(p.d_min / self.config.step_minutes))
         st = transit_state(u, p.tau_h_min, d_rows, k, self.config.step_minutes)
-        if st is not None:
+        if st is None:
+            q = lowpass(u[:k], p.tau_h_min, d_rows, self.config.step_minutes)
+            fin = q[np.isfinite(q)]
+            st = (float(fin[-1]) if fin.size else 0.0), ()
+        cap = self._plateau_heat(p, u, k)
+        if cap is None:
             return st
-        q = lowpass(u[:k], p.tau_h_min, d_rows, self.config.step_minutes)
-        fin = q[np.isfinite(q)]
-        return (float(fin[-1]) if fin.size else 0.0), ()
+        q0, h = st
+        return min(q0, cap), tuple(min(v, cap) for v in h)
+
+    def _plateau_heat(self, p: ZoneParams, u: np.ndarray, k: int) -> float | None:
+        """The heat delivered by a room that holds a plateau while it reports heating.
+
+        This applies when the ``PLATEAU_ROWS`` (30 min) of ring rows before row ``k``
+        report heat and the indoor temperature moves less than ``PLATEAU_SLOPE_K_H``
+        (0.3 K/h, least squares). A valve that holds the setpoint delivers only what the
+        room loses, ``(b·(T − T_out) − c) / a``, clipped to [0, 1], whatever effort it
+        reports. ``None`` otherwise: the reported heat stands.
+
+        The emitter state and the heat in transit are capped at this value. Without the
+        cap, a coast that starts at the switch-off runs 10–15 min of full heat too warm
+        (``trv_cycling_room``, seed 1: +0.3 K after 6 h)."""
+        ring = self._ring
+        n = min(k, len(ring))
+        w = PLATEAU_ROWS
+        if p.a <= 0 or n < w or k < w:
+            return None
+        if not (np.nan_to_num(np.asarray(u[k - w : k], dtype=float)) > 0).any():
+            return None
+        temp = nan_array(ring.indoor)[n - w : n]
+        out = self._out(ring)[n - w : n]
+        if not (np.isfinite(temp).all() and np.isfinite(out).all()):
+            return None
+        hours = np.arange(w) * ring.step_minutes / 60.0
+        if abs(float(np.polyfit(hours, temp, 1)[0])) > PLATEAU_SLOPE_K_H:
+            return None
+        q = (p.b_o * float(np.mean(temp - out)) - p.c) / p.a
+        return min(1.0, max(0.0, q))
 
     def _seasonal_outdoor(self, now_ts: float) -> float | None:
         cols = self.archive.columns()
