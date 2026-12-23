@@ -83,7 +83,6 @@ from .const import (
     TARGET_MODE_CLIMATE,
     TARGET_MODE_CLIMATE_PRESET,
     TARGET_MODE_ENTITY,
-    UNREACHABLE_MARGIN_K,
 )
 from .forecast import WeatherForecast
 from .history import async_load_neighbor_statistics, async_load_zone_history
@@ -98,6 +97,7 @@ from .inputs import (
 )
 from .rtm_core import create_model
 from .rtm_core.base import (
+    UNREACHABLE_MARGIN_K,
     ForecastPoint,
     ModelConfig,
     PreheatEstimate,

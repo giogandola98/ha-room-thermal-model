@@ -247,8 +247,11 @@ class ThermalModel(ABC):
         minus ``margin_k``. ``quantile`` selects the duration quantile (None = central).
 
         This default works on any model through :meth:`preheat` and :meth:`coast` (the
-        v0.5 fixed point: lead → start temperature after coasting → new duration);
-        :class:`rtm_core.model.ZoneModel` overrides it with the forward simulator.
+        v0.5 fixed point: lead → start temperature after coasting → new duration, at
+        most ``max_iterations``, until it moves less than ``tolerance_minutes``).
+        :class:`rtm_core.model.ZoneModel` overrides it with the forward simulator (and
+        has no such arguments); the default is kept for models without a simulator, the
+        integration tests' ``FakeModel``.
         """
         total = (arrival - now).total_seconds() / 60.0
         estimate = self.preheat(now, start_c, target_c, outdoor_c, forecast, max_c)

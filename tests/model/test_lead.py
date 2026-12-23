@@ -114,3 +114,18 @@ def test_latest_start_validates_the_scenario_on_its_whole_horizon(
     monkeypatch.setattr(model_mod, "sim_latest_start", spy)
     m.latest_start(now, 19.0, 21.0, now + timedelta(hours=hours), 5.0)
     assert seen == [expected]
+
+
+def test_one_definition_per_constant_and_no_ignored_arguments():
+    """Phase 3 review M2: ZoneModel.latest_start has no ignored fixed-point arguments,
+    and the shared constants have one definition."""
+    import inspect
+
+    import rtm_core.estimate as estimate
+    import rtm_core.migrate as migrate
+    import rtm_core.model as model
+
+    params = inspect.signature(model.ZoneModel.latest_start).parameters
+    assert "max_iterations" not in params and "tolerance_minutes" not in params
+    assert migrate.C_MAX is estimate.C_MAX
+    assert migrate.RING_DAYS is model.RING_DAYS

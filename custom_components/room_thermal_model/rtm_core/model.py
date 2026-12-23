@@ -1386,19 +1386,20 @@ class ZoneModel(ThermalModel):
         *,
         floor_c: float | None = None,
         margin_k: float = UNREACHABLE_MARGIN_K,
-        max_iterations: int = 0,
-        tolerance_minutes: float = 0.0,
     ) -> float | None:
         """Latest start (minutes from ``now``) of full heating that has the room at the
         target at ``arrival`` (spec §3.3): bisection over the simulated coast trajectory
         (:func:`rtm_core.simulate.latest_start`), not below ``floor_c``. The heat-up it
         leaves (``arrival − start``) is calibrated like the pre-heat minutes (the
-        ``quantile`` of the logged ratios, the median when None). When it should already
-        have started, the lead is the calibrated heat-up from now, so the start is
-        ``arrival − lead`` (negative: in the past). An unreachable target is replaced by
-        the maximum reachable temperature − ``margin_k``. ``None`` without usable
-        parameters or outdoor data. (``max_iterations`` / ``tolerance_minutes`` belong to
-        the v0.5 fixed point and are ignored.)"""
+        ``quantile`` of the logged ratios, the median when None). An unreachable target
+        is replaced by the maximum reachable temperature − ``margin_k``. ``None`` without
+        usable parameters or outdoor data.
+
+        Negative starts (intended, a deviation from the plan's "0 = start now"): when the
+        heat-up should already have started, the lead is the calibrated heat-up from
+        now and the start is ``arrival − lead``, which is in the past. The caller's lead
+        (``arrival − start``) is then the full heat-up from now, as in v0.5, instead of
+        the shorter time left until the arrival."""
         p = self._params
         if p is None or not p.reliable:
             return None

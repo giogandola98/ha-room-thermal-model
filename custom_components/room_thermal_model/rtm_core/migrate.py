@@ -27,13 +27,12 @@ from typing import Any
 
 from .archive import HourlyArchive
 from .episodes import Episode, EpisodeLog
+from .estimate import C_MAX
 from .features import nan_array
+from .model import RING_DAYS
 from .ring import FineRing
 from .rollup import rollup
 from .types import F_LEGACY, ZoneParams
-
-RING_DAYS = 14.0
-C_MAX = 0.5
 
 
 def _legacy_params(params: Any) -> ZoneParams | None:
