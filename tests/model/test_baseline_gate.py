@@ -29,6 +29,12 @@ SCENARIOS = {
     "slow_radiator_room": syn.slow_radiator_room,
     "underfloor_room": syn.underfloor_room,
     "trv_room": syn.trv_room,
+    # the other synthetic rooms, added in Task 3.4 fix round 1 (the v1 acceptance covers
+    # every scenario of synthetic.py); the four above kept their numbers
+    "fast_radiator_room": syn.fast_radiator_room,
+    "no_outdoor_room": syn.no_outdoor_room,
+    "trv_eco_comfort_room": syn.trv_eco_comfort_room,
+    "trv_cycling_room": syn.trv_cycling_room,
 }
 SEEDS = (1, 2, 3)
 DAYS = 30
@@ -85,6 +91,10 @@ def test_baseline_open_loop_matches_committed_numbers(request):
         BASELINE_OPEN_LOOP.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n")
         return
     assert BASELINE_OPEN_LOOP.exists(), "run with -k open_loop --update-baseline"
-    for res in current.values():
+    for name, res in current.items():
+        if name.startswith("trv_eco_comfort_room/"):
+            # the eco setpoint keeps the valve heating every night: no 6-h coast exists
+            assert res["n"] == 0
+            continue
         assert res["n"] > 0 and math.isfinite(res["rmse"])
     _compare(json.loads(BASELINE_OPEN_LOOP.read_text()), current)

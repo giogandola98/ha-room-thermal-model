@@ -1,4 +1,46 @@
 {
+  "fast_radiator_room/1": {
+    "bias": -0.5687007498998085,
+    "mae": 0.5687007498998085,
+    "n": 14,
+    "persistence_rmse": 3.2902453230290116,
+    "rmse": 0.5792062507569874
+  },
+  "fast_radiator_room/2": {
+    "bias": -0.5519790253783325,
+    "mae": 0.5519790253783325,
+    "n": 4,
+    "persistence_rmse": 3.0569592735265547,
+    "rmse": 0.5538452988348052
+  },
+  "fast_radiator_room/3": {
+    "bias": -0.5813276312034725,
+    "mae": 0.5813276312034725,
+    "n": 4,
+    "persistence_rmse": 3.504996433664377,
+    "rmse": 0.5819238658775151
+  },
+  "no_outdoor_room/1": {
+    "bias": -3.4479200100138137,
+    "mae": 3.4479200100138137,
+    "n": 21,
+    "persistence_rmse": 2.431049156228643,
+    "rmse": 3.483920280446186
+  },
+  "no_outdoor_room/2": {
+    "bias": -2.7608168506698987,
+    "mae": 2.7608168506698987,
+    "n": 9,
+    "persistence_rmse": 2.395829710142189,
+    "rmse": 2.989101887093774
+  },
+  "no_outdoor_room/3": {
+    "bias": -3.0446341295691783,
+    "mae": 3.0446341295691783,
+    "n": 17,
+    "persistence_rmse": 3.213391098659044,
+    "rmse": 3.0901471908536533
+  },
   "radiator_room/1": {
     "bias": -0.23180874355645847,
     "mae": 0.2597736380067413,
@@ -40,6 +82,48 @@
     "n": 145,
     "persistence_rmse": 0.5042632043986004,
     "rmse": 0.04706607617228032
+  },
+  "trv_cycling_room/1": {
+    "bias": -0.003469593810862056,
+    "mae": 0.0650865287992725,
+    "n": 72,
+    "persistence_rmse": 1.572153512436577,
+    "rmse": 0.07943303079051547
+  },
+  "trv_cycling_room/2": {
+    "bias": -0.02324362415709788,
+    "mae": 0.06297782963056493,
+    "n": 68,
+    "persistence_rmse": 1.6841824688065405,
+    "rmse": 0.08124646089336184
+  },
+  "trv_cycling_room/3": {
+    "bias": -0.03091161825998502,
+    "mae": 0.078160629391659,
+    "n": 74,
+    "persistence_rmse": 1.6418924480034647,
+    "rmse": 0.09867726770743859
+  },
+  "trv_eco_comfort_room/1": {
+    "bias": null,
+    "mae": null,
+    "n": 0,
+    "persistence_rmse": null,
+    "rmse": null
+  },
+  "trv_eco_comfort_room/2": {
+    "bias": null,
+    "mae": null,
+    "n": 0,
+    "persistence_rmse": null,
+    "rmse": null
+  },
+  "trv_eco_comfort_room/3": {
+    "bias": null,
+    "mae": null,
+    "n": 0,
+    "persistence_rmse": null,
+    "rmse": null
   },
   "trv_room/1": {
     "bias": -0.14809791778208117,
