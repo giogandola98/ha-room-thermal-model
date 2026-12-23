@@ -200,14 +200,16 @@ def migrate_store_v1(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
     * ``backup`` — a deep copy of the untouched v1 document, for the ``v1_backup``
       store (a downgrade can restore it; migrating it again gives the same result).
 
-    Raises :class:`UnsupportedStateError` for a store major other than 1 (a newer
-    document must never be overwritten) or a model state newer than v0.5's. A model
-    state v0.5 itself could not read (no dict, version < 1) gives ``model: None`` (v0.5
-    started such a zone afresh too); the backup keeps it.
+    Raises :class:`UnsupportedStateError` for a store major other than the int 1 (a
+    newer document must never be overwritten), a model state newer than v0.5's, or a
+    model state version that is not an int (bool, float, string: possibly a newer
+    release's, :func:`check_state_version`). A model state v0.5 itself could not read
+    (no dict, no version, version < 1) gives ``model: None`` (v0.5 started such a zone
+    afresh too); the backup keeps it.
     """
     if not isinstance(doc, dict) or not isinstance(doc.get("data"), dict):
         raise UnsupportedStateError("not a store document")
-    if doc.get("version") != V05_STORE_VERSION:
+    if not _is_int(doc.get("version")) or doc["version"] != V05_STORE_VERSION:
         raise UnsupportedStateError(f"store version {doc.get('version')!r} is not 1")
     backup = copy.deepcopy(doc)
     data = copy.deepcopy(doc["data"])
@@ -216,9 +218,8 @@ def migrate_store_v1(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
     archive: dict[str, Any] = HourlyArchive().to_dict()
     backfill_end: float | None = None
     version = old_model.get("version") if isinstance(old_model, dict) else None
-    if isinstance(version, int) and not isinstance(version, bool) and version > 4:
-        raise UnsupportedStateError(f"model state version {version} is newer than v0.5")
-    if version in V05_STATE_VERSIONS:
+    check_state_version(old_model, newest=max(V05_STATE_VERSIONS))
+    if _is_int(version) and version in V05_STATE_VERSIONS:
         assert isinstance(old_model, dict)
         state = migrate_state_v4(old_model)
         archive = state.pop("archive")
@@ -237,4 +238,105 @@ def migrate_store_v1(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
     return main, {"schema": ARCHIVE_SCHEMA, "archive": archive}, backup
 
 
-__all__ = ["UnsupportedStateError", "migrate_state_v4", "migrate_store_v1"]
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def check_state_version(state: Any, newest: int = STATE_VERSION) -> None:
+    """Raise :class:`UnsupportedStateError` when ``state`` is a model state of a newer
+    release (an int version above ``newest``) or carries a version this code cannot
+    interpret (bool, float, string: possibly a newer release's). A missing model, a
+    state without a version or a version below 1 passes: the caller starts that zone
+    afresh, as v0.5 did. Downgrade guard: such a document must never be overwritten."""
+    if not isinstance(state, dict) or "version" not in state:
+        return
+    version = state["version"]
+    if version is None:
+        return
+    if not _is_int(version) or version > newest:
+        raise UnsupportedStateError(f"model state version {version!r} is not supported")
+
+
+def _grid_rows(doc: Any) -> int:
+    """Valid indoor rows of the 5-minute grid of a v0.5 document (0 = none / unreadable)."""
+    model = doc.get("data", {}).get("model") if isinstance(doc, dict) else None
+    grid = model.get("grid") if isinstance(model, dict) else None
+    if not isinstance(grid, dict):
+        return 0
+    try:
+        return FineRing.from_dict(grid).valid_indoor_count()
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def _merge_archives(*archives: dict[str, Any] | None) -> dict[str, Any]:
+    """An archive store document with the hours of every given one: for an hour in
+    several, the first archive that has it wins (pass the newest data first)."""
+    out = HourlyArchive()
+    seen: set[int] = set()
+    for doc in archives:
+        if not isinstance(doc, dict) or not isinstance(doc.get("archive"), dict):
+            continue
+        try:
+            rows = HourlyArchive.from_dict(doc["archive"]).rows()
+        except (KeyError, TypeError, ValueError):
+            continue
+        new = [r for r in rows if r.ts not in seen]
+        out.extend(new)
+        seen.update(r.ts for r in new)
+    return {"schema": ARCHIVE_SCHEMA, "archive": out.to_dict()}
+
+
+def _valid_backup(backup: Any) -> bool:
+    return (
+        isinstance(backup, dict)
+        and isinstance(backup.get("data"), dict)
+        and _is_int(backup.get("version"))
+        and backup["version"] == V05_STORE_VERSION
+    )
+
+
+def upgrade_store_v1(
+    doc: dict[str, Any], backup: Any = None, archive: Any = None
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """``(main_v2, archive_v1, backup_to_write)`` for a v1 main document met by v1 code,
+    given the ``v1_backup`` and the archive store found next to it (each ``None`` when
+    missing). Pure; nothing is modified.
+
+    Without a backup this is :func:`migrate_store_v1` (and ``backup_to_write`` is the
+    untouched ``doc``). With a backup the zone was upgraded before, then downgraded:
+    v0.5 met the v2 main store, could not read it and started the zone afresh (Review
+    Focus 5). Then:
+
+    * an empty or fresh main (no readable model, or a grid with fewer valid rows than
+      the backup's) loses to the backup: the backup is migrated, keeping the newer
+      document's ``latch``, with ``history_merged = 0`` so the recorder history of the
+      downgrade period is merged once; the backup is kept as it is
+      (``backup_to_write`` ``None``);
+    * a main that kept learning under v0.5 (at least as many grid rows) is migrated and
+      becomes the new backup.
+
+    The archive never loses an hour: the archive store v1 wrote (newest, real rows)
+    first, then the migrated main's legacy hours, then the backup's.
+    """
+    if not _valid_backup(backup):
+        backup = None
+    if backup is not None and _grid_rows(doc) < _grid_rows(backup):
+        main, from_backup, _ = migrate_store_v1(backup)
+        main["latch"] = copy.deepcopy(doc["data"].get("latch"))
+        main["history_merged"] = 0
+        _, from_main, _ = migrate_store_v1(doc)
+        return main, _merge_archives(archive, from_main, from_backup), None
+    main, migrated, new_backup = migrate_store_v1(doc)
+    if archive is not None:
+        migrated = _merge_archives(archive, migrated)
+    return main, migrated, new_backup
+
+
+__all__ = [
+    "UnsupportedStateError",
+    "check_state_version",
+    "migrate_state_v4",
+    "migrate_store_v1",
+    "upgrade_store_v1",
+]

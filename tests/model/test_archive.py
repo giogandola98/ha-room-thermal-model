@@ -212,3 +212,16 @@ def test_columns_are_cached_and_invalidated_on_mutation():
     ts0 = int(a.columns()["ts"][0])
     a.append(row(ts=ts0, t_mean=42.0))
     assert a.columns()["t_mean"][0] == 42.0
+
+
+@pytest.mark.parametrize("bad", [1.5, "3600", True, None])
+def test_from_dict_rejects_non_integer_timestamps(bad):
+    """Ledger (Phase 1 review → Task 4.2): a stored ``ts`` that is not an integer is a
+    broken document (ValueError, which the loader degrades to an empty archive), never
+    float or string hour keys."""
+    a = HourlyArchive()
+    a.extend(synthetic_hours(1))
+    d = a.to_dict()
+    d["ts"][1] = bad
+    with pytest.raises(ValueError):
+        HourlyArchive.from_dict(d)

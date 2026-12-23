@@ -17,7 +17,12 @@ import pytest
 from rtm_core import ModelConfig, ZoneModel
 from rtm_core import synthetic as syn
 from rtm_core.archive import HourlyArchive
-from rtm_core.migrate import UnsupportedStateError, migrate_state_v4, migrate_store_v1
+from rtm_core.migrate import (
+    UnsupportedStateError,
+    migrate_state_v4,
+    migrate_store_v1,
+    upgrade_store_v1,
+)
 from rtm_core.ring import dt_of
 from rtm_core.types import F_LEGACY
 
@@ -243,3 +248,128 @@ def test_a_future_model_state_is_unsupported():
     from rtm_core import migrate, model
 
     assert migrate.STATE_VERSION == model.STATE_VERSION
+
+
+# -- Task 4.2 carry-overs -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("version", [True, False, "6", "5", "4", 6.0, 4.0, 5.5])
+def test_an_odd_or_future_model_version_raises_instead_of_starting_afresh(version):
+    """Ledger (4.1 minor 1/2): a non-int, bool or numeric-string model version is not a
+    v0.5 state that v0.5 could not read: it may be a newer release's, so it must raise
+    (downgrade guard) instead of giving ``model: None``."""
+    doc = _fixture(3, 4)
+    doc["data"]["model"]["version"] = version
+    with pytest.raises(UnsupportedStateError):
+        migrate_store_v1(doc)
+
+
+@pytest.mark.parametrize("version", [True, "1", 1.0, "2", 2.0, None])
+def test_an_odd_store_version_raises(version):
+    doc = _fixture(3, 4)
+    doc["version"] = version
+    with pytest.raises(UnsupportedStateError):
+        migrate_store_v1(doc)
+
+
+@pytest.mark.parametrize("state", [1, 2, 3, 4])
+def test_the_v05_parameters_are_mapped(state):
+    """Ledger (4.1 minor 3): ``b_o = b(1−w)``, ``k_n = b·w``, ``τ_h = 0``, ``d`` as
+    stored; a ``use_outdoor=False`` zone gets ``c = 0`` and the seasonal constant
+    ``c / b``."""
+    doc = _fixture(3, state)
+    old = doc["data"]["model"]["params"]
+    main, _, _ = migrate_store_v1(doc)
+    p = main["model"]["params"]
+    w = old.get("neighbor_weight", 0.0)
+    assert p["a"] == pytest.approx(old["a"])
+    assert p["b_o"] == pytest.approx(old["b"] * (1 - w))
+    assert p["k_n"] == pytest.approx(old["b"] * w)
+    assert p["tau_h_min"] == 0.0 and p["d_min"] == round(old["d_minutes"])
+    assert p["reliable"] is True and p["reason"] is None
+    assert ("neighbor" in p["terms"]) == (w > 0)
+    seasonal = main["model"]["seasonal_outdoor_c"]
+    if old["use_outdoor"]:
+        assert p["c"] == pytest.approx(old["c"]) and seasonal is None
+    else:
+        assert state in (2, 3)
+        assert p["c"] == 0.0
+        assert seasonal == pytest.approx(old["c"] / old["b"])
+
+
+# -- downgrade, then upgrade again (Review Focus 5, ledger 4.1 concern 1) ------------
+
+
+def _v05_overwrite(doc: dict, model: dict | None = None) -> dict:
+    """What v0.5 writes after meeting a v2 main store: a 1.3 document with an empty (or
+    freshly bootstrapped) model."""
+    out = copy.deepcopy(doc)
+    out["minor_version"] = 3
+    out["data"]["model"] = model
+    out["data"]["latch"] = None
+    return out
+
+
+def _fresh_v05_model(days: int) -> dict:
+    run = syn.generate(syn.radiator_room(), days, windows=False)
+    m = baseline_v05.RCThermalModel(baseline_v05.ModelConfig(history_days=float(days)))
+    m.load_history(run.samples, replace=True)
+    return m.to_dict()
+
+
+def test_upgrade_without_backup_is_the_plain_migration():
+    doc = _fixture(3, 1)
+    main, archive, backup = upgrade_store_v1(doc, None, None)
+    assert (main, archive, backup) == migrate_store_v1(doc)
+
+
+@pytest.mark.parametrize("fresh", ["empty", "short"])
+def test_an_empty_or_fresh_v05_main_prefers_the_backup(fresh):
+    backup = _fixture(3, 1)
+    v1_main, v1_archive, _ = migrate_store_v1(backup)
+    # v1 ran for a while: its archive store has one hour the backup never had
+    arch = HourlyArchive.from_dict(v1_archive["archive"])
+    last = arch.rows()[-1]
+    arch.append(last._replace(ts=last.ts + 3600, flags=0))
+    stored_archive = {"schema": 1, "archive": arch.to_dict()}
+    model = None if fresh == "empty" else _fresh_v05_model(3)
+    main_doc = _v05_overwrite(backup, model)
+    main, archive, to_write = upgrade_store_v1(main_doc, copy.deepcopy(backup), stored_archive)
+    assert to_write is None  # the existing backup is kept as it is
+    expect_main, _, _ = migrate_store_v1(backup)
+    assert main["model"] == expect_main["model"]  # the backup's data, not the empty one
+    assert main["history_merged"] == 0  # the recorder history since the downgrade is merged
+    assert main["latch"] is None  # the newer document's latch
+    rows = HourlyArchive.from_dict(archive["archive"]).rows()
+    ts = [r.ts for r in rows]
+    assert ts == sorted(set(ts))
+    assert last.ts + 3600 in ts  # nothing v1 archived is lost
+    assert len(rows) >= len(arch)
+
+
+def test_a_v05_main_that_kept_learning_wins_and_becomes_the_backup():
+    old_backup = _v05_overwrite(_fixture(3, 1), _fresh_v05_model(3))  # a 3-day grid
+    newer = _fixture(3, 4)  # a full 16-day grid written by v0.5 after the downgrade
+    newer["key"] = old_backup["key"]
+    main, archive, to_write = upgrade_store_v1(
+        copy.deepcopy(newer), old_backup, {"schema": 1, "archive": HourlyArchive().to_dict()}
+    )
+    assert to_write == newer  # the new backup: the newer v1 document
+    expect, expect_archive, _ = migrate_store_v1(newer)
+    assert main == expect and archive == expect_archive
+
+
+def test_the_upgrade_is_idempotent():
+    """A crash between writing the backup and the main store: the next start migrates
+    the same v1 document again, now with the backup it wrote, and gets the same result."""
+    doc = _fixture(2, 4)
+    first = upgrade_store_v1(copy.deepcopy(doc), None, None)
+    again = upgrade_store_v1(copy.deepcopy(doc), first[2], first[1])
+    assert again[0] == first[0] and again[1] == first[1]
+
+
+def test_a_broken_backup_is_ignored():
+    doc = _fixture(3, 2)
+    for bad in ("garbage", {"version": 1, "data": "x"}, {"version": 3, "data": {}}):
+        main, _, to_write = upgrade_store_v1(copy.deepcopy(doc), bad, None)
+        assert main == migrate_store_v1(doc)[0] and to_write == doc

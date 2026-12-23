@@ -159,6 +159,8 @@ class HourlyArchive:
         ts: list[int] = []
         acc = 0
         for i, x in enumerate(d["ts"]):
+            if not isinstance(x, int) or isinstance(x, bool):
+                raise ValueError(f"hourly archive: ts value {x!r} is not an integer")
             acc = x if i == 0 else acc + x
             ts.append(acc)
         cols: dict[str, list[float | None]] = {}
