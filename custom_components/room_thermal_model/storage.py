@@ -198,8 +198,11 @@ class _Writer(Store[StoredData]):
 
 
 class _ArchiveWriter(_Writer):
-    """Writes the archive store: serialised and compressed in the executor (never on the
-    event loop: two years of hours take tens of milliseconds), atomically."""
+    """Writes the archive store atomically; its data are serialised by a separate thread
+    (``serialize_in_event_loop=False``: Store calls the data function and dumps the JSON
+    in the executor). The payload is compressed by :class:`RTMStorage` through public
+    Store calls only: in the data function of a delayed save (so in that thread), or in
+    the executor before an immediate save."""
 
     def __init__(self, hass: HomeAssistant, version: int, key: str, minor_version: int) -> None:
         super().__init__(
@@ -210,12 +213,6 @@ class _ArchiveWriter(_Writer):
             atomic_writes=True,
             serialize_in_event_loop=False,
         )
-
-    async def _async_write_data(self, data: dict) -> None:
-        if "data_func" in data:
-            data["data"] = data.pop("data_func")()
-        data["data"] = await self.hass.async_add_executor_job(encode_archive_doc, data["data"])
-        await super()._async_write_data(data)  # the small JSON: in the executor too
 
 
 def _check_model(key: str, data: Any) -> None:
@@ -300,7 +297,7 @@ class RTMStorage:
         if new_backup is not None:
             writer = _Writer(self.hass, 1, self.backup_key, minor_version=minor, atomic_writes=True)
             await writer.async_save(new_backup["data"])
-        await self._archive.async_save(archive_doc)
+        await self.async_save_archive(archive_doc)
         main["v1_backup_at"] = dt_util.utcnow().isoformat()
         main["backup_ok_hours"] = 0  # successful hourly runs since the upgrade
         await self._store.async_save(main)
@@ -358,11 +355,12 @@ class RTMStorage:
         self, data_func: Callable[[], StoredData], delay: float = ARCHIVE_SAVE_DELAY_SECONDS
     ) -> None:
         """Delayed save of the archive store (flushed on HA's final write too)."""
-        self._archive.async_delay_save(data_func, delay)
+        self._archive.async_delay_save(lambda: encode_archive_doc(data_func()), delay)
 
     async def async_save_archive(self, data: StoredData) -> None:
-        """Save the archive store now."""
-        await self._archive.async_save(data)
+        """Save the archive store now (compressed in the executor first)."""
+        encoded = await self.hass.async_add_executor_job(encode_archive_doc, data)
+        await self._archive.async_save(encoded)
 
     async def async_remove_backup(self) -> None:
         """Delete the v1 backup."""
