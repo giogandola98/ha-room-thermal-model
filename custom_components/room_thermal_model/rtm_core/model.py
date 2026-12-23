@@ -1203,14 +1203,12 @@ class ZoneModel(ThermalModel):
     def _outdoor_fn(
         self, now: datetime, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
     ) -> tuple[Callable[[float], float] | None, str]:
-        """Outdoor along the horizon (spec §3.3, §3.5): forecast → current → the seasonal
-        constant of a zone without outdoor data → 24-h ring mean → seasonal mean of the
-        archive."""
+        """Outdoor along the horizon (spec §3.3, §3.5): the seasonal profile when the
+        published parameters were fitted on it (a zone without outdoor data, or a
+        migrated v0.5 ``use_outdoor=False`` zone until its first refit: with ``c = 0``
+        a measured outdoor would drop the gains the profile carries), else forecast →
+        current → 24-h ring mean → seasonal mean of the archive."""
         now_ts = ts_of(now)
-        pts = _curve(now_ts, outdoor_c, forecast)
-        if pts:
-            used = any(t > now_ts for t, _ in pts) or outdoor_c is None
-            return _interp_fn(pts, now_ts), ("forecast" if used else "current")
         if self._seasonal_c is not None:
             tc, amp, days = self._seasonal_c, self._seasonal_amp, dict(self._seasonal_days)
 
@@ -1218,6 +1216,10 @@ class ZoneModel(ThermalModel):
                 return float(self._seasonal_at(now_ts + 60.0 * m, tc, amp, days))
 
             return seasonal, "seasonal_constant"
+        pts = _curve(now_ts, outdoor_c, forecast)
+        if pts:
+            used = any(t > now_ts for t, _ in pts) or outdoor_c is None
+            return _interp_fn(pts, now_ts), ("forecast" if used else "current")
         for value, source in (
             (self._outdoor_ref, "model_reference"),
             (self._seasonal_outdoor(now_ts), "seasonal_mean"),

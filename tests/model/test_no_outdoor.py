@@ -4,6 +4,7 @@ seasonal constant; status ``no_outdoor``, wider band")."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 from datetime import timedelta
 from functools import cache
 
@@ -83,10 +84,10 @@ def test_the_band_is_wider_without_outdoor():
         assert minutes / est.minutes_full_power == pytest.approx(
             cal.quantile(P50) + NO_OUTDOOR_BAND * spread
         )
-    # with a measured outdoor value the band is the calibration's own
-    normal = m.preheat(now, 17.0, 21.0, 5.0)
-    assert normal.reason["outdoor_source"] == "current"
-    assert normal.minutes_p80 / normal.minutes_full_power == pytest.approx(cal.quantile(P80))
+    # with measured outdoor data the band is the calibration's own (a zone on the profile
+    # uses it even when given a reading: its parameters were fitted on the profile)
+    assert m._mult(P80, False) == pytest.approx(cal.quantile(P80))
+    assert m.preheat(now, 17.0, 21.0, 5.0).reason["outdoor_source"] == "seasonal_constant"
 
 
 def test_lead_and_coast_work_without_outdoor():
@@ -183,3 +184,41 @@ def test_a_preheat_during_the_fit_sees_the_old_profile_with_the_old_params(monke
     m.fit(now + timedelta(hours=1))
     assert seen and all(s == before for s in seen)
     assert m.seasonal_outdoor_c != before[0]  # the refit learned its own profile
+
+
+@cache
+def _v05_partial_state() -> dict:
+    """A v0.5 zone fitted without outdoor (``use_outdoor=False``: the outdoor sensor
+    came late, for under half of the history) whose ring does hold outdoor values."""
+    run = syn.generate(syn.no_outdoor_room(has_outdoor=True), 14, windows=False)
+    cut = run.samples[0].ts + timedelta(days=10)
+    samples = [s if s.ts >= cut else dataclasses.replace(s, outdoor_c=None) for s in run.samples]
+    old = baseline_v05.RCThermalModel(baseline_v05.ModelConfig())
+    old.load_history(samples, replace=True)
+    old.fit(samples[-1].ts)
+    state = old.to_dict()
+    assert state["params"]["use_outdoor"] is False
+    return state
+
+
+def test_a_migrated_partial_outdoor_zone_uses_its_constant_until_the_refit():
+    """Fix round 2: v0.5's no-outdoor parameters (``dT = a·u − b·T + c``) migrate to
+    ``T_c = c/b``, ``c = 0``. Until the first refit a measured outdoor must not replace
+    ``T_c``: with ``c = 0`` it drops the internal gains (and v0.5's c/b is no outdoor
+    temperature)."""
+    m = ZoneModel.from_dict(copy.deepcopy(_v05_partial_state()), ModelConfig())
+    now = dt_of(m.ring.end_ts)
+    assert m.seasonal_outdoor_c is not None
+    est = m.preheat(now, 17.0, 21.0, 4.0)
+    assert est.reason["outdoor_source"] == "seasonal_constant"
+    old = baseline_v05.RCThermalModel.from_dict(
+        copy.deepcopy(_v05_partial_state()), baseline_v05.ModelConfig()
+    )
+    # v0.5's own full-power minutes (its ``minutes`` carries its episode correction)
+    assert est.minutes_full_power == pytest.approx(
+        old.preheat(now, 17.0, 21.0, 4.0).minutes_full_power, rel=0.05
+    )
+    # the refit sees the outdoor sensor: measured mode
+    m.fit(now + timedelta(hours=1))
+    assert m.seasonal_outdoor_c is None
+    assert m.preheat(now, 17.0, 21.0, 4.0).reason["outdoor_source"] == "current"
