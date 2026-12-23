@@ -707,3 +707,28 @@ async def test_downgrade_then_upgrade_with_a_bootstrapped_fresh_main(
     assert set(hours) <= set(_archive_ts(hass_storage, archive_key))
     assert hass_storage[backup_key] == backup
     no_history.assert_called_once()
+
+
+async def test_the_readme_restore_procedure_gives_v05_its_data_back(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """M4, README "Downgrade to 0.5": with HA stopped, copy the v1_backup over the main
+    file; a v0.5 store (version 1.3) then loads the untouched v0.5 data. Before the
+    copy, the same store refuses the version 2 file (v0.5 cannot read it)."""
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers.storage import Store
+
+    freezer.move_to(NOW)
+    set_states(hass)
+    original = fixture(3, 1)
+    entry = fixture_entry(hass, hass_storage, 3, 1)
+    main_key, archive_key, backup_key = _keys(entry)
+    assert await _setup(hass, entry)
+    await _unload(hass, entry)  # HA stopped: the files are final
+    v05 = Store(hass, 1, main_key, minor_version=3)
+    with pytest.raises((HomeAssistantError, NotImplementedError)):
+        await v05.async_load()  # the v2 main store
+    hass_storage[main_key] = copy.deepcopy(hass_storage[backup_key])  # the README copy
+    restored = await Store(hass, 1, main_key, minor_version=3).async_load()
+    assert restored == original["data"]
+    assert archive_key in hass_storage and backup_key in hass_storage  # both stay

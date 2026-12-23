@@ -359,3 +359,74 @@ async def test_a_failed_scale_read_imports_nothing(
         )
     assert response == {ZONE: {"rows": 0, "new": 0, "failed": True}}
     assert archive_of(entry).rows() == before
+
+
+# -- review fix round 1 ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["loader", "import"])
+async def test_an_unexpected_error_keeps_the_back_fill_pending(
+    hass: HomeAssistant,
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+    where: str,
+) -> None:
+    """M1: any other error in the back-fill is logged with its traceback, imports
+    nothing, keeps the back-fill pending and does not stop the bootstrap."""
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    target = (
+        "custom_components.room_thermal_model.coordinator.async_load_statistics_rows"
+        if where == "loader"
+        else "custom_components.room_thermal_model.rtm_core.model.ZoneModel.import_backfill"
+    )
+    with patch(target, side_effect=RuntimeError("boom") if where == "loader" else ValueError):
+        await setup_entry(hass, entry)
+        coordinator = entry.runtime_data
+        assert coordinator.bootstrapped
+        assert coordinator.backfill_end_ts is not None
+        assert len(archive_of(entry)) == 0
+        logged = [r for r in caplog.records if "back-fill" in r.getMessage()]
+        assert logged and all(r.exc_info for r in logged if r.levelname != "INFO")
+        response = await hass.services.async_call(
+            DOMAIN, "backfill_statistics", {}, blocking=True, return_response=True
+        )
+        assert response == {ZONE: {"rows": 0, "new": 0, "failed": True}}
+    response = await hass.services.async_call(
+        DOMAIN, "backfill_statistics", {}, blocking=True, return_response=True
+    )
+    assert response[ZONE]["rows"] == DAYS * 24 - 1
+    assert coordinator.backfill_end_ts is None
+
+
+async def test_a_re_import_keeps_the_rolled_up_live_hours(
+    hass: HomeAssistant,
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    no_history: Any,
+) -> None:
+    """M3: hours rolled up from the live record are never replaced by statistics."""
+    from custom_components.room_thermal_model.rtm_core.base import Sample
+
+    freezer.move_to(NOW)
+    t0 = NOW - timedelta(days=2)
+    no_history.return_value = [
+        Sample(ts=t0 + timedelta(minutes=5 * k), indoor_c=20.0, outdoor_c=5.0, effort=0.0)
+        for k in range(2 * 288)
+    ]
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    coordinator = entry.runtime_data
+    await coordinator._async_hourly_job()
+    live = {r.ts: r for r in archive_of(entry).rows() if not r.flags & F_BACKFILL}
+    assert len(live) >= 40  # the two days of history, rolled up
+    recorder["stats"][ROOM] = hourly(END_S, DAYS, lambda ts: indoor(ts) + 5.0)
+    response = await hass.services.async_call(
+        DOMAIN, "backfill_statistics", {"days": 10}, blocking=True, return_response=True
+    )
+    assert response[ZONE]["rows"] == 10 * 24 - 1
+    after = {r.ts: r for r in archive_of(entry).rows()}
+    assert all(after[ts] == row for ts, row in live.items())
+    assert len(after) == len({*after})

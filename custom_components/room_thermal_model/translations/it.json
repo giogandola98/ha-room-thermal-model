@@ -177,7 +177,7 @@
     },
     "backfill_statistics": {
       "name": "Recupera statistiche",
-      "description": "Reimporta le statistiche orarie a lungo termine del recorder (conservate per anni) nell'archivio orario delle zone selezionate (tutte le zone senza destinazione), poi riadatta il modello. Le ore osservate non vengono mai sovrascritte; le ore già importate vengono sostituite, mai duplicate. Eseguilo dopo aver cambiato il sensore esterno o i sensori dei vicini per ricostruire quelle colonne dei dati più vecchi.",
+      "description": "Reimporta le statistiche orarie a lungo termine del recorder (conservate per anni) nell'archivio orario delle zone selezionate (tutte le zone senza destinazione), poi riadatta il modello. Le ore osservate non vengono mai sovrascritte; le ore già importate vengono sostituite, mai duplicate. Eseguilo dopo aver cambiato il sensore esterno o i sensori dei vicini per ricostruire quelle colonne dei dati più vecchi. Se le statistiche non si possono leggere non viene importato nulla e un recupero completo resta in sospeso: viene ripetuto al prossimo avvio.",
       "fields": {
         "days": {
           "name": "Giorni",

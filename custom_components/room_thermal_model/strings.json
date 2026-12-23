@@ -177,7 +177,7 @@
     },
     "backfill_statistics": {
       "name": "Back-fill statistics",
-      "description": "Re-import the hourly long-term statistics of the recorder (kept for years) into the hourly archive of the selected zones (all zones without a target), then refit. Observed hours are never overwritten; hours already imported are replaced, never duplicated. Run it after changing the outdoor or neighbour sensors to rebuild those columns of older data.",
+      "description": "Re-import the hourly long-term statistics of the recorder (kept for years) into the hourly archive of the selected zones (all zones without a target), then refit. Observed hours are never overwritten; hours already imported are replaced, never duplicated. Run it after changing the outdoor or neighbour sensors to rebuild those columns of older data. If the statistics cannot be read, nothing is imported and a full back-fill stays pending: it runs again at the next start.",
       "fields": {
         "days": {
           "name": "Days",

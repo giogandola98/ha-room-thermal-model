@@ -177,7 +177,7 @@
     },
     "backfill_statistics": {
       "name": "Rattraper les statistiques",
-      "description": "Réimporte les statistiques horaires à long terme du recorder (conservées des années) dans l'archive horaire des zones sélectionnées (toutes les zones si aucune cible), puis réajuste le modèle. Les heures observées ne sont jamais écrasées ; les heures déjà importées sont remplacées, jamais dupliquées. À lancer après un changement du capteur extérieur ou des capteurs voisins pour reconstruire ces colonnes des données plus anciennes.",
+      "description": "Réimporte les statistiques horaires à long terme du recorder (conservées des années) dans l'archive horaire des zones sélectionnées (toutes les zones si aucune cible), puis réajuste le modèle. Les heures observées ne sont jamais écrasées ; les heures déjà importées sont remplacées, jamais dupliquées. À lancer après un changement du capteur extérieur ou des capteurs voisins pour reconstruire ces colonnes des données plus anciennes. Si les statistiques ne peuvent pas être lues, rien n'est importé et un rattrapage complet reste en attente : il est relancé au prochain démarrage.",
       "fields": {
         "days": {
           "name": "Jours",

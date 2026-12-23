@@ -1099,7 +1099,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         ``backfill_end_ts``; without the recorder nothing runs and the marker stays. A
         failed read (:class:`StatisticsReadError`, also of the scale) imports nothing, logs
         one warning and leaves (or sets) the marker, so the next setup runs it again;
-        the result then has ``"failed": True``.
+        the result then has ``"failed": True``. Any other error is logged with its
+        traceback and handled the same way (the bootstrap goes on).
         """
         if not isinstance(self.model, ZoneModel) or "recorder" not in self.hass.config.components:
             return {"rows": 0, "new": 0}
@@ -1108,22 +1109,20 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         start = full if days is None else max(full, end - timedelta(days=float(days)))
         try:
             rows = await async_load_statistics_rows(self.hass, self.inputs, start, end, full)
+            added = await self._async_model_job(self.model.import_backfill, rows) if rows else 0
         except StatisticsReadError as err:
-            # not done: stays pending (retried at the next setup), nothing imported
+            # the database could not be read: a warning, no traceback
             _LOGGER.warning(
                 "Statistics back-fill of %s failed, retried at the next start: %s",
                 self.zone_name,
                 err,
             )
-            if self.backfill_end_ts is None:
-                self.backfill_end_ts = end.timestamp()
-                self._schedule_save(dt_util.utcnow())
-            return {"rows": 0, "new": 0, "failed": True}
-        try:
-            added = await self._async_model_job(self.model.import_backfill, rows) if rows else 0
-        except MODEL_ERRORS:
-            _LOGGER.warning("Statistics back-fill of %s failed", self.zone_name, exc_info=True)
-            return {"rows": 0, "new": 0}
+            return self._backfill_failed(end)
+        except Exception:  # noqa: BLE001 - never stop a bootstrap or a retrain
+            _LOGGER.exception(
+                "Statistics back-fill of %s failed, retried at the next start", self.zone_name
+            )
+            return self._backfill_failed(end)
         if rows:
             self._dirty = True
         if days is None:
@@ -1136,6 +1135,15 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             added,
         )
         return {"rows": len(rows), "new": added}
+
+    def _backfill_failed(self, end: datetime) -> dict[str, Any]:
+        """A failed back-fill is not done: the pending marker stays (or is set) so the
+        next setup runs it again (hours an interrupted import already merged are
+        harmless: the import is idempotent per hour)."""
+        if self.backfill_end_ts is None:
+            self.backfill_end_ts = end.timestamp()
+            self._schedule_save(dt_util.utcnow())
+        return {"rows": 0, "new": 0, "failed": True}
 
     async def async_reset(self) -> None:
         """Forget everything learnt (learning restarts from live samples)."""

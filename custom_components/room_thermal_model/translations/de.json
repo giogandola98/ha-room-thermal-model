@@ -177,7 +177,7 @@
     },
     "backfill_statistics": {
       "name": "Statistiken nachladen",
-      "description": "Importiert die stündlichen Langzeitstatistiken des Recorders (jahrelang aufbewahrt) erneut in das Stundenarchiv der ausgewählten Zonen (alle Zonen ohne Ziel) und passt das Modell neu an. Beobachtete Stunden werden nie überschrieben; bereits importierte Stunden werden ersetzt, nie doppelt angelegt. Nach einem Wechsel des Außen- oder der Nachbarsensoren ausführen, um diese Spalten älterer Daten neu aufzubauen.",
+      "description": "Importiert die stündlichen Langzeitstatistiken des Recorders (jahrelang aufbewahrt) erneut in das Stundenarchiv der ausgewählten Zonen (alle Zonen ohne Ziel) und passt das Modell neu an. Beobachtete Stunden werden nie überschrieben; bereits importierte Stunden werden ersetzt, nie doppelt angelegt. Nach einem Wechsel des Außen- oder der Nachbarsensoren ausführen, um diese Spalten älterer Daten neu aufzubauen. Können die Statistiken nicht gelesen werden, wird nichts importiert und ein vollständiges Nachladen bleibt ausstehend: Es läuft beim nächsten Start erneut.",
       "fields": {
         "days": {
           "name": "Tage",
