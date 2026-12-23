@@ -267,3 +267,95 @@ async def test_the_upgrade_back_fills_before_the_grid_and_refills_outdoor(
     await hass.async_block_till_done(wait_background_tasks=True)
     assert recorder["calls"][n_calls:] == []  # done once
     assert len(archive_of(entry)) == len(rows)
+
+
+# -- a failed statistics read (coordinator ruling on concern 3) ------------------------
+
+
+async def test_a_failed_statistics_read_stays_pending_and_is_retried(
+    hass: HomeAssistant,
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A read that raises imports nothing and is not "done": the back-fill stays
+    pending (one warning) and the next setup runs it."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    with patch(
+        "homeassistant.components.recorder.statistics.statistics_during_period",
+        side_effect=SQLAlchemyError("database is locked"),
+    ):
+        await setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    assert len(archive_of(entry)) == 0
+    assert coordinator.backfill_end_ts is not None  # still pending
+    warnings = [
+        r for r in caplog.records if r.levelname == "WARNING" and "statistics" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    response = await hass.services.async_call(
+        DOMAIN, "backfill_statistics", {}, blocking=True, return_response=True
+    )
+    assert response == {ZONE: {"rows": DAYS * 24 - 1, "new": DAYS * 24 - 1}}
+    assert coordinator.backfill_end_ts is None
+
+
+async def test_the_next_setup_runs_a_pending_back_fill(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    from sqlalchemy.exc import SQLAlchemyError
+
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    with patch(
+        "homeassistant.components.recorder.statistics.statistics_during_period",
+        side_effect=SQLAlchemyError("database is locked"),
+    ):
+        await setup_entry(hass, entry)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"]["backfill_end_ts"] is not None
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(archive_of(entry)) >= 55 * 24
+    assert entry.runtime_data.backfill_end_ts is None
+
+
+async def test_a_failed_scale_read_imports_nothing(
+    hass: HomeAssistant, recorder: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """A partial read: the hours query works, the power-scale query fails. Nothing is
+    imported with a wrong scale, and the result says so."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    hass.states.async_set(EFFORT, "40", {"unit_of_measurement": "W"})
+    recorder["stats"][EFFORT] = hourly(END_S, DAYS, lambda ts: 100.0 * (ts // 3600 % 5))
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    before = archive_of(entry).rows()
+    real = recorder["stats"]
+
+    def flaky(_hass, start, end, ids, period, units, types):
+        if set(ids) == {EFFORT}:
+            raise SQLAlchemyError("database is locked")
+        lo, hi = start.timestamp(), end.timestamp()
+        return {k: [r for r in v if lo <= r["start"] < hi] for k, v in real.items() if k in ids}
+
+    with patch(
+        "homeassistant.components.recorder.statistics.statistics_during_period",
+        side_effect=flaky,
+    ):
+        response = await hass.services.async_call(
+            DOMAIN, "backfill_statistics", {"days": 10}, blocking=True, return_response=True
+        )
+    assert response == {ZONE: {"rows": 0, "new": 0, "failed": True}}
+    assert archive_of(entry).rows() == before

@@ -220,6 +220,10 @@ def _neighbor_points(
     )
 
 
+class StatisticsReadError(HomeAssistantError):
+    """Reading the long-term statistics failed (the back-fill is not done)."""
+
+
 async def _async_statistics(
     hass: HomeAssistant,
     inputs: ZoneInputs,
@@ -228,11 +232,14 @@ async def _async_statistics(
     end: datetime,
     types: set[str],
     what: str,
+    strict: bool = False,
 ) -> dict[str, list[Any]]:
     """Hourly long-term statistics of ``entity_ids`` (empty when unavailable).
 
     Runs ``statistics_during_period`` in the recorder executor, in °C for temperature
-    sensors. Empty when the recorder is not loaded, nothing is asked for, or the read fails.
+    sensors. Empty when the recorder is not loaded or nothing is asked for. A failed read
+    is logged and gives an empty result, or with ``strict`` raises
+    :class:`StatisticsReadError` (not logged: the caller decides).
     """
     if not entity_ids or "recorder" not in hass.config.components:
         return {}
@@ -253,6 +260,8 @@ async def _async_statistics(
             types,
         )
     except (HomeAssistantError, SQLAlchemyError, KeyError, ValueError) as err:
+        if strict:
+            raise StatisticsReadError(f"{what} statistics: {err}") from err
         _LOGGER.warning(
             "Could not read %s statistics for %s: %s",
             what,
@@ -385,6 +394,9 @@ async def async_load_statistics_rows(
       re-import of the last days then keeps the scale of the rest of the archive.
     * ``sun`` / ``setpoint`` are ``None``; ``valid_min`` is 60 (30, see above);
       ``flags`` is ``F_BACKFILL``.
+
+    Raises :class:`StatisticsReadError` when a read fails (also the scale read: no row
+    is returned with a wrong scale), so a failed back-fill is never taken for done.
     """
     indoor_id = inputs.room_sensor
     if not indoor_id:
@@ -392,7 +404,7 @@ async def async_load_statistics_rows(
     effort_id = inputs.effort_sensor or inputs.heat_source
     ids = {e for e in (indoor_id, inputs.outdoor_sensor, effort_id, *inputs.neighbor_sensors) if e}
     stats = await _async_statistics(
-        hass, inputs, ids, start, end, {"mean", "state", "sum"}, "hourly"
+        hass, inputs, ids, start, end, {"mean", "state", "sum"}, "hourly", strict=True
     )
     indoor = _hour_values(stats.get(indoor_id), "mean")
     if not indoor:
@@ -412,7 +424,7 @@ async def async_load_statistics_rows(
         ):
             types = {"sum"} if from_sum else {"mean"}
             scale = await _async_statistics(
-                hass, inputs, {effort_id}, scale_start, end, types, "effort scale"
+                hass, inputs, {effort_id}, scale_start, end, types, "effort scale", strict=True
             )
             scale_rows = scale.get(effort_id)
         effort = _effort_by_hour(stats.get(effort_id), percent, scale_rows)

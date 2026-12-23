@@ -95,6 +95,7 @@ from .const import (
 )
 from .forecast import WeatherForecast
 from .history import (
+    StatisticsReadError,
     async_load_neighbor_statistics,
     async_load_statistics_rows,
     async_load_zone_history,
@@ -1071,7 +1072,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 filled,
             )
 
-    async def async_backfill_statistics(self, days: float | None = None) -> dict[str, int]:
+    async def async_backfill_statistics(self, days: float | None = None) -> dict[str, Any]:
         """Re-run the long-term statistics import (the ``backfill_statistics`` service;
         also a pending back-fill after the v0.5 upgrade), then refit when hours came in.
         ``days`` = only the last days (default: the whole archive window). Returns
@@ -1086,7 +1087,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             await self.async_request_refresh()
         return result
 
-    async def _async_backfill(self, days: float | None = None) -> dict[str, int]:
+    async def _async_backfill(self, days: float | None = None) -> dict[str, Any]:
         """Hourly long-term statistics up to the current hour into the archive (spec §3.2,
         §3.8 step 5); the caller holds ``self._retrain_lock``.
 
@@ -1095,14 +1096,29 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         one, so every imported hour shares one scale. Statistics never replace an observed
         or migrated hour (:meth:`ZoneModel.import_backfill`): importing again replaces only
         earlier imports, never duplicates an hour. A full run clears the pending marker
-        ``backfill_end_ts``; without the recorder nothing runs and the marker stays.
+        ``backfill_end_ts``; without the recorder nothing runs and the marker stays. A
+        failed read (:class:`StatisticsReadError`, also of the scale) imports nothing, logs
+        one warning and leaves (or sets) the marker, so the next setup runs it again;
+        the result then has ``"failed": True``.
         """
         if not isinstance(self.model, ZoneModel) or "recorder" not in self.hass.config.components:
             return {"rows": 0, "new": 0}
         end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         full = end - timedelta(days=BACKFILL_DAYS)
         start = full if days is None else max(full, end - timedelta(days=float(days)))
-        rows = await async_load_statistics_rows(self.hass, self.inputs, start, end, full)
+        try:
+            rows = await async_load_statistics_rows(self.hass, self.inputs, start, end, full)
+        except StatisticsReadError as err:
+            # not done: stays pending (retried at the next setup), nothing imported
+            _LOGGER.warning(
+                "Statistics back-fill of %s failed, retried at the next start: %s",
+                self.zone_name,
+                err,
+            )
+            if self.backfill_end_ts is None:
+                self.backfill_end_ts = end.timestamp()
+                self._schedule_save(dt_util.utcnow())
+            return {"rows": 0, "new": 0, "failed": True}
         try:
             added = await self._async_model_job(self.model.import_backfill, rows) if rows else 0
         except MODEL_ERRORS:
