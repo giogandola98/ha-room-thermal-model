@@ -89,9 +89,25 @@ def test_a_larger_option_cap_gives_the_full_lead(trained, run_of):
     assert start is not None and 360.0 < 20 * 60.0 - start < 1440.0
 
 
-def test_the_crawling_room_gets_no_start(trained, run_of):
+def test_the_crawling_room_starts_at_the_cap(trained, run_of):
+    """Re-review (ruling (c) literally, changed on purpose: it was ``None``): a room
+    that reaches the target only after 48 h still starts at arrival − cap."""
     m, now = _model(trained, CRAWL), _now(run_of)
-    assert m.latest_start(now, 17.0, 21.0, now + timedelta(hours=14), 5.0) is None
+    start = m.latest_start(now, 17.0, 21.0, now + timedelta(hours=14), 5.0)
+    assert start is not None
+    assert 14 * 60.0 - start == pytest.approx(m.config.preheat_cap_minutes)
+
+
+def test_an_unreachable_target_far_ahead_keeps_the_lead_at_the_cap(trained, run_of):
+    """Re-review I-new: an unreachable target (aimed at max − margin) with the arrival
+    47.5 h ahead must not start now (48 h of heating): lead = the cap."""
+    m, now = _model(trained, CRAWL), _now(run_of)
+    est = m.preheat(now, 17.0, 25.0, 5.0, max_c=24.0)
+    assert est.reason["status"] == "unreachable"
+    total = 47.5 * 60.0
+    start = m.latest_start(now, 17.0, 25.0, now + timedelta(minutes=total), 5.0, max_c=24.0)
+    assert start is not None and start > 0.0
+    assert total - start == pytest.approx(m.config.preheat_cap_minutes)
 
 
 def test_the_horizon_is_48_hours():

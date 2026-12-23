@@ -1485,8 +1485,9 @@ class ZoneModel(ThermalModel):
 
         The lead never exceeds ``config.preheat_cap_minutes`` (the ``max_preheat_minutes``
         option): a heat-up that needs more starts at ``arrival − cap`` (the caller reports
-        ``beyond_horizon``); ``None`` when heating would not reach the target within the
-        48-hour simulation (``SIM_HORIZON_MINUTES``) either."""
+        ``beyond_horizon``), also when heating would not reach it within the 48-hour
+        simulation (``SIM_HORIZON_MINUTES``) or the target is unreachable and the room
+        already near its maximum."""
         p = self._params
         if p is None or not p.reliable:
             return None
@@ -1507,20 +1508,16 @@ class ZoneModel(ThermalModel):
         mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
         start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
         if start is None:
-            if t_max is not None and goal < target_c:
-                return 0.0  # already near the maximum: start now
-            # more heat-up than the lead cap: start at arrival − cap (beyond_horizon),
-            # provided heating reaches the goal at all within the 48-hour simulation
-            now_min = time_to_target(
-                p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
-            )
-            return None if now_min is None else total - cap
+            # more heat-up than the lead cap (also an unreachable target already near the
+            # maximum, or a heat-up beyond the 48-hour simulation): the lead is the cap,
+            # start at arrival − cap (beyond_horizon), never "now" for a far arrival
+            return total - cap
         if start <= 0.0 or total <= 0.0:
             now_min = time_to_target(
                 p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
             )
             if now_min is None:
-                return None
+                return total - cap
             return total - min(now_min * mult, cap)
         lead = min((max(0.0, total) - start) * mult, cap)
         return total - lead
