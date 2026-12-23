@@ -19,7 +19,7 @@
       },
       "reconfigure": {
         "title": "Reconfigurer la zone",
-        "description": "Les trois mêmes étapes qu'à l'ajout de la zone, avec ses valeurs actuelles. Les données enregistrées sont conservées ; après un changement d'entrée, seuls les paramètres sont réappris. Les heures plus anciennes gardent les valeurs extérieures et voisines précédentes jusqu'à l'action « Compléter les statistiques ».",
+        "description": "Les trois mêmes étapes qu'à l'ajout de la zone, avec ses valeurs actuelles. Les données enregistrées sont conservées ; après un changement d'entrée, seuls les paramètres sont réappris. Les heures plus anciennes gardent les valeurs extérieures et voisines précédentes jusqu'à l'action « Rattraper les statistiques ».",
         "data": {
           "zone_name": "Nom de la zone",
           "room_temperature_sensor": "Capteur de température de la pièce",
@@ -77,7 +77,8 @@
       "need_temperature_source": "Choisissez un capteur de température de la pièce ou un thermostat (au moins un).",
       "need_heat_signal": "Choisissez un thermostat ou une source de chaleur (ou réglez le type d'émetteur sur non chauffée).",
       "sensor_in_use": "Ce capteur de pièce est déjà utilisé par une autre zone.",
-      "climate_in_use": "Ce thermostat est déjà utilisé par une autre zone."
+      "climate_in_use": "Ce thermostat est déjà utilisé par une autre zone.",
+      "needs_climate": "Nécessite un thermostat : la demande est lue via le thermostat. Sans thermostat, choisissez seulement une source de chaleur."
     },
     "abort": {
       "already_configured": "Cette zone est déjà configurée.",
@@ -101,7 +102,8 @@
           "target_entity": "Capteur de consigne",
           "max_preheat_minutes": "Préchauffage maximal",
           "house_scenario": "Scénario de la maison",
-          "archive_days": "Conservation de l'archive"
+          "archive_days": "Conservation de l'archive",
+          "outdoor_mode": "Source de la température extérieure"
         },
         "data_description": {
           "target_mode": "Utiliser une consigne fixe ou suivre la consigne du thermostat.",
@@ -114,9 +116,10 @@
           "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature. Heatcast apprend à quelle fréquence chaque capteur intérieur et de pièce voisine transmet et utilise 3 fois cet intervalle : cette valeur est la limite maximale pour les capteurs lents.",
           "lead_quantile": "Prudence du début de préchauffage : utilise la durée de montée respectée aussi souvent par les montées réelles de la zone (0,8 = prêt à temps environ 4 fois sur 5 ; 0,5 = estimation centrale).",
           "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible.",
-          "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes (360 par défaut, 720 pour un plancher chauffant). Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon.",
+          "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes. Laissée à la valeur par défaut (360, 720 pour un plancher chauffant), elle suit le type d'émetteur s'il change ; toute autre valeur est conservée. Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon.",
           "house_scenario": "Pour une zone dont les voisines partagent son capteur d'arrivée : ensemble = elles préchauffent avec elle, seule = seule cette zone chauffe, automatique = ensemble quand une voisine partage le capteur d'arrivée.",
-          "archive_days": "Jours d'historique horaire conservés (90-730). Les heures plus anciennes sont supprimées."
+          "archive_days": "Jours d'historique horaire conservés (90-730). La réduire supprime les heures plus anciennes à la prochaine mise à jour horaire ; l'augmenter ensuite ne les restaure pas (lancez « Rattraper les statistiques » pour réimporter ce que l'enregistreur possède encore).",
+          "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent."
         }
       }
     }

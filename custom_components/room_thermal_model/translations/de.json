@@ -77,7 +77,8 @@
       "need_temperature_source": "Wähle einen Raumtemperatursensor oder ein Thermostat (mindestens eins).",
       "need_heat_signal": "Wähle ein Thermostat oder eine Wärmequelle (oder setze die Art des Heizkörpers auf unbeheizt).",
       "sensor_in_use": "Dieser Raumsensor wird bereits von einer anderen Zone verwendet.",
-      "climate_in_use": "Dieses Thermostat wird bereits von einer anderen Zone verwendet."
+      "climate_in_use": "Dieses Thermostat wird bereits von einer anderen Zone verwendet.",
+      "needs_climate": "Benötigt ein Thermostat: der Bedarf wird über das Thermostat gelesen. Ohne Thermostat nur eine Wärmequelle wählen."
     },
     "abort": {
       "already_configured": "Diese Zone ist bereits eingerichtet.",
@@ -101,7 +102,8 @@
           "target_entity": "Zielsensor",
           "max_preheat_minutes": "Längstes Vorheizen",
           "house_scenario": "Hausszenario",
-          "archive_days": "Aufbewahrung des Archivs"
+          "archive_days": "Aufbewahrung des Archivs",
+          "outdoor_mode": "Quelle der Außentemperatur"
         },
         "data_description": {
           "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
@@ -114,9 +116,10 @@
           "max_sensor_age_minutes": "Die Innentemperatur gilt als fehlend, wenn ihr Sensor so lange nichts gemeldet hat (defekter Sensor oder leere Batterie); die Zone meldet dann no_temperature. Heatcast lernt, wie oft jeder Innen- und Nachbarsensor meldet, und nutzt das Dreifache davon; dieser Wert ist die Obergrenze für langsame Sensoren.",
           "lead_quantile": "Wie vorsichtig der Vorheizbeginn ist: verwendet die Aufheizzeit, die reale Aufheizvorgänge der Zone so oft eingehalten haben (0,8 = etwa 4 von 5 Mal rechtzeitig; 0,5 = zentrale Schätzung).",
           "target_entity": "Im Modus Sensor-Ziel: numerischer Sensor oder input_number (°C), dessen Wert das Vorheizziel ist, z. B. ein Template mit der Zeitplan-Temperatur zur erwarteten Ankunft. Solange er nicht verfügbar ist, gilt das feste Ziel.",
-          "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten (Standard 360, 720 bei Fußbodenheizung). Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon.",
+          "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten. Auf dem Standard belassen (360, 720 bei Fußbodenheizung) folgt er der Art des Heizkörpers, wenn diese sich ändert; jeder andere Wert bleibt. Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon.",
           "house_scenario": "Für eine Zone, deren Nachbarn ihren Ankunftssensor teilen: gemeinsam = sie heizen mit vor, allein = nur diese Zone heizt, automatisch = gemeinsam, wenn ein Nachbar den Ankunftssensor teilt.",
-          "archive_days": "Tage stündlicher Historie, die behalten werden (90-730). Ältere Stunden werden gelöscht."
+          "archive_days": "Tage stündlicher Historie, die behalten werden (90-730). Ein kleinerer Wert löscht die älteren Stunden bei der nächsten stündlichen Aktualisierung; ein späteres Erhöhen holt sie nicht zurück („Statistiken nachladen“ importiert, was der Recorder noch hat).",
+          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen."
         }
       }
     }

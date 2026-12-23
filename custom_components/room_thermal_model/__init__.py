@@ -8,7 +8,13 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.const import ATTR_ENTITY_ID, Platform
-from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
@@ -23,11 +29,14 @@ from .const import (
     BACKFILL_DAYS,
     CONF_EMITTER_TYPE,
     CONF_HOUSE_SCENARIO,
+    CONF_MAX_PREHEAT_MINUTES,
     CONFIG_MINOR_VERSION,
     CONFIG_VERSION,
     DEFAULT_EMITTER_TYPE,
     DEFAULT_HOUSE_SCENARIO,
+    DEFAULT_MAX_PREHEAT_MINUTES,
     DOMAIN,
+    EMITTER_FLOOR,
     ISSUE_STORAGE_NEWER_VERSION,
     SERVICE_BACKFILL_STATISTICS,
     SERVICE_EXPORT_DIAGNOSTICS,
@@ -183,8 +192,28 @@ async def async_migrate_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> boo
     return True
 
 
+@callback
+def _async_normalise_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> None:
+    """Entries written before Task 5.3 (already 1.2, so not migrated): the house scenario
+    moves from the data to the options, and a stored ``max_preheat_minutes`` equal to the
+    radiator default (360, the old form's pre-filled value) is dropped on a non-floor zone,
+    so the cap follows the emitter type. A 360 on a floor zone is a real choice: kept."""
+    data, options = dict(entry.data), dict(entry.options)
+    if CONF_HOUSE_SCENARIO in data:
+        scenario = data.pop(CONF_HOUSE_SCENARIO)
+        options.setdefault(CONF_HOUSE_SCENARIO, scenario or DEFAULT_HOUSE_SCENARIO)
+    if (
+        options.get(CONF_MAX_PREHEAT_MINUTES) == DEFAULT_MAX_PREHEAT_MINUTES
+        and data.get(CONF_EMITTER_TYPE) != EMITTER_FLOOR
+    ):
+        options.pop(CONF_MAX_PREHEAT_MINUTES)
+    if data != entry.data or options != entry.options:
+        hass.config_entries.async_update_entry(entry, data=data, options=options)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
     """Set up one zone."""
+    _async_normalise_entry(hass, entry)
     coordinator = RTMCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator

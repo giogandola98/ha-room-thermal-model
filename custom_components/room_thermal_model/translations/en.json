@@ -77,7 +77,8 @@
       "need_temperature_source": "Choose a room temperature sensor or a thermostat (at least one).",
       "need_heat_signal": "Choose a thermostat or a heat source (or set the emitter type to unheated).",
       "sensor_in_use": "This room sensor is already used by another zone.",
-      "climate_in_use": "This thermostat is already used by another zone."
+      "climate_in_use": "This thermostat is already used by another zone.",
+      "needs_climate": "Needs a thermostat: the demand is read through the thermostat. Without one, choose a heat source only."
     },
     "abort": {
       "already_configured": "This zone is already configured.",
@@ -101,7 +102,8 @@
           "target_entity": "Target sensor",
           "max_preheat_minutes": "Longest preheat",
           "house_scenario": "House scenario",
-          "archive_days": "Archive retention"
+          "archive_days": "Archive retention",
+          "outdoor_mode": "Outdoor temperature source"
         },
         "data_description": {
           "target_mode": "Use a fixed target or follow the thermostat's set temperature.",
@@ -114,9 +116,10 @@
           "max_sensor_age_minutes": "The indoor temperature counts as missing when its sensor has not reported for this long (a dead or flat-battery sensor); the zone then reports no_temperature. Heatcast learns how often each indoor and neighbour sensor reports and uses 3 times that, so this is the upper limit for slow sensors.",
           "lead_quantile": "How cautious the preheat start is: the start uses the heat-up time that real heat-ups of this zone met this often (0.8 = ready in time about 4 times out of 5; 0.5 = central estimate).",
           "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable.",
-          "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes (default 360, 720 for floor heating). A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon.",
+          "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes. Left at the default (360, 720 for floor heating) it follows the emitter type if that changes; any other value is kept. A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon.",
           "house_scenario": "For a zone whose neighbours share its arrival sensor: together = they pre-heat with it, alone = only this zone heats, auto = together when a neighbour shares the arrival sensor.",
-          "archive_days": "Days of hourly history kept (90-730). Older hours are dropped."
+          "archive_days": "Days of hourly history kept (90-730). Lowering it deletes the older hours at the next hourly update; raising it again does not bring them back (run \"Back-fill statistics\" to re-import what the recorder still has).",
+          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree."
         }
       }
     }

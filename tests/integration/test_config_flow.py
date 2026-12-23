@@ -256,6 +256,22 @@ async def test_heated_zone_without_climate_needs_a_heat_signal(hass: HomeAssista
     assert result["result"].unique_id == ROOM
 
 
+@pytest.mark.parametrize("field", [CONF_EFFORT_SENSOR, CONF_SOURCE_POWER])
+async def test_demand_and_power_need_a_climate(hass: HomeAssistant, field: str) -> None:
+    """The demand % and the source power are read through the thermostat's demand: without
+    a climate the field is rejected (a heat source alone is accepted)."""
+    _temp_sensor(hass, ROOM)
+    hass.states.async_set(BOILER, "off")
+    hass.states.async_set(POWER, "0", {"unit_of_measurement": "W"})
+    hass.states.async_set(EFFORT, "40", {"unit_of_measurement": "%"})
+    value = EFFORT if field == CONF_EFFORT_SENSOR else POWER
+    result = await _start(hass)
+    result = await _next(hass, result, {CONF_ZONE_NAME: ZONE, CONF_ROOM_SENSOR: ROOM})
+    result = await _next(hass, result, {CONF_HEAT_SOURCE: BOILER, field: value})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {field: "needs_climate"}
+
+
 async def test_heating_step_reports_versatile_thermostat(hass: HomeAssistant) -> None:
     hass.states.async_set(
         CLIMATE,
@@ -324,6 +340,9 @@ async def test_reconfigure_shows_current_values_and_keeps_the_stores(
     assert all(k in hass_storage for k in keys)
     archive_before = json.dumps(hass_storage[keys[1]]["data"], sort_keys=True)
     backup_before = json.dumps(hass_storage[keys[2]], sort_keys=True)
+    # the model as the zone holds it (the store may lag behind by the delayed save)
+    model_before = json.dumps(entry.runtime_data.snapshot, sort_keys=True)
+    inputs_before = entry.runtime_data.inputs.signature
 
     result = await entry.start_reconfigure_flow(hass)
     assert result["step_id"] == "reconfigure"
@@ -360,6 +379,9 @@ async def test_reconfigure_shows_current_values_and_keeps_the_stores(
     assert all(k in hass_storage for k in keys)
     assert json.dumps(hass_storage[keys[1]]["data"], sort_keys=True) == archive_before
     assert json.dumps(hass_storage[keys[2]], sort_keys=True) == backup_before
+    main = hass_storage[keys[0]]["data"]
+    assert main["inputs"] == inputs_before  # same inputs: nothing to refit
+    assert json.dumps(main["model"], sort_keys=True) == model_before
     assert entry.runtime_data.snapshot is not None  # the model was restored, not reset
 
 
@@ -510,6 +532,83 @@ async def test_max_preheat_default_follows_the_emitter(
     assert entry.runtime_data.model_config.preheat_cap_minutes == default
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert _suggested(result)[CONF_MAX_PREHEAT_MINUTES] == default
+
+
+async def test_options_change_the_outdoor_mode(hass: HomeAssistant) -> None:
+    """Spec §3.7: the outdoor mode is also an option (it stays in the entry data, where
+    the inputs signature reads it)."""
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert _suggested(result)[CONF_OUTDOOR_MODE] == "sensor"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_TARGET_MODE: "fixed",
+            CONF_TARGET_TEMPERATURE: 20.5,
+            CONF_HALF_LIFE_DAYS: 21,
+            CONF_HISTORY_DAYS: 30,
+            CONF_UPDATE_INTERVAL_MINUTES: 5,
+            CONF_OUTDOOR_MODE: "min",
+        },
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.data[CONF_OUTDOOR_MODE] == "min"
+    assert CONF_OUTDOOR_MODE not in entry.options
+    assert entry.runtime_data.inputs.outdoor_mode == "min"
+
+
+async def test_a_phase4_entry_is_normalised_at_setup(hass: HomeAssistant) -> None:
+    """A 1.2 entry written before Task 5.3: house scenario in the data and the old stored
+    default of the longest preheat. At setup the scenario moves to the options and the
+    360 is dropped (it then follows the emitter type); the options flow works on it."""
+    set_inputs(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=ZONE,
+        unique_id=CLIMATE,
+        data={
+            CONF_ZONE_NAME: ZONE,
+            CONF_CLIMATE: CLIMATE,
+            CONF_EMITTER_TYPE: "radiator",
+            CONF_HOUSE_SCENARIO: "together",
+        },
+        options={CONF_TARGET_MODE: "fixed", CONF_MAX_PREHEAT_MINUTES: 360},
+        version=1,
+        minor_version=2,
+    )
+    entry.add_to_hass(hass)
+    await setup_entry(hass, entry)
+    assert CONF_HOUSE_SCENARIO not in entry.data
+    assert entry.options[CONF_HOUSE_SCENARIO] == "together"
+    assert CONF_MAX_PREHEAT_MINUTES not in entry.options
+    assert entry.runtime_data.house_scenario == "together"
+    assert entry.runtime_data.model_config.preheat_cap_minutes == 360
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert _suggested(result)[CONF_HOUSE_SCENARIO] == "together"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_TARGET_MODE: "fixed",
+            CONF_TARGET_TEMPERATURE: 20.5,
+            CONF_HALF_LIFE_DAYS: 21,
+            CONF_HISTORY_DAYS: 30,
+            CONF_UPDATE_INTERVAL_MINUTES: 5,
+            CONF_HOUSE_SCENARIO: "alone",
+            CONF_MAX_PREHEAT_MINUTES: 360,
+        },
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.options[CONF_HOUSE_SCENARIO] == "alone"
+    assert CONF_MAX_PREHEAT_MINUTES not in entry.options
+
+
+async def test_a_floor_zone_keeps_a_stored_360(hass: HomeAssistant) -> None:
+    """360 is only the radiator default: on a floor zone it is a real choice."""
+    set_inputs(hass)
+    entry = await setup_entry(hass, make_entry(hass, emitter="floor", max_preheat_minutes=360))
+    assert entry.options[CONF_MAX_PREHEAT_MINUTES] == 360
+    assert entry.runtime_data.model_config.preheat_cap_minutes == 360
 
 
 # -- config entry migration --------------------------------------------------------------

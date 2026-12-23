@@ -346,6 +346,12 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
             climate = user_input.get(CONF_CLIMATE) or None
             if not climate and not self._data.get(CONF_ROOM_SENSOR):
                 errors["base"] = "need_temperature_source"
+            elif not climate and (
+                fields := [k for k in (CONF_EFFORT_SENSOR, CONF_SOURCE_POWER) if user_input.get(k)]
+            ):
+                # both are read through the thermostat's demand (adapters DemandPercent,
+                # SourcePower): without a climate they would be ignored
+                errors.update(dict.fromkeys(fields, "needs_climate"))
             elif not climate and not user_input.get(CONF_HEAT_SOURCE):
                 errors["base"] = "need_heat_signal"
             elif self._in_use(CONF_CLIMATE, climate):
@@ -451,7 +457,17 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
             CONF_ARCHIVE_DAYS: DEFAULT_ARCHIVE_DAYS,
             **self.config_entry.options,
         }
+        outdoor_mode = self.config_entry.data.get(CONF_OUTDOOR_MODE) or DEFAULT_OUTDOOR_MODE
         if user_input is not None:
+            mode = user_input.get(CONF_OUTDOOR_MODE, outdoor_mode)
+            if mode != outdoor_mode and mode in OUTDOOR_MODES:
+                # the outdoor mode is part of the zone's inputs (entry data, signature):
+                # changed here, it is written there (spec §3.7 lists it as an option)
+                data = _without(dict(self.config_entry.data), (CONF_OUTDOOR_MODE,))
+                if mode != DEFAULT_OUTDOOR_MODE:
+                    data[CONF_OUTDOOR_MODE] = mode
+                self.hass.config_entries.async_update_entry(self.config_entry, data=data)
+            user_input = _without(user_input, (CONF_OUTDOOR_MODE,))
             merged = {**current, **user_input}
             data = {
                 **current,
@@ -477,7 +493,11 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
             if cap is not None and int(cap) != emitter_default:
                 data[CONF_MAX_PREHEAT_MINUTES] = int(cap)
             return self.async_create_entry(data=data)
-        suggested = {CONF_MAX_PREHEAT_MINUTES: emitter_default, **current}
+        suggested = {
+            CONF_MAX_PREHEAT_MINUTES: emitter_default,
+            CONF_OUTDOOR_MODE: outdoor_mode,
+            **current,
+        }
         schema = vol.Schema(
             {
                 **_target_fields(),
@@ -485,6 +505,7 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
                     LEAD_QUANTILE_MIN, LEAD_QUANTILE_MAX, 0.05
                 ),
                 vol.Optional(CONF_HOUSE_SCENARIO): _select(HOUSE_SCENARIOS, CONF_HOUSE_SCENARIO),
+                vol.Optional(CONF_OUTDOOR_MODE): _select(OUTDOOR_MODES, CONF_OUTDOOR_MODE),
                 vol.Optional(CONF_MAX_PREHEAT_MINUTES): _number(
                     MAX_PREHEAT_MIN, MAX_PREHEAT_MAX, 10, "min"
                 ),
