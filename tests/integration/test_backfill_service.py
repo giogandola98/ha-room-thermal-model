@@ -96,6 +96,12 @@ def recorder(hass: HomeAssistant):
         yield box
 
 
+def stored_archive(hass_storage: dict[str, Any], entry_id: str) -> HourlyArchive:
+    """The archive as written to the archive store (what survives a crash)."""
+    doc = hass_storage[f"{DOMAIN}.{entry_id}.archive"]
+    return HourlyArchive.from_dict(doc["data"]["archive"])
+
+
 def archive_of(entry: MockConfigEntry) -> HourlyArchive:
     model = entry.runtime_data.model
     assert isinstance(model, ZoneModel)
@@ -252,6 +258,11 @@ async def test_the_upgrade_back_fills_before_the_grid_and_refills_outdoor(
     )
     entry.add_to_hass(hass)
     await setup_entry(hass, entry)
+    # on disk right after the back-fill (review I2): refilled legacy rows, marker cleared
+    on_disk = stored_archive(hass_storage, entry.entry_id).rows()
+    assert all(r.out_sensor is not None for r in on_disk if r.flags & F_LEGACY)
+    assert any(r.flags & F_BACKFILL for r in on_disk)
+    assert hass_storage[key]["data"]["backfill_end_ts"] is None
     rows = archive_of(entry).rows()
     legacy = [r for r in rows if r.flags & F_LEGACY]
     assert legacy and all(r.out_sensor is not None for r in legacy)
@@ -430,3 +441,23 @@ async def test_a_re_import_keeps_the_rolled_up_live_hours(
     after = {r.ts: r for r in archive_of(entry).rows()}
     assert all(after[ts] == row for ts, row in live.items())
     assert len(after) == len({*after})
+
+
+# -- Phase 4 review I2: the import is on disk before the marker is cleared ------------
+
+
+async def test_the_imported_hours_are_saved_before_the_marker_is_cleared(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    recorder: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """An unclean shutdown right after the first back-fill must not lose it: the
+    archive store holds the imported hours as soon as the main store says "done"."""
+    freezer.move_to(NOW)
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    # no delayed write has fired yet (time did not move): this is what a crash leaves
+    main = hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"]
+    assert main["backfill_end_ts"] is None
+    assert len(stored_archive(hass_storage, entry.entry_id)) >= 55 * 24

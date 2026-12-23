@@ -1096,7 +1096,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         one, so every imported hour shares one scale. Statistics never replace an observed
         or migrated hour (:meth:`ZoneModel.import_backfill`): importing again replaces only
         earlier imports, never duplicates an hour. A full run clears the pending marker
-        ``backfill_end_ts``; without the recorder nothing runs and the marker stays. A
+        ``backfill_end_ts`` only after the archive store with the imported hours and then
+        the main store are written; without the recorder nothing runs and the marker
+        stays. A
         failed read (:class:`StatisticsReadError`, also of the scale) imports nothing, logs
         one warning and leaves (or sets) the marker, so the next setup runs it again;
         the result then has ``"failed": True``. Any other error is logged with its
@@ -1124,10 +1126,17 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             )
             return self._backfill_failed(end)
         if rows:
+            # on disk before the marker says "done" (an unclean shutdown in the next hour
+            # must not lose the import): the archive store first, then the main store
             self._dirty = True
+            await self._async_snapshot(force=True)
+            if self.archive_snapshot is not None:
+                await self.storage.async_save_archive(self._archive_data())
         if days is None:
             self.backfill_end_ts = None
             self._dirty = True
+            if rows:
+                await self.storage.async_save(self._store_data())
         _LOGGER.info(
             "Statistics back-fill of %s: %d hours imported, %d new",
             self.zone_name,
