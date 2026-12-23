@@ -364,7 +364,6 @@ class ZoneModel(ThermalModel):
         """Hours of ``ring`` that end by ``upto_ts`` into the archive (q at the lag in use)."""
         if ring.start_ts is None or not len(ring):
             return
-        self._flag_windows(ring)
         lag = self._lag()
         try:
             rows = rollup(ring, self._q(ring, lag), None, upto_ts, nan_array(ring.effort), lag)
@@ -375,8 +374,10 @@ class ZoneModel(ThermalModel):
 
     @staticmethod
     def _flag_windows(ring: FineRing) -> None:
-        """Mark suspected (unflagged) window openings in the ring's window column
-        (:func:`rtm_core.features.window_drop_mask`); flags are only ever added."""
+        """Mark suspected (unflagged) window openings in the window column of ``ring``,
+        the fit's snapshot (:func:`rtm_core.features.window_drop_mask`); flags are only
+        ever added. The live ring, the store and the archive keep the sensor flags only:
+        the detector is relative to the ring's own falls, a heuristic of each fit."""
         for k, hit in enumerate(window_drop_mask(ring)):
             if hit:
                 ring.window[k] = True
@@ -665,8 +666,8 @@ class ZoneModel(ThermalModel):
         t_start = time.perf_counter()
         now_ts = ts_of(now)
         self._last_fit_ts = now_ts
-        self._flag_windows(self._ring)
         ring = self._ring.snapshot()  # samples keep arriving while the executor runs
+        self._flag_windows(ring)  # the fit's own copy: never the live ring or the archive
         self._data_end_at_fit = ring.end_ts
         if ring.start_ts is None or not len(ring):
             self._summary = {"status": "insufficient_data", "rows": 0}

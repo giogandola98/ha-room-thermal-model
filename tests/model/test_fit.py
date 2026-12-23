@@ -155,3 +155,20 @@ def test_reset_parameters_keeps_the_data(trained):
     m.reset_parameters()
     assert m.parameters() is None and len(m.ring) == rows
     assert m.fit_due(dt_of(m.ring.end_ts))
+
+
+def test_suspected_windows_are_flagged_only_in_the_fit_snapshot():
+    """M8 (Task 3.4 fix round 1): the drop detector is a heuristic of the fit; its marks
+    never reach the live ring, the store or the archive (only sensor flags do)."""
+    from rtm_core.types import F_WINDOW
+
+    run = syn.generate(syn.radiator_room(), 20)  # unflagged openings; > RING_DAYS: archive
+    m = ZoneModel(ModelConfig())
+    for s in run.samples:
+        m.add_sample(s)
+    m.fit(run.samples[-1].ts)
+    assert m.last_fit_summary()["status"] == "ok"
+    assert not any(m.ring.window)
+    assert not any(ZoneModel.from_dict(m.to_dict(), ModelConfig()).ring.window)
+    flags = np.asarray(m.archive.columns()["flags"], dtype=int)
+    assert len(flags) > 0 and not (flags & F_WINDOW).any()
