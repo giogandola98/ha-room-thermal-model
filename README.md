@@ -216,7 +216,7 @@ the model status and the maturity: it never pre-heats):
 
 | Entity | Content |
 |---|---|
-| `sensor.<zone>_model_status` | **the one entity automations should gate on**: `learning` (no parameters yet; the preheat uses the emitter prior), `provisional` (parameters, but fewer than 5 heat-ups or predictions not yet better than "stays the same"), `ready`, `stale` (no usable data for 7 days), `unreliable` (the plausibility check failed), `no_temperature`, `no_outdoor`, `window_open`. Gate your own automations on `ready` or `provisional`. Attributes `reasons` (e.g. `no_heating_contrast`, `neighbor_lost`, `input_missing`, `heat_signal_never_on`), `missing_inputs`, `preheat_reason` (the `reason` of the preheat sensors), `heat_signal_never_on`, `maturity` |
+| `sensor.<zone>_model_status` | **the one entity automations should gate on**: `learning` (no parameters yet; the preheat uses the emitter prior), `provisional` (parameters, but fewer than 5 heat-ups or predictions not yet better than "stays the same"), `ready`, `stale` (no usable data for 7 days), `unreliable` (the plausibility check failed), `no_temperature`, `no_outdoor`, `window_open`. Gate your own automations on `ready` or `provisional`. Attributes `reasons` (e.g. `no_heating_contrast`, `neighbor_lost`, `input_missing`, `heat_signal_never_on`, `sibling_unavailable`), `missing_inputs`, `preheat_reason` (the `reason` of the preheat sensors), `heat_signal_never_on`, `maturity` |
 | `sensor.<zone>_preheat_minutes` | minutes of heating needed to reach the target (central estimate, corrected on real heat-ups); unknown while learning, when unreachable or without outdoor data (attribute `reason`, e.g. `unreachable`, `no_outdoor`). Attributes `minutes_p50`, `minutes_p80`, `minutes_p90` (calibrated quantiles), `scenario` (the house scenario actually simulated: `together`, `alone`, or `frozen` while the zone has no validated model of the rest of the house; see [House scenario](#house-scenario)), `minutes_alone` / `minutes_together` (the heat-up under each scenario; empty without that model), `minutes_p80` / `minutes_p90` are never below `minutes_together`, `confidence` (`high` = ready, `medium` = provisional, `low` otherwise), `capped`, `minutes_full_power`, `band_correction_minutes` |
 | `sensor.<zone>_hold_cost` | K/h the zone loses at the target at the current outdoor temperature (what heating must supply to hold it); attribute `duty_percent` = share of full heating power |
 | `sensor.<zone>_max_reachable_temperature` | highest temperature reachable at the outdoor temperature averaged over the preheat window, capped at the climate's `max_temp` (30 °C when unknown); unknown while the model is unreliable (attribute `reliable`); the uncapped model value is in the `details` attribute of the preheat sensor as `t_infinity_c` |
@@ -246,8 +246,17 @@ The option *house scenario* says what the siblings do during a preheat:
 It is `frozen` (neighbours held at their current temperature, as in earlier releases)
 while the zone has no such model or the heat-up is longer than the hours it was
 validated for, so its value changes once the model is learnt. With `frozen` every
-value is the same as without siblings. A sibling that is not loaded yet (zones start in
-any order) keeps the last signal; the model is refitted when it is back.
+value is the same as without siblings.
+
+Zones start in any order. After a restart a zone keeps its learnt house model (and the
+siblings' share of heating stored with it) until its siblings are loaded again: a fit
+that runs before them refits the zone but not the house model. When a sibling loads,
+`auto` follows at once and the zones next to it refit with its signal about 30 s later
+(once, however many zones load together). A heated sibling that stays unloaded for more
+than an hour adds the reason `sibling_unavailable` to `sensor.<zone>_model_status`.
+A neighbouring sensor that belongs to no Heatcast zone counts as a room that does not
+heat with this zone (its share of heating is 0); the house model is still used only
+where it beats holding the neighbours at their current temperature.
 
 When the target is unreachable, `sensor.<zone>_preheat_minutes` stays unknown with reason
 `unreachable`, while preheat start and preheat now still work as described above.
