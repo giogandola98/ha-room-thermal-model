@@ -458,10 +458,11 @@ def test_b_o_bias_with_unflagged_openings_is_at_most_10_percent(seed):
 
 
 # ----- row 11: two-week absence, heating off -------------------------------------------
-def _walk(m: ZoneModel, samples, t_from: datetime, t_to: datetime, refit_h: float) -> list:
+def _walk(m: ZoneModel, samples, t_from: datetime, t_to: datetime, refit_h: float | None) -> list:
     """Feed ``samples`` in ``[t_from, t_to]`` to ``m`` as a live zone gets them: the
-    hourly roll-up and a refit every ``refit_h`` hours. Returns the statuses."""
-    nxt = t_from + timedelta(hours=refit_h)
+    hourly roll-up and a refit every ``refit_h`` hours (``None``: no refit). Returns the
+    statuses."""
+    nxt = datetime.max.replace(tzinfo=UTC) if refit_h is None else t_from + timedelta(hours=refit_h)
     statuses = []
     for s in samples:
         if s.ts < t_from:
@@ -472,7 +473,7 @@ def _walk(m: ZoneModel, samples, t_from: datetime, t_to: datetime, refit_h: floa
             m.roll_up()
             m.fit(nxt)
             statuses.append(str(m.status()))
-            nxt += timedelta(hours=refit_h)
+            nxt += timedelta(hours=refit_h or 0.0)
         m.add_sample(s)
     return statuses
 
@@ -489,7 +490,7 @@ def _absence(seed: int) -> dict:
     ring = _ring(run.samples)
     up = next(u for u in heatup_targets(ring) if ring.ts(u.k0) >= hi.timestamp() - 600)
     t = dt_of(ring.ts(up.k0))
-    _walk(m, run.samples, hi, t, 1e9)  # fed up to the recovery start, no refit
+    _walk(m, run.samples, hi, t, None)  # fed up to the recovery start, no refit
     est = m.preheat(t, ring.indoor[up.k0], up.target_c, ring_outdoor(m, ring)[up.k0])
     k_lo, k_hi = (int(d * 1440) for d in spec.absence_days)
     return {
@@ -555,11 +556,11 @@ def _winter_errors(run: syn.SyntheticRun, first_day: int, last_day: int) -> dict
     for u in ups:
         t = dt_of(ring.ts(u.k0))
         while nxt <= t:
-            _walk(m, run.samples, cursor, nxt, 1e9)
+            _walk(m, run.samples, cursor, nxt, None)
             m.roll_up()
             m.fit(nxt)
             cursor, nxt = nxt + timedelta(seconds=1), nxt + timedelta(days=4)
-        _walk(m, run.samples, cursor, t, 1e9)
+        _walk(m, run.samples, cursor, t, None)
         cursor = t + timedelta(seconds=1)
         est = m.preheat(t, ring.indoor[u.k0], u.target_c, out[u.k0])
         if est.minutes is not None:
@@ -643,7 +644,7 @@ def _cold_start(seed: int) -> dict:
             tu = dt_of(ring.ts(u.k0))
             if not t <= tu < t + timedelta(days=1):
                 continue
-            _walk(m, run.samples, cursor, tu, 1e9)
+            _walk(m, run.samples, cursor, tu, None)
             cursor = tu + timedelta(seconds=1)
             est = m.preheat(tu, ring.indoor[u.k0], u.target_c, out[u.k0])
             ratios.append(math.inf if est.minutes is None else est.minutes / u.actual_min)
