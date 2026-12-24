@@ -308,7 +308,9 @@ def window_mask(
     opening starts where the rate is unknown. While the model says the room rises (heat
     on) a fall counts with that rise added (the shortfall against the model), outside the
     band near the setpoint where a valve may throttle and only where the room was seen
-    rising (``RISE_SEEN_K`` over 15 of the last 30 minutes): a window opened while heating
+    rising (``RISE_SEEN_K`` over 15 of the last 30 minutes), and at most at the fastest
+    such climb, while the reported heat is on and did not drop in the last 30 minutes (after
+    a switch-off the room tops out and falls while the lagged model still rises): a window opened while heating
     often only flattens or slightly reverses the climb. It is marked until the 10-minute slope is
     back within 2× the modelled one (``|slope − rate| ≤ max(WINDOW_END_FLOOR_KH,
     |rate|)``: a recovery faster than the model after the window closed stays marked
@@ -400,8 +402,15 @@ def window_mask(
         rows15 = max(1, int(round(15.0 / ring.step_minutes)))
         climb = np.full(n, -np.inf)
         climb[rows15:] = np.nan_to_num(t[rows15:] - t[:-rows15], nan=-np.inf)
-        seen = _sliding_max(climb, post_rows) >= RISE_SEEN_K
-        rise = np.where(seen, rise, 0.0)
+        best = _sliding_max(climb, post_rows)
+        # at most the climb seen: a young fit may overstate the heat (no false openings
+        # where the room simply rises slower than that guess)
+        seen_rate = best / (rows15 * step_h)
+        rise = np.where(best >= RISE_SEEN_K, np.minimum(rise, seen_rate), 0.0)
+        # ... and only while the heat is reported on and has not just dropped: after a
+        # switch-off the lagged model still rises, the room tops out and falls
+        on = (u > SWITCH_DQ) & ((_sliding_max(u, post_rows) - u) <= SWITCH_DQ)
+        rise = np.where(on, rise, 0.0)
     excess = np.where(np.nan_to_num(fall) > 0.0, fall + rise, fall)
     fast = np.nan_to_num(excess, nan=-np.inf) > start_thr
     # sustained: fast on WINDOW_SUSTAIN_ROWS rows from the start, one more after a heat
