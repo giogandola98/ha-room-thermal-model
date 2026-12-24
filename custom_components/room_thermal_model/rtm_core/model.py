@@ -119,6 +119,7 @@ RING_DAYS = 14.0  # fine ring (spec §3)
 ARCHIVE_DAYS = 730  # the default of ModelConfig.archive_days
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
+HOUSE_KEEP_MAX_S = 7 * 86400.0  # a node kept without a house signal expires after this
 PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
 PLATEAU_SLOPE_K_H = 0.3  # ... (|dT/dt| below this) receives only the heat it loses ...
 PLATEAU_SETPOINT_K = 0.4  # ... when it is this close to its setpoint (a valve holding it)
@@ -211,6 +212,7 @@ def _house_to_dict(h: HouseParams | None) -> dict[str, Any] | None:
         "horizons_ok": [int(x) for x in h.horizons_ok],
         "alone_rate": [[int(hz), float(r)] for hz, r in h.alone_rate],
         "duty": None if h.duty is None else float(h.duty),
+        "fit_ts": None if h.fit_ts is None else float(h.fit_ts),
     }
 
 
@@ -235,7 +237,11 @@ def _house_from_dict(d: Any) -> HouseParams | None:
             if isinstance(duty, (int, float)) and math.isfinite(duty)
             else None
         )
-        return HouseParams(*vals, bool(d.get("enabled", False)), ok, rate, duty)
+        fit_ts = d.get("fit_ts")
+        fit_ts = (
+            float(fit_ts) if isinstance(fit_ts, (int, float)) and math.isfinite(fit_ts) else None
+        )
+        return HouseParams(*vals, bool(d.get("enabled", False)), ok, rate, duty, fit_ts)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -1003,8 +1009,10 @@ class ZoneModel(ThermalModel):
         if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
         if keep_house and self._house_signal is None and self.house is not None:
-            # no signal yet (a restart): keep the node fitted with one, and its duty
-            house, house_scores = self.house, {**self._house_scores, "kept": True}
+            # no signal yet (a restart): keep the node fitted with one, and its duty,
+            # under the same guards as a fit (review M4) and for at most
+            # HOUSE_KEEP_MAX_S (N1: then dropped, frozen neighbours)
+            house, house_scores = self._kept_house(new, nb, now_ts)
         else:
             house, house_scores = self._fit_house(ring, cols, new, nb, prep)
         self._published = (new, self._fit_season, (house, house_scores))
@@ -1218,6 +1226,33 @@ class ZoneModel(ThermalModel):
         out = np.column_stack([np.concatenate(ts_parts), np.concatenate(q_parts)])
         return out[np.argsort(out[:, 0], kind="stable")]
 
+    def _house_blocked(self, p: ZoneParams, nb: np.ndarray | None) -> str | None:
+        """Why the parameters ``p`` can have no companion node (``None``: they can): no
+        neighbour data or term, unreliable parameters, or the seasonal outdoor profile."""
+        if nb is None or not p.reliable or room_terms(p)[0] <= 0:
+            return "no_neighbor_term"
+        if self._fit_season is not None and self._fit_season[0] is not None:
+            return "no_outdoor"
+        return None
+
+    def _kept_house(
+        self, p: ZoneParams, nb: np.ndarray | None, now_ts: float
+    ) -> tuple[HouseParams | None, dict[str, Any]]:
+        """The published node kept by a fit without a house signal: dropped when ``p``
+        can have none (:meth:`_house_blocked`) or after ``HOUSE_KEEP_MAX_S`` since it
+        was fitted with a signal (an older node without a fit time starts its clock
+        now)."""
+        h = self.house
+        assert h is not None
+        blocked = self._house_blocked(p, nb)
+        if blocked is not None:
+            return None, {"reason": blocked}
+        if h.fit_ts is None:
+            h = h._replace(fit_ts=now_ts)
+        elif now_ts - h.fit_ts > HOUSE_KEEP_MAX_S:
+            return None, {"reason": "no_house_signal", "expired": True}
+        return h, {**self._house_scores, "kept": True}
+
     def _fit_house(
         self,
         ring: FineRing,
@@ -1230,12 +1265,13 @@ class ZoneModel(ThermalModel):
         when there is nothing to choose (no neighbour term or sensor, ``p`` not reliable,
         no measured outdoor), else the fitted node, switched on per horizon by the
         held-out comparison."""
-        if nb is None or not p.reliable or room_terms(p)[0] <= 0:
+        blocked = self._house_blocked(p, nb)
+        if blocked == "no_neighbor_term":
             return None, {}
         if self._house_signal is None:
             return None, {"reason": "no_house_signal"}  # unset: unknown, not "no sibling"
-        if self._fit_season is not None and self._fit_season[0] is not None:
-            return None, {"reason": "no_outdoor"}  # the archive carries the seasonal profile
+        if blocked is not None:
+            return None, {"reason": blocked}  # the archive carries the seasonal profile
         data = self._house_data(ring, cols, p, prep)
         if data is None:
             return None, {"reason": "no_outdoor"}
@@ -1243,7 +1279,7 @@ class ZoneModel(ThermalModel):
         house = fit_house(win)
         house, scores = validate_house(p, data, win, house)
         # the siblings' duty at the end of the data, kept with the node (review round 3)
-        house = house._replace(duty=self._signal_duty(ring.end_ts))
+        house = house._replace(duty=self._signal_duty(ring.end_ts), fit_ts=ring.end_ts)
         return house, {**scores, "windows": int(len(win.y))}
 
     def _sun(self, ring: FineRing) -> np.ndarray | None:
@@ -1679,9 +1715,8 @@ class ZoneModel(ThermalModel):
         signal when it is set (:meth:`_signal_duty`), else the one fitted with the node
         (``HouseParams.duty``, review round 3: after a restart), else ``None`` (unknown:
         ``together`` is then floored at frozen)."""
-        live = self._signal_duty(now_ts)
-        if live is not None:
-            return live
+        if self._house_signal is not None:
+            return self._signal_duty(now_ts)  # set: what it shows, also "nobody heated"
         h = self.house
         return None if h is None else h.duty
 
@@ -1689,24 +1724,25 @@ class ZoneModel(ThermalModel):
         """The siblings' recent duty while heating (review round 2): the mean of the house
         signal over its heating hours (``q_h`` at least ``DUTY_HEATING_REL`` of the
         window's 95th percentile and above ``DUTY_Q_MIN``) of the ``DUTY_WINDOW_S``
-        before ``now_ts``, clipped to [0, 1]; 1 without such hours in a set signal (an
-        empty one, nothing recent: no heated sibling seen heating); ``None`` without a
-        signal. ``together`` simulates the siblings at ``q·duty``: the caller passes the
-        siblings' hourly ``q`` itself, the duty is derived here."""
+        before ``now_ts``, clipped to [0, 1]; ``None`` without a signal or without such
+        hours (an empty signal, siblings switched off: nobody heated, so ``together``
+        is floored at frozen; Phase 6 review I1). ``together`` simulates the siblings
+        at ``q·duty``: the caller passes the siblings' hourly ``q`` itself, the duty is
+        derived here."""
         sig = self._house_signal
         if sig is None or now_ts is None:
             return None
         if not len(sig):
-            return 1.0
+            return None
         sel = (sig[:, 0] < now_ts) & (sig[:, 0] >= now_ts - DUTY_WINDOW_S)
         q = sig[sel, 1]
         q = q[np.isfinite(q)]
         if not len(q):
-            return 1.0
+            return None
         ref = float(np.percentile(q, 95))
         on = q[(q >= DUTY_HEATING_REL * ref) & (q > DUTY_Q_MIN)]
         if not len(on):
-            return 1.0
+            return None
         return float(min(1.0, max(0.0, on.mean())))
 
     def _max_reachable(
@@ -2038,21 +2074,33 @@ class ZoneModel(ThermalModel):
             ):
                 goal = t_max - margin_k
         mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
-        start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
-        if start is None:
-            # more heat-up than the lead cap (also an unreachable target already near the
-            # maximum, or a heat-up beyond the 48-hour simulation): the lead is the cap,
+
+        def heat_up(sc: Scenario) -> float | None:
+            """The uncalibrated heat-up before the arrival under ``sc`` (from now when
+            it should already have started); ``None``: more than the lead cap (also an
+            unreachable target already near the maximum, or beyond the 48-hour
+            simulation)."""
+            start = sim_latest_start(p, self.house, start_c, inp, sc, total, goal, cap)
+            if start is None:
+                return None
+            if start <= 0.0 or total <= 0.0:
+                return time_to_target(
+                    p, self.house, start_c, inp, Plan(0.0), sc, goal, SIM_HORIZON_MINUTES
+                )
+            return max(0.0, total) - start
+
+        lead = heat_up(scen)
+        h = self.house
+        if lead is not None and scen == "alone" and h is not None:
+            lead *= _alone_factor(h, lead)  # as the pre-heat minutes (Phase 6 review I2)
+        if scen == "together" and self.sibling_duty(ts_of(now)) is None:
+            # the siblings' duty unknown: never shorter than frozen (as the pre-heat)
+            frozen = heat_up("frozen")
+            lead = None if lead is None or frozen is None else max(lead, frozen)
+        if lead is None:
             # start at arrival − cap (beyond_horizon), never "now" for a far arrival
             return total - cap
-        if start <= 0.0 or total <= 0.0:
-            now_min = time_to_target(
-                p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
-            )
-            if now_min is None:
-                return total - cap
-            return total - min(now_min * mult, cap)
-        lead = min((max(0.0, total) - start) * mult, cap)
-        return total - lead
+        return total - min(lead * mult, cap)
 
     def hold_cost(self, target_c: float, outdoor_c: float | None) -> tuple[float, float] | None:
         p = self._params

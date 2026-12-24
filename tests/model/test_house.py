@@ -207,13 +207,14 @@ def _score(pred: np.ndarray, true: np.ndarray) -> dict[str, float]:
     }
 
 
-def _coast_rmse(seed: int) -> dict[str, float]:
+def _coast_rmse(seed: int, node: HouseParams | None = None) -> dict[str, float]:
     """24-h coasting RMSE of zone A (nobody heats) from every 6 h of the evaluation
     days: with the fitted node forced on at every horizon (``"companion"``), as
-    published (``"published"``: frozen where not validated) and frozen (``"frozen"``)."""
+    published (``"published"``: frozen where not validated) and frozen (``"frozen"``:
+    no node at all, the Phase 5 simulation). ``node`` replaces the fitted node."""
     h = _house(seed)
     m = _trained(seed)
-    hp = m.house
+    hp = m.house if node is None else node
     assert hp is not None
     arms = {"companion": hp._replace(horizons_ok=HOUSE_HORIZONS_H), "published": hp, "frozen": None}
     samples = h.rooms[0].samples
@@ -514,6 +515,16 @@ def test_coasting_24h_rmse_with_the_companion_is_not_worse_than_frozen(seed):
     assert r["published"] <= r["frozen"] + 1e-9
 
 
+def test_the_coast_gate_fails_for_a_wrong_node():
+    """Phase 6 review M2(b): the 24-h comparison above can fail. A node that keeps the
+    rest of the house warming (c_h at its clip, no loss) is worse than frozen
+    neighbours against the same truth and the same frozen comparator."""
+    bad = HouseParams(0.0, 0.0, 0.02, 0.5, True, HOUSE_HORIZONS_H)
+    r = _coast_rmse(1, bad)
+    print(f"\nwrong node: companion {r['companion']:.3f} K, frozen {r['frozen']:.3f} K")
+    assert r["companion"] > r["frozen"]
+
+
 # ----- a neighbour the companion cannot predict ---------------------------------------
 @cache
 def _random_walk_state() -> dict:
@@ -718,6 +729,7 @@ def test_the_companion_node_is_persisted_as_new_model_keys():
         tuple(hd["horizons_ok"]),
         tuple((int(h), b) for h, b in hd["alone_rate"]),
         hd["duty"],
+        hd["fit_ts"],
     )
     old = {k: v for k, v in state.items() if k != "house"}
     assert ZoneModel.from_dict(old, ModelConfig()).house is None

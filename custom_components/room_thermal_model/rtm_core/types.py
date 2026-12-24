@@ -99,6 +99,8 @@ class HouseParams(NamedTuple):
     ``duty``: the siblings' duty while heating at the fit
     (:meth:`rtm_core.model.ZoneModel.sibling_duty`), used under ``together`` when no
     house signal is set (after a restart); ``None``: not known (an older state).
+    ``fit_ts``: end of the data the node was fitted on with a house signal (a node kept
+    by fits without one expires ``HOUSE_KEEP_MAX_S`` after it); ``None``: not known.
     """
 
     a_h: float
@@ -109,6 +111,7 @@ class HouseParams(NamedTuple):
     horizons_ok: tuple[int, ...] = ()
     alone_rate: tuple[tuple[int, float], ...] = ()
     duty: float | None = None
+    fit_ts: float | None = None
 
 
 class Plan(NamedTuple):
