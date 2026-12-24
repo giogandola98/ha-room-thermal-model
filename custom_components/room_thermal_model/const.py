@@ -218,3 +218,10 @@ STATUS_UNHEATED: Final = "unheated"  # emitter type unheated: never a preheat
 
 # Service fields
 ATTR_CONFIG_ENTRY_ID: Final = "config_entry_id"
+# House scenarios (Task 6.3): a sibling zone registering makes the zones that list it
+# re-gather their house signal and refit once, this long after the last registration
+# (zones that load together give one fit each); a configured heated sibling not loaded
+# for longer than this adds the model-status reason ``sibling_unavailable``
+SIBLING_FIT_DELAY_S: Final = 30
+SIBLING_UNAVAILABLE_S: Final = 3600
+REASON_SIBLING_UNAVAILABLE: Final = "sibling_unavailable"

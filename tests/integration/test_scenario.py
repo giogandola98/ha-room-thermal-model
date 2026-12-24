@@ -20,7 +20,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components import room_thermal_model as integration
 from custom_components.room_thermal_model.const import (
@@ -35,6 +35,9 @@ from custom_components.room_thermal_model.const import (
     CONF_TARGET_TEMPERATURE,
     CONF_ZONE_NAME,
     DOMAIN,
+    REASON_SIBLING_UNAVAILABLE,
+    SIBLING_FIT_DELAY_S,
+    SIBLING_UNAVAILABLE_S,
 )
 from custom_components.room_thermal_model.registry import async_get_registry
 from custom_components.room_thermal_model.rtm_core import ZoneModel
@@ -461,8 +464,171 @@ async def test_an_unheated_zone_has_a_band_but_no_preheat(
     await setup_entry(hass, c)
     await _refresh(hass, c)
     state = hass.states.get("sensor.c_arrival_temperature")
-    if state.state in ("unknown", "unavailable"):
-        pytest.skip("the unheated zone has no coast yet")
+    assert state.state not in ("unknown", "unavailable")  # the fixture's fit is reliable
     assert state.attributes["low_c"] <= float(state.state) <= state.attributes["high_c"]
     assert state.attributes["with_preheat_c"] is None
     assert state.attributes["low_confidence"] is False
+
+
+# ----- fix round 1: restarts, registration -------------------------------------------
+def _not_b(monkeypatch: pytest.MonkeyPatch, b: MockConfigEntry) -> Any:
+    """b's setup fails (not ready) until the returned callable restores it."""
+    real_setup = integration.async_setup_entry
+
+    async def not_b(hass_: HomeAssistant, entry: Any) -> bool:
+        if entry.entry_id == b.entry_id:
+            raise ConfigEntryNotReady("not yet")
+        return await real_setup(hass_, entry)
+
+    monkeypatch.setattr(integration, "async_setup_entry", not_b)
+    return lambda: monkeypatch.setattr(integration, "async_setup_entry", real_setup)
+
+
+class _Fits:
+    """The house signal each ZoneModel fit saw, per model."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[ZoneModel, Any]] = []
+        real = ZoneModel.fit
+
+        def fit(model: ZoneModel, now: Any, **kwargs: Any) -> Any:
+            self.calls.append((model, model._house_signal))
+            return real(model, now, **kwargs)
+
+        monkeypatch.setattr(ZoneModel, "fit", fit)
+
+    def of(self, entry: MockConfigEntry) -> list[Any]:
+        return [sig for m, sig in self.calls if m is entry.runtime_data.model]
+
+
+async def _persist_nodes(hass: HomeAssistant, no_history: Any) -> tuple[Any, Any]:
+    """a and b with an enabled node each, last fitted 2 h ago, unloaded (stored)."""
+    a, b = await _pair(hass, no_history)
+    for entry in (a, b):
+        model = entry.runtime_data.model
+        model.house = NODE
+        model._last_fit_ts = dt_util.utcnow().timestamp() - 7200.0
+        model._data_end_at_fit = None
+        entry.runtime_data._dirty = True
+    for entry in (a, b):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    no_history.return_value = []
+    return a, b
+
+
+async def _fire_sibling_fits(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
+    freezer.tick(timedelta(seconds=SIBLING_FIT_DELAY_S + 1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_a_restart_keeps_the_node_until_the_sibling_is_back(
+    hass: HomeAssistant,
+    no_history: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Review 6.3 I1: a zone set up before its sibling fits with the signal unset; that
+    fit keeps the persisted node; once the sibling registers it re-gathers and refits."""
+    a, b = await _persist_nodes(hass, no_history)
+    fits = _Fits(monkeypatch)
+    restore = _not_b(monkeypatch, b)
+    assert await hass.config_entries.async_setup(a.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert fits.of(a) == [None]  # the first fit, before the sibling
+    assert a.runtime_data.model.house == NODE
+    restore()
+    assert await hass.config_entries.async_reload(b.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await _fire_sibling_fits(hass, freezer)
+    seen = fits.of(a)
+    assert len(seen) == 2 and seen[-1] is not None and len(seen[-1]) > 24
+
+
+async def test_zones_set_up_together_keep_their_nodes_and_refit_once_with_a_signal(
+    hass: HomeAssistant,
+    no_history: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    a, b = await _persist_nodes(hass, no_history)
+    fits = _Fits(monkeypatch)
+    ok = await asyncio.gather(
+        hass.config_entries.async_setup(a.entry_id),
+        hass.config_entries.async_setup(b.entry_id),
+    )
+    assert all(ok)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    for entry in (a, b):
+        assert entry.runtime_data.model.house == NODE
+    before = {e.entry_id: len(fits.of(e)) for e in (a, b)}
+    await _fire_sibling_fits(hass, freezer)
+    for entry in (a, b):
+        seen = fits.of(entry)
+        assert len(seen) - before[entry.entry_id] <= 1  # debounced: at most one each
+        assert seen and seen[-1] is not None and len(seen[-1]) > 24
+
+
+async def test_many_registrations_give_one_fit(
+    hass: HomeAssistant,
+    no_history: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    a, b = await _pair(hass, no_history)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    fits = _Fits(monkeypatch)
+    registry = async_get_registry(hass)
+    for _ in range(3):  # b re-registers three times in a row
+        registry.unregister(b.entry_id)
+        registry.register(b.runtime_data)
+    await _fire_sibling_fits(hass, freezer)
+    assert len(fits.of(a)) == 1
+
+
+async def test_auto_becomes_together_when_the_sibling_registers(
+    hass: HomeAssistant, no_history: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 6.3 M7: the scenario follows the registration at once (a refresh)."""
+    await _history(hass, no_history)
+    _arrival(hass, ETA_1, 6.0)
+    a = _zone(hass, "a", ("b",), ETA_1)
+    b = _zone(hass, "b", ("a",), ETA_1)
+    restore = _not_b(monkeypatch, b)
+    await setup_entry(hass, a)
+    _with_node(a)
+    await _refresh(hass, a)
+    assert _attrs(hass, "a", "preheat_minutes")["scenario"] == "alone"
+    restore()
+    assert await hass.config_entries.async_reload(b.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert _attrs(hass, "a", "preheat_minutes")["scenario"] == "together"
+
+
+async def test_a_sibling_unavailable_for_an_hour_is_a_status_reason(
+    hass: HomeAssistant,
+    no_history: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Review 6.3 M2: a configured heated sibling not loaded for more than an hour is a
+    model-status reason, logged at debug once."""
+    await _history(hass, no_history)
+    a = _zone(hass, "a", ("b",))
+    b = _zone(hass, "b", ("a",))
+    _not_b(monkeypatch, b)
+    await setup_entry(hass, a)
+    caplog.set_level("DEBUG", logger="custom_components.room_thermal_model")
+
+    def reasons() -> list[str]:
+        return list(hass.states.get("sensor.a_model_status").attributes["reasons"])
+
+    await _refresh(hass, a)
+    assert REASON_SIBLING_UNAVAILABLE not in reasons()
+    freezer.tick(timedelta(seconds=SIBLING_UNAVAILABLE_S + 60))
+    await _refresh(hass, a)
+    assert REASON_SIBLING_UNAVAILABLE in reasons()
+    await _refresh(hass, a)
+    logged = [r for r in caplog.records if "not loaded" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].levelname == "DEBUG"

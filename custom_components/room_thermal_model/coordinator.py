@@ -91,9 +91,12 @@ from .const import (
     ISSUE_STORAGE_NEWER_VERSION,
     NIGHT_SUN_ELEVATION_DEG,
     PREHEAT_HOLD_MINUTES,
+    REASON_SIBLING_UNAVAILABLE,
     SAMPLE_DEBOUNCE_S,
     SAMPLE_INTERVAL_MINUTES,
     SAVE_DELAY_SECONDS,
+    SIBLING_FIT_DELAY_S,
+    SIBLING_UNAVAILABLE_S,
     SNAPSHOT_MIN_INTERVAL_S,
     STATUS_AT_TARGET,
     STATUS_BEYOND_HORIZON,
@@ -427,6 +430,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._unsub_stop: CALLBACK_TYPE | None = None
         self._unsub_timers: list[CALLBACK_TYPE] = []
         self._unloading = False
+        # house scenarios: the debounced refit after a sibling registered, and since when
+        # a configured heated sibling is not loaded (status reason sibling_unavailable)
+        self._sibling_fit_unsub: CALLBACK_TYPE | None = None
+        self._sibling_missing_since: datetime | None = None
+        self._sibling_missing_logged = False
 
     # ------------------------------------------------------------------ helpers
 
@@ -719,6 +727,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         for unsub in self._deferred.values():
             unsub()
         self._deferred.clear()
+        if self._sibling_fit_unsub is not None:
+            self._sibling_fit_unsub()
+            self._sibling_fit_unsub = None
         self._cancel_timers()
         if self._unsub_stop:
             self._unsub_stop()
@@ -1016,6 +1027,81 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 return "together"
         return "alone"
 
+    def _siblings_not_loaded(self) -> list[str]:
+        """Titles of the configured, enabled, heated zones whose room sensor is one of
+        this zone's neighbours but that are not loaded (yet): their heat is unknown."""
+        neighbours = set(self.inputs.neighbor_sensors)
+        if not neighbours:
+            return []
+        me = self.config_entry.entry_id
+        loaded = {c.config_entry.entry_id for c in async_get_registry(self.hass).siblings_of(self)}
+        missing = []
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if entry.entry_id == me or entry.entry_id in loaded or entry.disabled_by:
+                continue
+            other = ZoneInputs.from_data(entry.data)
+            if other.indoor_entity in neighbours and not other.unheated:
+                missing.append(entry.title)
+        return missing
+
+    @callback
+    def async_sibling_registered(self) -> None:
+        """A sibling zone was registered (it loaded): refresh now (``auto`` may become
+        ``together``, review 6.3 M7) and, ``SIBLING_FIT_DELAY_S`` after the last such
+        call, re-gather the house signal and refit once (zones that load together give
+        one fit each; the first fit after a restart may have run without the signal)."""
+        if self._unloading:
+            return
+        self.config_entry.async_create_background_task(
+            self.hass, self.async_refresh(), f"{DOMAIN}_sibling_refresh"
+        )
+        if self._sibling_fit_unsub is not None:
+            self._sibling_fit_unsub()
+
+        @callback
+        def _fire(_now: datetime) -> None:
+            self._sibling_fit_unsub = None
+            if not self._unloading:
+                self.config_entry.async_create_background_task(
+                    self.hass, self._async_sibling_fit(), f"{DOMAIN}_sibling_fit"
+                )
+
+        self._sibling_fit_unsub = async_call_later(self.hass, SIBLING_FIT_DELAY_S, _fire)
+
+    async def _async_sibling_fit(self) -> None:
+        """The refit after a sibling registered (after a running bootstrap or merge)."""
+        async with self._retrain_lock:
+            if self._unloading:
+                return
+            fitted = await self._async_fit_if_due(dt_util.utcnow(), force=True)
+            if fitted:
+                await self._async_snapshot(force=True)
+        if fitted and not self._unloading:
+            await self.async_request_refresh()
+
+    @callback
+    def _sibling_reason(self, now: datetime) -> bool:
+        """True when a configured heated sibling has not been loaded for more than
+        ``SIBLING_UNAVAILABLE_S`` (logged at debug once per such period)."""
+        missing = self._siblings_not_loaded()
+        if not missing:
+            self._sibling_missing_since = None
+            self._sibling_missing_logged = False
+            return False
+        if self._sibling_missing_since is None:
+            self._sibling_missing_since = now
+        if (now - self._sibling_missing_since).total_seconds() <= SIBLING_UNAVAILABLE_S:
+            return False
+        if not self._sibling_missing_logged:
+            self._sibling_missing_logged = True
+            _LOGGER.debug(
+                "%s: sibling zone(s) %s not loaded for over an hour; the house signal "
+                "keeps its last value",
+                self.zone_name,
+                ", ".join(missing),
+            )
+        return True
+
     async def async_heat_hours(self) -> np.ndarray | None:
         """This zone's hourly heat for its siblings' house signal, read under this
         zone's own lock (``None``: the model keeps none)."""
@@ -1034,16 +1120,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         other's hours at once cannot deadlock."""
         if not isinstance(self.model, ZoneModel):
             return KEEP_SIGNAL
-        neighbours = set(self.inputs.neighbor_sensors)
-        me = self.config_entry.entry_id
         siblings = async_get_registry(self.hass).siblings_of(self)  # (registered or not)
-        loaded = {c.config_entry.entry_id for c in siblings}
-        for entry in self.hass.config_entries.async_entries(DOMAIN):
-            if entry.entry_id == me or entry.entry_id in loaded or entry.disabled_by:
-                continue
-            other = ZoneInputs.from_data(entry.data)
-            if other.indoor_entity in neighbours and not other.unheated:
-                return KEEP_SIGNAL  # a heated sibling not loaded (yet): unknown
+        if self._siblings_not_loaded():
+            return KEEP_SIGNAL  # a heated sibling not loaded (yet): unknown
         parts: list[np.ndarray] = []
         for sibling in siblings:
             if sibling.inputs.unheated:
@@ -1234,6 +1313,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._async_update_input_issues()
         if self.missing_inputs:
             reasons = (*reasons, ISSUE_INPUT_MISSING)
+        if self._sibling_reason(now):
+            reasons = (*reasons, REASON_SIBLING_UNAVAILABLE)
         if indoor is None:
             status = STATUS_NO_TEMPERATURE
         elif unheated:

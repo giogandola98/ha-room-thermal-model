@@ -25,7 +25,16 @@ class HouseRegistry:
         return list(self._zones)
 
     def register(self, coordinator: RTMCoordinator) -> None:
+        """Add a loaded zone. The zones that list it as a sibling, and the zone itself
+        when it has siblings (its setup may have run before they were registered), are
+        told (:meth:`RTMCoordinator.async_sibling_registered`): they re-gather their
+        house signal and refit (review 6.3 I1)."""
         self._zones[coordinator.config_entry.entry_id] = coordinator
+        for other in list(self._zones.values()):
+            if other is not coordinator and coordinator in self.siblings_of(other):
+                other.async_sibling_registered()
+        if self.siblings_of(coordinator):
+            coordinator.async_sibling_registered()
 
     def unregister(self, entry_id: str) -> None:
         self._zones.pop(entry_id, None)
