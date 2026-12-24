@@ -17,8 +17,38 @@ before 0.6.0 are described on the
 - `sensor.<zone>_arrival_temperature` attributes `low_c` / `high_c` (an 80 % band that
   widens with the time to the arrival), `with_preheat_c` (the temperature the planned
   preheat gives at the arrival) and `low_confidence` (arrival more than 24 h ahead).
+- **Outdoor mode `auto` works** (it read like `sensor` in 0.6.0b0). With a weather entity
+  the outdoor temperature is the weather entity's plus the mean difference to the
+  outdoor sensor at night (the last 7 days, sun below −3°): the forecast source
+  calibrated on the local sensor, so sun on the sensor no longer shortens the learnt
+  time constant. The weather forecast gets the same offset. Without a weather entity the
+  sensor's daytime readings are capped by the line between its sunrise and sunset
+  readings + 1 K while the sensor is found in the sun.
+- Repair `outdoor_sun_exposure` (informational): the outdoor sensor read more than 3 K
+  above the weather (or, without one, above its sunrise–sunset line) on at least 3 of the
+  last 14 days; it shows the measured excess. In `auto` nothing needs doing; in another
+  mode it suggests `auto`.
+- `sensor.<zone>_outdoor_used` attributes `offset_k`, `sun_excess_k` and `sun_exposed`.
 
 ### Changed
+
+- The stored outdoor columns are the raw outdoor sensor and the raw weather value side
+  by side (the weather column was empty before); the outdoor mode is applied when the
+  model reads them. Changing the outdoor mode or the outdoor sources no longer clears
+  the daytime outdoor values of data older than the recorder history: everything is
+  kept and the parameters are refitted.
+- Zones in `sensor`, `weather` or `min` (every zone set up before 0.6) read the same
+  outdoor temperature as before, with two small exceptions. When the outdoor sensor is
+  unavailable, its last value is carried for up to 3 hours (as for a missing sample)
+  before the weather takes over, where the weather took over at once before. In `min`,
+  the hours older than 14 days compare the hourly means of the two sources instead of
+  averaging the lower of the two per 5 minutes: they differ only in hours where the two
+  cross, by a few tenths of a kelvin. Stored data keeps its meaning, so there is no
+  re-import and no extra refit on upgrade. A zone in `min` because its sensor gets sun
+  may switch to `auto`.
+- A downgrade to 0.6.0b0 keeps working: this version only adds store keys (the outdoor
+  calibration, a weather value per pending sample). 0.6.0b0 then reads the raw sensor
+  where it stored the combined value.
 
 - The `scenario` attribute of `sensor.<zone>_preheat_minutes` is the scenario actually
   simulated: `together` or `alone` once the house model is validated, `frozen`
