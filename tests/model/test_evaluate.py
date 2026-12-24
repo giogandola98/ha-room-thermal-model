@@ -208,3 +208,65 @@ def test_evaluate_reexports_no_private_name():
         and obj.__module__ == ev.__name__
     ]
     assert private == []
+
+
+class _FedSpy(_SpyModel):
+    """Also records the samples fed after the fit (``add_sample``)."""
+
+    def __init__(self):
+        super().__init__()
+        self.fed: list[float] = []
+        self.fed_at_ask: list[float] = []
+
+    def add_sample(self, sample):
+        self.fed.append(sample.ts.timestamp())
+        self._m.add_sample(sample)
+
+    def preheat(self, now, *args, **kw):
+        self.fed_at_ask.append(max(self.fed, default=-1.0))
+        return super().preheat(now, *args, **kw)
+
+
+def test_live_rolling_feeds_the_samples_up_to_each_heat_up_start():
+    """``live=True``: the model fitted at the fold start is given the fold's samples up to
+    each heat-up start before it predicts it (the emitter state and the current readings
+    of a live zone), never a sample after the start."""
+    from rtm_core.evaluate import evaluate_model
+
+    run = generate(radiator_room(seed=1), days=16)
+    _SpyModel.log = []
+    spies: list[_FedSpy] = []
+
+    def factory():
+        spies.append(_FedSpy())
+        return spies[-1]
+
+    res = evaluate_model(factory, run, "rolling", live=True)
+    assert res["n"] > 0
+    for spy in spies:
+        assert spy.asked
+        fit_end = max(spy.train)
+        assert all(t > fit_end for t in spy.fed)
+        for asked, last in zip(spy.asked, spy.fed_at_ask, strict=True):
+            assert fit_end < last <= asked  # fed up to the start, not beyond
+    with pytest.raises(ValueError):
+        evaluate_model(factory, run, "block", live=True)
+
+
+def test_quantile_coverage_is_the_share_of_heat_ups_done_within_the_quantile():
+    """``quantile=0.8``: each heat-up is also predicted at that quantile and ``coverage``
+    is the share of heat-ups (with a prediction) finished within it; without the
+    argument the result keeps its keys (the stored v0.5 baselines compare them)."""
+    from rtm_core.evaluate import evaluate_model
+    from rtm_core.model import ZoneModel
+
+    run = generate(radiator_room(seed=1), days=16)
+    plain = evaluate_model(ZoneModel, run, "rolling")
+    assert "coverage" not in plain
+    res = evaluate_model(ZoneModel, run, "rolling", quantile=0.8)
+    assert {k: v for k, v in res.items() if k not in ("coverage", "n_coverage")} == plain
+    assert 0 < res["n_coverage"] <= res["n"]
+    assert 0.0 <= res["coverage"] <= 1.0
+    lo = evaluate_model(ZoneModel, run, "rolling", quantile=0.05)
+    hi = evaluate_model(ZoneModel, run, "rolling", quantile=0.99)
+    assert lo["coverage"] <= res["coverage"] <= hi["coverage"]

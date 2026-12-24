@@ -45,6 +45,18 @@ exactly minute by minute::
   ``weather_offset_k``, refreshed hourly (own random stream);
 - optional constant heat signal (``forced_effort``): the thermostat is bypassed and the
   reported and delivered effort stay at that value (a run without heating contrast);
+- optional 2-node envelope (``envelope_share`` > 0): that share of the room's heat
+  capacity sits in a second node (walls, furniture) that exchanges heat with the air only,
+  with the time constant ``envelope_tau_h``; ``a``, ``b``, ``c`` stay the rates of the
+  whole room (the slow behaviour equals the 1-node room), the air reacts faster at first
+  and lags behind the mass after a long cool-down — richer than the zone model;
+- optional weather-compensated source (``compensation_pct_per_k``): a heat pump whose
+  output rises by that share per K below ``compensation_knee_c``,
+  ``a·(1 + pct·max(0, knee − T_out))`` (a hinge, not the model's linear ``a1`` term);
+- optional absence (``absence_days``): the setpoint is ``absence_c`` (frost protection)
+  over those days, so the heating stays off and the room cools down;
+- optional season (``season_amp``): the outdoor mean follows
+  ``− season_amp·cos(2π·(day of year − season_coldest_doy)/365)`` on top of the fronts;
 - disturbances: unflagged window openings (1–3 K drop in 10–20 min by default), missing data
   (no samples for 30–150 min), single-sample glitches, short "excluded" periods.
 
@@ -118,6 +130,19 @@ class RoomSpec:
     # hourly, with its own noise
     weather: bool = False
     weather_offset_k: float = 0.0
+    # 2-node envelope: share of the heat capacity in the envelope node (0 = 1-node room)
+    # and the time constant of the air-envelope exchange in hours
+    envelope_share: float = 0.0
+    envelope_tau_h: float = 1.0
+    # weather-compensated source: + this share of ``a`` per K below the knee
+    compensation_pct_per_k: float = 0.0
+    compensation_knee_c: float = 10.0
+    # absence: (first day, end day) at the frost setpoint ``absence_c``
+    absence_days: tuple[float, float] | None = None
+    absence_c: float = 7.0
+    # annual outdoor cycle: amplitude (K) and the coldest day of the year
+    season_amp: float = 0.0
+    season_coldest_doy: float = 20.0
     seed: int = 1
 
     @property
@@ -201,6 +226,9 @@ class OutdoorProfile:
             t += rng.uniform(2.0, 4.0) * 1440
         self.hour0 = start.hour + start.minute / 60.0
         self.ramp = 12 * 60.0
+        self.season_amp = spec.season_amp
+        self.doy0 = start.timetuple().tm_yday - 1 + self.hour0 / 24.0
+        self.coldest = spec.season_coldest_doy
 
     def __call__(self, t_min: float) -> float:
         level = self.level0
@@ -213,7 +241,11 @@ class OutdoorProfile:
                 break
             level = hi
         hour = (self.hour0 + t_min / 60.0) % 24.0
-        return self.mean + level + self.amp * math.sin(2 * math.pi * (hour - 9.0) / 24.0)
+        value = self.mean + level + self.amp * math.sin(2 * math.pi * (hour - 9.0) / 24.0)
+        if self.season_amp:
+            doy = self.doy0 + t_min / 1440.0
+            value -= self.season_amp * math.cos(2 * math.pi * (doy - self.coldest) / 365.0)
+        return value
 
 
 class SunProfile:
@@ -381,6 +413,8 @@ def generate(
         1.0 - math.exp(-1.0 / spec.emitter_tau_minutes) if spec.emitter_tau_minutes > 0 else 1.0
     )
     decay_n = math.exp(-(spec.b + spec.k_n) / 60.0)
+    env = _EnvelopeStep(spec) if spec.envelope_share > 0 else None
+    t_mass = temp
     tpi_on = 0
     last_reported: float | None = None
     for m in range(n):
@@ -389,6 +423,10 @@ def generate(
         if wx_rng is not None and m % 60 == 0:
             wx_value = round(tout - spec.weather_offset_k + wx_rng.gauss(0.0, 0.3), 1)
         sp = spec.comfort_c if _in_comfort(spec, ts) else spec.eco_c
+        if spec.absence_days is not None and (
+            spec.absence_days[0] <= m / 1440.0 < spec.absence_days[1]
+        ):
+            sp = spec.absence_c
         if temp < sp - spec.hysteresis_k:
             heating = True
         elif temp > sp + spec.hysteresis_k:
@@ -467,7 +505,11 @@ def generate(
             emitter += em_alpha * (u_del - emitter)
             u_del = emitter
         a_eff = spec.a + spec.cold_gain * (20.0 - tout) if spec.cold_gain else spec.a
-        if spec.k_n > 0 and tnb is not None:
+        if spec.compensation_pct_per_k:
+            a_eff *= 1.0 + spec.compensation_pct_per_k * max(0.0, spec.compensation_knee_c - tout)
+        if env is not None:
+            temp, t_mass = env.step(temp, t_mass, a_eff * u_del + gain, tout, tnb)
+        elif spec.k_n > 0 and tnb is not None:
             teq = (spec.b * tout + spec.k_n * tnb + a_eff * u_del + gain) / (spec.b + spec.k_n)
             temp = teq + (temp - teq) * decay_n
         else:
@@ -492,6 +534,89 @@ def generate(
         nb_list,
         sun_list,
     )
+
+
+class _EnvelopeStep:
+    """Exact one-minute update of the 2-node room (air ``T``, envelope ``T_m``)::
+
+        (1 − s)·dT/dt = P − b·(T − T_out) − k_n·(T − T_nb) − h·(T − T_m)
+              s·dT_m/dt = h·(T − T_m),      h = s·(1 − s) / τ_e
+
+    (``P`` = heating + gains in K/h of the whole room, ``s`` = ``envelope_share``,
+    ``τ_e`` = ``envelope_tau_h``: the time constant of the air-envelope difference).
+    Inputs are held over the minute."""
+
+    def __init__(self, spec: RoomSpec) -> None:
+        from .simulate import _expm  # the simulator's exact matrix exponential
+
+        s, ca = spec.envelope_share, 1.0 - spec.envelope_share
+        h = s * ca / spec.envelope_tau_h
+        self.b, self.k_n = spec.b, spec.k_n
+        self.ca = ca
+        self.mats: dict[bool, tuple[list[list[float]], list[list[float]]]] = {}
+        for coupled in (False, True):
+            k_n = spec.k_n if coupled else 0.0
+            A = np.array([[-(spec.b + k_n + h) / ca, h / ca], [h / s, -h / s]])
+            aug = np.zeros((4, 4))
+            aug[:2, :2] = A / 60.0
+            aug[:2, 2:] = np.eye(2) / 60.0
+            E = _expm(aug)
+            self.mats[coupled] = (E[:2, :2].tolist(), E[:2, 2:].tolist())
+
+    def step(
+        self, temp: float, t_mass: float, power: float, tout: float, tnb: float | None
+    ) -> tuple[float, float]:
+        coupled = self.k_n > 0 and tnb is not None
+        phi, gam = self.mats[coupled]
+        g0 = (power + self.b * tout + (self.k_n * tnb if coupled and tnb is not None else 0.0)) / (
+            self.ca
+        )
+        return (
+            phi[0][0] * temp + phi[0][1] * t_mass + gam[0][0] * g0,
+            phi[1][0] * temp + phi[1][1] * t_mass + gam[1][0] * g0,
+        )
+
+
+def true_heatup_minutes(
+    spec: RoomSpec,
+    start_c: float,
+    target_c: float,
+    tout: float | Callable[[float], float],
+    max_minutes: int = 48 * 60,
+) -> float | None:
+    """Truth of the full generator physics (dead time, emitter lag, 2-node envelope,
+    weather compensation, cold gain): the room rests at ``start_c`` (envelope too,
+    emitter cold), full effort from t = 0; minutes until the air reaches ``target_c``
+    (linear between minutes), ``None`` past ``max_minutes``."""
+    if start_c >= target_c:
+        return 0.0
+    f = tout if callable(tout) else (lambda _t, v=float(tout): v)
+    env = _EnvelopeStep(spec) if spec.envelope_share > 0 else None
+    d = int(round(spec.dead_time_minutes))
+    em_alpha = (
+        1.0 - math.exp(-1.0 / spec.emitter_tau_minutes) if spec.emitter_tau_minutes > 0 else 1.0
+    )
+    decay = math.exp(-spec.b / 60.0)
+    temp = t_mass = float(start_c)
+    emitter = 0.0
+    for m in range(max_minutes):
+        to = f(m + 0.5)
+        u_del = 1.0 if m >= d else 0.0
+        if spec.emitter_tau_minutes > 0:
+            emitter += em_alpha * (u_del - emitter)
+            u_del = emitter
+        a_eff = spec.a + spec.cold_gain * (20.0 - to) if spec.cold_gain else spec.a
+        if spec.compensation_pct_per_k:
+            a_eff *= 1.0 + spec.compensation_pct_per_k * max(0.0, spec.compensation_knee_c - to)
+        if env is not None:
+            new, t_mass = env.step(temp, t_mass, a_eff * u_del + spec.c, to, None)
+        else:
+            teq = to + (a_eff * u_del + spec.c) / spec.b
+            new = teq + (temp - teq) * decay
+        if new >= target_c:
+            return m + (target_c - temp) / (new - temp)
+        temp = new
+    return None
 
 
 def true_preheat_minutes(
@@ -695,6 +820,122 @@ def trv_eco_comfort_room(**kw: object) -> RoomSpec:
         "heat_source_off_days": (),
         "outdoor_mean": 0.0,
         "seed": 19,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+# ----- v1 acceptance rooms (spec §4.2) ---------------------------------------------------
+# The truth is richer than the zone model: a light 2-node envelope (a fifth of the heat
+# capacity in the walls and furniture, 1 h air-envelope time constant) and an emitter
+# node wherever the row allows it.
+ENVELOPE = {"envelope_share": 0.2, "envelope_tau_h": 1.0}
+
+
+def envelope_radiator_room(**kw: object) -> RoomSpec:
+    """§4.2 "radiator, on/off": τ 25 h, a 2 K/h, dead time 15 min + a 10-min emitter
+    node, 2-node envelope; meant for :func:`report_on_change` at 0.1 K."""
+    base: dict[str, object] = {
+        "name": "envelope_radiator",
+        "a": 2.0,
+        "b": 1.0 / 25.0,
+        "c": 0.1,
+        "dead_time_minutes": 15.0,
+        "emitter_tau_minutes": 10.0,
+        **ENVELOPE,
+        "seed": 41,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def sparse_slow_radiator_room(**kw: object) -> RoomSpec:
+    """§4.2 "slow radiator, sparse sensor": a 0.5 K/h, τ 80 h, 0.2 K sensor resolution;
+    meant for :func:`periodic_reports` every 30–60 min."""
+    base: dict[str, object] = {
+        **slow_radiator_room().__dict__,
+        "name": "sparse_slow_radiator",
+        "a": 0.5,
+        "quantum": 0.2,
+        "noise_sigma": 0.03,
+        "emitter_tau_minutes": 15.0,
+        **ENVELOPE,
+        "seed": 42,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def floor_heating_room(**kw: object) -> RoomSpec:
+    """§4.2 "floor heating": a 0.4 K/h, slab lag 3 h (emitter node), transport delay
+    30 min, τ 60 h (a well-insulated house), small comfort/eco step."""
+    base: dict[str, object] = {
+        "name": "floor_heating",
+        "a": 0.4,
+        "b": 1.0 / 60.0,
+        "c": 0.05,
+        "dead_time_minutes": 30.0,
+        "emitter_tau_minutes": 180.0,
+        "eco_c": 19.0,
+        "comfort_c": 21.0,
+        "weekday_comfort": ((5.0, 9.0), (15.0, 22.0)),
+        "weekend_comfort": ((7.0, 22.0),),
+        **ENVELOPE,
+        "seed": 43,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def heat_pump_room(**kw: object) -> RoomSpec:
+    """§4.2 "heat pump, weather-compensated": output +3 %/K below 10 °C on a cold
+    season (outdoor about −8…+12 °C)."""
+    base: dict[str, object] = {
+        "name": "heat_pump",
+        "a": 1.5,
+        "b": 1.0 / 30.0,
+        "c": 0.1,
+        "dead_time_minutes": 10.0,
+        "emitter_tau_minutes": 20.0,
+        "compensation_pct_per_k": 0.03,
+        "compensation_knee_c": 10.0,
+        "outdoor_mean": 2.0,
+        "outdoor_daily_amp": 3.0,
+        "front_amp": 7.0,
+        **ENVELOPE,
+        "seed": 44,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def absence_room(**kw: object) -> RoomSpec:
+    """§4.2 "two-week absence": the radiator room of :func:`envelope_radiator_room`
+    with the heating off (frost setpoint 5 °C, never reached) from day 30 to day 44 at
+    17:00 (a Wednesday, the start of the evening comfort period): the room drifts down
+    to about 12 °C, then recovers straight to the comfort setpoint."""
+    base: dict[str, object] = {
+        **envelope_radiator_room().__dict__,
+        "name": "absence",
+        "absence_days": (30.0, 44.0 + 17.0 / 24.0),
+        "absence_c": 5.0,
+        "outdoor_mean": 11.0,
+        "seed": 45,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def seasonal_room(**kw: object) -> RoomSpec:
+    """§4.2 "long history": the radiator room of :func:`envelope_radiator_room` with an
+    annual outdoor cycle (mean 11 °C, ±9 K, coldest on 20 January): heating in winter,
+    almost none in summer."""
+    base: dict[str, object] = {
+        **envelope_radiator_room().__dict__,
+        "name": "seasonal",
+        "outdoor_mean": 11.0,
+        "season_amp": 9.0,
+        "seed": 46,
     }
     base.update(kw)
     return RoomSpec(**base)  # type: ignore[arg-type]
