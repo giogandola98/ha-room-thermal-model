@@ -125,6 +125,55 @@ async def test_an_open_window_reports_window_open_and_holds_the_preheat(
     assert hass.states.get(f"sensor.{SLUG}_preheat_minutes").state != minutes
 
 
+class DetectorModel(FakeModel):
+    """Fake model whose detector finds an unflagged opening (``detected``), whatever the
+    window sensor reports: the real model ORs the two (``tests/model/test_window.py``)."""
+
+    detected = False
+
+    def status(self, now: datetime | None = None) -> str:
+        if self.detected or (self.samples and self.samples[-1].window_open):
+            return str(Status.WINDOW_OPEN)
+        return super().status(now)
+
+    def window_suspected(self) -> bool | None:
+        return self.detected or bool(self.samples and self.samples[-1].window_open)
+
+
+async def test_an_unflagged_opening_with_the_sensor_closed_holds_the_preheat(
+    hass: HomeAssistant,
+) -> None:
+    from unittest.mock import patch
+
+    from .conftest import setup_entry
+
+    set_inputs(hass, full=True)
+    hass.states.async_set(W1, "off")
+    entry = make_entry(hass, full=True)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_SENSORS: [W1]})
+    with patch(
+        "custom_components.room_thermal_model.coordinator.create_model",
+        side_effect=lambda config: DetectorModel(config=config),
+    ):
+        await setup_entry(hass, entry)
+    coord = entry.runtime_data
+    coord.model.due = True
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    minutes = hass.states.get(f"sensor.{SLUG}_preheat_minutes").state
+    # another window opens: the sensor stays closed, the room falls fast
+    coord.model.detected = True
+    hass.states.async_set(ROOM, "17.5", {"unit_of_measurement": C, "device_class": "temperature"})
+    await hass.async_block_till_done()
+    coord._last_sample_at = None
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    assert coord.model.samples[-1].window_open is False
+    assert hass.states.get(f"sensor.{SLUG}_model_status").state == "window_open"
+    assert coord.data.window_suspected is True
+    assert hass.states.get(f"sensor.{SLUG}_preheat_minutes").state == minutes
+
+
 async def test_the_real_model_gets_the_reported_window(hass: HomeAssistant) -> None:
     from .conftest import setup_entry
 

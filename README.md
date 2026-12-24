@@ -146,7 +146,7 @@ available.
 | Weather entity | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
 | Outdoor temperature source | `auto` (default for new zones), `sensor` (the sensor, the weather as fallback; zones set up before 0.6 keep it), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high by day (never too low), which makes the room look far better insulated than it is. `auto` is immune to it: with a weather entity it uses the weather plus the sensor's mean difference to it at night (last 7 days, sun below −3°), the forecast included; without one it caps the sensor's daytime readings at its shade line (from its sunrise to its sunset reading; before sunset along the mean slope of the last sunny days) + 1 K, but only once the sensor is found in the sun: on 3 of the last 14 days the excess over that line peaked near solar noon and was large already before noon for the sun's height. A shaded sensor's own afternoon warming does not count, so it is left alone. A repair says when the sensor is in the sun. The stored data holds the raw sensor and weather side by side, so a change keeps all data and only refits |
 | Neighbouring room sensors | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). The form lists the room sensors of your other zones. See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
-| Window sensors | optional window / door contacts (`on` or `open` = open). While one reports open the zone is `window_open`; without them openings are detected from the temperature (see *Open windows* under [How it works](#how-it-works)) |
+| Window sensors | optional window / door contacts (`on` or `open` = open). While one reports open the zone is `window_open`; with or without them, openings are also detected from the temperature (another window, a contact that missed it; see *Open windows* under [How it works](#how-it-works)) |
 | Main window direction | optional, one of eight compass points (also an option). The sun gain is then weighted by how much sun reaches that facade; without it the sun on a horizontal surface is used. See *Sun* under [How it works](#how-it-works) |
 | Arrival sensor | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward), offered when present); enables preheat start / preheat now |
 
@@ -435,8 +435,11 @@ zone needs the fall to last 15 minutes. A fall of less than 0.5 K in all is a se
 step, not an opening. The first fit masks with provisional parameters (the base model
 fitted once on the same rows); before any fit the live state uses only the 1.5 K/h
 floor, and no opening starts within 30 minutes of the heating stopping. Marked rows are
-left out of learning. While a window is open now the status is `window_open` and
-`preheat_minutes` keeps its last value.
+left out of learning. While a window is open now (a sensor reports it, or a detected
+opening still runs; once a sensor reports closed, the fall it reported does not keep it
+open) the status is `window_open` and `preheat_minutes` keeps its last value. Each fit
+masks with the parameters the previous one published, so a refit on the same data is
+not strictly idempotent: the mask and the parameters settle after a refit or two.
 
 **Stability and plausibility.** Parameters are published only when they are plausible
 (full heating settles 3–80 K above the surroundings; total loss rate between 1/500 and 1
@@ -513,6 +516,14 @@ selection follows Bacher & Madsen (2011).
   `window_open` comes 10–15 minutes after the window opened (at once with a sensor).
   Before the first fit, the live state has only the 1.5 K/h floor: a room that cools
   faster than that can read as an open window for a while.
+- **Stepped or coarse temperature sensors** report only changes: the fall between two
+  reports is spread over the time since the previous one, so a single step after a
+  plateau (0.6 K after 50 minutes is 0.7 K/h) stays under the 1.5 K/h floor and an
+  opening seen only as that step is not detected.
+- **A warm spike of the air alone** (a radiator's or a person's warm plume next to the
+  sensor, a brief warm-up faster than the fitted heating rate) decays faster than the
+  model explains: right after the heat stops such a decay can be marked as a short
+  opening (30 minutes on one real room), and a slower decay of a few hours is not.
 - The heating effort from `hvac_action` is on/off; a real valve-opening sensor gives more
   precise results.
 - Without an outdoor source, preheat estimates fall back to a seasonal profile and cannot

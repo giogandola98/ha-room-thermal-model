@@ -282,6 +282,56 @@ def test_a_window_sensor_reports_window_open_at_once():
     assert model.status(now) != Status.WINDOW_OPEN
 
 
+def test_a_closed_sensor_does_not_hide_an_unflagged_opening():
+    """The live state ORs the sensor with the detector (another window, or a contact that
+    missed the opening): the fit masks those rows, so the zone reports them too."""
+    model = _model()
+    now = _continue(model, 30, window_open=False)
+    before = model.status(now)
+    assert before != Status.WINDOW_OPEN
+    now = _continue(model, 20, fall_k_per_min=0.12, window_open=False)  # 2.4 K in 20 min
+    assert model.status(now) == Status.WINDOW_OPEN
+    assert model.window_suspected() is True
+    now = _continue(model, 90, window_open=False)
+    assert model.status(now) == before
+
+
+def test_an_opening_the_sensor_reported_is_not_held_after_it_closed():
+    """The fall while the sensor said open is the sensor's opening: once it reports
+    closed, the detector does not keep the status open for that fall."""
+    model = _model()
+    now = _continue(model, 30, window_open=False)
+    before = model.status(now)
+    now = _continue(model, 20, fall_k_per_min=0.12, window_open=True)
+    assert model.status(now) == Status.WINDOW_OPEN
+    now = _continue(model, 5, window_open=False)
+    assert model.status(now) == before
+
+
+def test_refits_on_the_same_data_converge():
+    """A refit masks with the parameters the previous fit published, so a refit on the
+    same rows is not strictly idempotent; it settles within a few refits."""
+    run = _windowed(3)
+    model = ZoneModel(ModelConfig())
+    model.load_history(run.samples, replace=True)
+    rows, b_o = [], []
+    orig = model._flag_windows
+
+    def spy(ring):
+        prep = orig(ring)
+        rows.append(int(sum(ring.window)))
+        return prep
+
+    model._flag_windows = spy
+    t = run.samples[-1].ts
+    for k in range(5):
+        model.fit(t + timedelta(minutes=k))  # no new sample: the same rows every time
+        b_o.append(model.zone_params().b_o)
+    assert rows[2] == rows[3] == rows[4], rows
+    assert b_o[3] == pytest.approx(b_o[2], rel=1e-3) and b_o[4] == pytest.approx(b_o[3], rel=1e-3)
+    assert b_o[4] == pytest.approx(b_o[1], rel=0.01), b_o
+
+
 def test_masked_rows_reach_the_fit_snapshot_only():
     from rtm_core.types import F_WINDOW
 

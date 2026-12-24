@@ -1738,9 +1738,10 @@ class ZoneModel(ThermalModel):
 
     def window_suspected(self) -> bool | None:
         """A window open now (spec §3.5): reported by a window sensor in the newest
-        sample, or an unflagged opening still running on the newest rows of the ring
-        (:func:`rtm_core.features.window_mask` with the published parameters); None
-        without data."""
+        sample, OR an unflagged opening still running on the newest rows of the ring
+        (:func:`rtm_core.features.window_mask` with the published parameters), with or
+        without a sensor (another window, a contact that missed it); None without
+        data."""
         if self._ring.end_ts is None and not self._pending:
             return None
         return self._window_now()
@@ -1768,16 +1769,19 @@ class ZoneModel(ThermalModel):
         return self.emitter == "convector"
 
     def _window_now(self) -> bool:
-        """:meth:`window_suspected`, memoised per ring end, newest sample and parameters
-        (the status reads it on every update; the ring grows by one row per 5 min)."""
-        newest = self._pending[-1][1].window_open if self._pending else None
-        if newest is not None:
-            return bool(newest)  # the window sensor is the truth when there is one
+        """:meth:`window_suspected`: the newest sample's window sensor OR the detector
+        (:func:`rtm_core.features.window_mask` without the reported flags) on the newest
+        rows. A detected opening that starts while (or right after) the sensor reported
+        open is that opening: once the sensor says closed it does not hold the state.
+        Memoised per ring end and parameters (the status reads it on every update; the
+        ring grows by one row per 5 min)."""
+        if self._pending and self._pending[-1][1].window_open:
+            return True
         ring, p = self._ring, self._params
-        key = (ring.start_ts, len(ring), id(p))
+        key = (ring.start_ts, len(ring))
         memo = getattr(self, "_window_memo", None)
-        if memo is not None and memo[0] == key:
-            return memo[1]
+        if memo is not None and memo[0] == key and memo[1] is p:  # (holds p: no id reuse)
+            return memo[2]
         open_now = False
         if len(ring) > 2:
             warm = 0
@@ -1786,10 +1790,19 @@ class ZoneModel(ThermalModel):
             tail = ring.tail(WINDOW_LIVE_ROWS + warm)
             nb = nan_array(tail.neighbor) if p is not None and "neighbor" in p.terms else None
             out = self._out(tail) if p is not None else None
-            # (no sun: the gain only lowers the threshold; the live check stays cautious)
-            mask = window_mask(tail, p, tail.window, out=out, nb=nb, fast_air=self._fast_air)
-            open_now = bool(mask[-1] or mask[-2])  # the last row has no fall of its own
-        self._window_memo = (key, open_now)
+            # No sun: the gain only lowers the threshold, the live check stays cautious.
+            # The tail is too short for band_throttles (72 rows), so a TRV zone's band
+            # rows count as throttled here, unlike in the fit's mask: only a lower heat,
+            # a higher threshold (no false openings on the synthetic TRV rooms).
+            mask = window_mask(tail, p, None, out=out, nb=nb, fast_air=self._fast_air)
+            n = len(mask)
+            k = n - 1 if mask[-1] else n - 2 if mask[-2] else -1  # (the last row: no fall)
+            if k >= 0:
+                while k > 0 and mask[k - 1]:
+                    k -= 1  # the episode's first row
+                reported = np.flatnonzero(np.asarray(tail.window, dtype=bool))
+                open_now = not (len(reported) and k <= reported[-1] + 1)
+        self._window_memo = (key, p, open_now)
         return open_now
 
     def status(self, now: datetime | None = None) -> Status:
