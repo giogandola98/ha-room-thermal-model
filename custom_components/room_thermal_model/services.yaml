@@ -49,6 +49,11 @@ reset:
           integration: room_thermal_model
 export_diagnostics:
   fields:
+    anonymize:
+      required: false
+      default: false
+      selector:
+        boolean:
     entity_id:
       required: false
       selector:

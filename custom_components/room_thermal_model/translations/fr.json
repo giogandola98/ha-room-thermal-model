@@ -306,6 +306,10 @@
       "name": "Exporter les diagnostics",
       "description": "Écrit les diagnostics des zones sélectionnées dans un fichier JSON du dossier de configuration et renvoie son chemin.",
       "fields": {
+        "anonymize": {
+          "name": "Anonymiser",
+          "description": "Remplace les identifiants d'entité, le nom de la zone, les noms affichés et le nom du domicile par des valeurs neutres et omet la position, pour pouvoir partager le fichier (par exemple avec scripts/replay/replay_eval.py). Les données apprises sont conservées."
+        },
         "entity_id": {
           "name": "Entités",
           "description": "N'importe quelle entité de la zone (son thermostat, un capteur d'entrée ou l'un de ses capteurs). Laissez vide pour toutes les zones."

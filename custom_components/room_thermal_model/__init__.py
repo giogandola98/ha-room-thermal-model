@@ -42,7 +42,7 @@ from .const import (
     SERVICE_RETRAIN,
 )
 from .coordinator import RTMConfigEntry, RTMCoordinator
-from .diagnostics import async_get_config_entry_diagnostics
+from .diagnostics import async_build_diagnostics
 from .registry import async_get_registry
 from .repairs import async_delete_zone_issues
 from .storage import RTMStorage
@@ -59,6 +59,8 @@ TARGET_SCHEMA = vol.Schema(
 )
 
 ATTR_REPLACE = "replace"
+ATTR_ANONYMIZE = "anonymize"
+EXPORT_SCHEMA = TARGET_SCHEMA.extend({vol.Optional(ATTR_ANONYMIZE, default=False): cv.boolean})
 RETRAIN_SCHEMA = TARGET_SCHEMA.extend({vol.Optional(ATTR_REPLACE, default=False): cv.boolean})
 BACKFILL_SCHEMA = TARGET_SCHEMA.extend(
     {vol.Optional(ATTR_DAYS): vol.All(vol.Coerce(int), vol.Range(min=1, max=BACKFILL_DAYS))}
@@ -132,7 +134,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async def _export(call: ServiceCall) -> ServiceResponse:
         zones: dict[str, Any] = {}
         for entry in _target_entries(hass, call):
-            zones[entry.entry_id] = await async_get_config_entry_diagnostics(hass, entry)
+            zones[entry.entry_id] = await async_build_diagnostics(
+                hass, entry, anonymize_ids=bool(call.data.get(ATTR_ANONYMIZE))
+            )
         stamp = dt_util.now().strftime("%Y%m%d_%H%M%S")
         path = hass.config.path(f"{DOMAIN}_diagnostics_{stamp}.json")
         payload = {"generated_at": dt_util.utcnow(), "zones": zones}
@@ -164,7 +168,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         DOMAIN,
         SERVICE_EXPORT_DIAGNOSTICS,
         _export,
-        schema=TARGET_SCHEMA,
+        schema=EXPORT_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
     return True

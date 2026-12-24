@@ -70,6 +70,22 @@ before 0.6.0 are described on the
   openings twice a week, about 84 % are masked and `b_o` stays within 3 % of the truth;
   rooms without openings have almost no row masked. The first fit masks with provisional
   parameters (the base model fitted once on the same rows).
+- **Diagnostics for v1.** The download and the `export_diagnostics` file now carry the
+  model's structure (lag, terms, parameters), the rejected terms with their gain, the
+  held-out rolling-origin scores, an episode-log summary (calibration, p80 coverage,
+  logged predicted − actual minutes), the archive coverage (hours, back-filled hours,
+  hours per month, share of hours with each input), the companion node, the last solar
+  check, a summary of the open-window mask, and the hourly archive itself (a zone with
+  two years of archive: about 1 MB of data, 2.5 MB as the indented file). `export_diagnostics` has a new field
+  `anonymize`: entity ids become `<domain>.entity_<n>`, the zone, friendly and home names
+  are replaced and the location (and the archive's solar column) is left out; the learnt
+  data stays, so the file can be shared.
+- `scripts/replay/replay_eval.py <diagnostics.json>` prints, for each zone of a download
+  or an export (anonymised or not), the spec's metrics for v0.5 and v1 side by side on
+  the stored data: heat-up error (rolling origin and block CV) next to the naive
+  median-heating-rate baseline, coasting RMSE at 3/6/12/24 h next to persistence, p80 /
+  p90 coverage and the logged start-time error, parameter stability, fit time and stored
+  size. Both versions are trained only on the data before each scored heat-up.
 
 ### Changed
 

@@ -306,6 +306,10 @@
       "name": "Export diagnostics",
       "description": "Write the diagnostics of the selected zones to a JSON file in the configuration folder and return its path.",
       "fields": {
+        "anonymize": {
+          "name": "Anonymize",
+          "description": "Replace entity ids, the zone and friendly names and the home's name with neutral placeholders and leave out the location, so the file can be shared (for example with scripts/replay/replay_eval.py). The learnt data stays."
+        },
         "entity_id": {
           "name": "Entities",
           "description": "Any entity of the zone (its thermostat, an input sensor or one of its sensors). Leave empty for all zones."

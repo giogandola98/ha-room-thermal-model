@@ -306,6 +306,10 @@
       "name": "Esporta diagnostica",
       "description": "Scrive la diagnostica delle zone selezionate in un file JSON nella cartella di configurazione e ne restituisce il percorso.",
       "fields": {
+        "anonymize": {
+          "name": "Anonimizza",
+          "description": "Sostituisce gli ID delle entità, il nome della zona, i nomi visualizzati e il nome della casa con segnaposto neutri e omette la posizione, così il file si può condividere (per esempio con scripts/replay/replay_eval.py). I dati appresi restano."
+        },
         "entity_id": {
           "name": "Entità",
           "description": "Qualsiasi entità della zona (termostato, un sensore di ingresso o uno dei suoi sensori). Lascia vuoto per tutte le zone."
