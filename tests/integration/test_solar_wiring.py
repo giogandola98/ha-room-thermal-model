@@ -19,11 +19,16 @@ from custom_components.room_thermal_model.const import (
     CONF_UPDATE_INTERVAL_MINUTES,
     CONF_WINDOW_DIRECTION,
     DOMAIN,
+    HISTORY_MERGE_VERSION,
 )
 from custom_components.room_thermal_model.forecast import parse_forecast
 from custom_components.room_thermal_model.history import reduce_states
 from custom_components.room_thermal_model.inputs import ZoneInputs, build_sample
-from custom_components.room_thermal_model.rtm_core.base import ForecastPoint, Sample
+from custom_components.room_thermal_model.rtm_core.base import (
+    ForecastPoint,
+    Sample,
+    ThermalParameters,
+)
 
 from .conftest import (
     CLIMATE,
@@ -189,6 +194,7 @@ async def test_a_window_direction_change_refits_the_parameters(
             "last_fit": None,
             "bootstrapped": True,
             "inputs": stored,
+            "inputs_window": True,  # written by this version
             "history_merged": 3,
         },
     }
@@ -198,3 +204,65 @@ async def test_a_window_direction_change_refits_the_parameters(
     assert model.parameter_resets == 1
     assert model.history_calls == [False]  # data kept, the history merged over it
     assert entry.runtime_data.inputs.signature[-1] == "@window=e"
+
+
+def _store(key: str, inputs: list[str], **extra: Any) -> dict[str, Any]:
+    return {
+        "version": 2,
+        "minor_version": 1,
+        "key": key,
+        "data": {
+            "schema": 2,
+            "model": {"fake": True, "fitted": True},
+            "last_fit": None,
+            "bootstrapped": True,
+            "inputs": inputs,
+            "history_merged": HISTORY_MERGE_VERSION,
+            **extra,
+        },
+    }
+
+
+async def test_an_upgrade_with_the_window_direction_already_set_changes_nothing(
+    hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any], no_history: Any
+) -> None:
+    """Re-review N1: 0.6.0b0 stored the direction in the entry but not in the signature
+    (it did not affect the model then): the upgrade adopts it without a reset; a later
+    real change still resets."""
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "s"})
+    old_signature = ZoneInputs.from_data({**entry.data, CONF_WINDOW_DIRECTION: "none"}).signature
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = _store(key, old_signature)  # written by 0.6.0b0: no marker
+    no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]
+    await setup_entry(hass, entry)
+    coord = entry.runtime_data
+    model = coord.model
+    assert model.parameter_resets == 0 and model.history_calls == []
+    assert coord.history_merged == HISTORY_MERGE_VERSION
+    assert model.params == ThermalParameters(3.0, 0.125, 0.0, 30.0)  # published unchanged
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    saved = hass_storage[key]["data"]
+    assert saved["inputs"][-1] == "@window=s" and saved["inputs_window"] is True
+    # (b) a real change after the upgrade still resets
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "e"})
+    await setup_entry(hass, entry)
+    assert entry.runtime_data.model.parameter_resets == 1
+    assert entry.runtime_data.inputs.signature[-1] == "@window=e"
+
+
+async def test_setting_a_direction_on_a_zone_stored_without_one_resets(
+    hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any], no_history: Any
+) -> None:
+    """A store written by this version without a direction: setting one is a change."""
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    key = f"{DOMAIN}.{entry.entry_id}"
+    plain = ZoneInputs.from_data(dict(entry.data)).signature
+    hass_storage[key] = _store(key, plain, inputs_window=True)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "w"})
+    no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]
+    await setup_entry(hass, entry)
+    assert entry.runtime_data.model.parameter_resets == 1

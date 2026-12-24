@@ -46,10 +46,12 @@ before 0.6.0 are described on the
   on the clear-sky index, and predictions stay clear-sky too. The term is decided once a
   day (the decision survives restarts): between two checks a rejected term is not tried
   and a selected one is kept without re-scoring the set without it, so an hourly refit
-  costs about the same as before. On a synthetic sunny room the 6-hour daytime forecast
+  costs about the same as before (the daily check itself costs ~75 ms more on a zone
+  where the term is selected, ~3 ms per hour amortised). On a synthetic sunny room the 6-hour daytime forecast
   error falls by ~85–90 %.
 - The main window direction (already asked in the surroundings step) is now used, and
-  is also an option. Changing it keeps the data and refits the parameters.
+  is also an option. Changing it keeps the data and refits the parameters. A zone that
+  already had a direction set (0.6.0b0) keeps its parameters on upgrade.
 - The fine record and the hourly archive keep the weather entity's cloud coverage
   (new columns, written only when there is a value). A new zone also takes it from the
   recorder history of the weather entity; existing zones collect it from now on (no

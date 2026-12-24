@@ -562,7 +562,13 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             stored.get("outdoor_calibration"), self.hass.config.longitude
         )
         stored_inputs = stored.get("inputs")
-        inputs_changed = stored_inputs is not None and stored_inputs != self.inputs.signature
+        current_inputs = self.inputs.signature
+        if not stored.get("inputs_window"):
+            # stored before the window direction joined the signature (0.6.0b0 kept it in
+            # the entry, but the model did not use it): the stored parameters did not
+            # depend on it, so an upgrade adopts the current direction without a reset
+            current_inputs = [x for x in current_inputs if not x.startswith("@window=")]
+        inputs_changed = stored_inputs is not None and stored_inputs != current_inputs
         # (an outdoor-source change keeps the stored outdoor columns: they hold the raw
         # sensor and weather, the outdoor mode is applied when the model reads them)
         # neighbour sensors: rebuild their column of older data from long-term statistics
@@ -1604,6 +1610,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "last_fit": self.last_fit.isoformat() if self.last_fit else None,
             "bootstrapped": self.bootstrapped,
             "inputs": self.inputs.signature,
+            "inputs_window": True,  # the signature carries the window direction
             "history_merged": self.history_merged,
             "latch": self.latch.to_dict() if self.latch else None,
             "backfill_end_ts": self.backfill_end_ts,
