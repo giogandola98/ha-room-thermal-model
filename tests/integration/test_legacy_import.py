@@ -88,7 +88,8 @@ async def test_a_legacy_zone_is_imported_with_its_entities_device_and_data(
     freezer.move_to(NOW)
     set_states(hass)
     old = _legacy_zone(hass, hass_storage)
-    device_id = dr.async_get(hass).async_get_device(identifiers={(LEGACY_DOMAIN, OLD_ID)}).id
+    [device] = dr.async_entries_for_config_entry(dr.async_get(hass), OLD_ID)
+    device_id = device.id
 
     await _start(hass)
 
@@ -116,7 +117,7 @@ async def test_a_legacy_zone_is_imported_with_its_entities_device_and_data(
 
     device = dr.async_get(hass).async_get(device_id)
     assert device.identifiers == {(DOMAIN, entry.entry_id)}
-    assert device.config_entries == {entry.entry_id}
+    assert dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id) == [device]
 
     # the learnt model came along: a numeric preheat right away, as after a v0.5 upgrade
     assert hass.states.get(PREHEAT).state not in ("unknown", "unavailable")

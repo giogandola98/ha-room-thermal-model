@@ -17,6 +17,7 @@ Every step is idempotent: an interrupted import resumes at the next start.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any
 
@@ -36,6 +37,9 @@ _LOGGER = logging.getLogger(__name__)
 LEGACY_DOMAIN = "room_thermal_model"
 CONF_LEGACY_ENTRY_ID = "legacy_entry_id"
 _STORE_SUFFIXES = ("", ".archive", ".v1_backup")
+_MOVE_DEVICE = (
+    "new_config_entry_id" in inspect.signature(dr.DeviceRegistry.async_update_device).parameters
+)
 
 
 def async_start_legacy_import(hass: HomeAssistant) -> None:
@@ -89,9 +93,14 @@ def _move_registries(hass: HomeAssistant, old_id: str, new_id: str) -> None:
         identifiers = {
             (DOMAIN, new_id) if pair == (DOMAIN, old_id) else pair for pair in identifiers
         }
-        dev_reg.async_update_device(
-            device.id, add_config_entry_id=new_id, new_identifiers=identifiers
-        )
+        if _MOVE_DEVICE:  # a device belongs to one config entry (newer cores)
+            dev_reg.async_update_device(
+                device.id, new_config_entry_id=new_id, new_identifiers=identifiers
+            )
+        else:  # pragma: no cover - cores before the single-entry devices
+            dev_reg.async_update_device(
+                device.id, add_config_entry_id=new_id, new_identifiers=identifiers
+            )
     for entity in er.async_entries_for_config_entry(ent_reg, old_id):
         if entity.platform != LEGACY_DOMAIN:
             continue
@@ -107,9 +116,10 @@ def _move_registries(hass: HomeAssistant, old_id: str, new_id: str) -> None:
         ent_reg.async_update_entity_platform(
             entity.entity_id, DOMAIN, new_config_entry_id=new_id, new_unique_id=unique_id
         )
-    for device in dr.async_entries_for_config_entry(dev_reg, new_id):
-        if old_id in device.config_entries:
-            dev_reg.async_update_device(device.id, remove_config_entry_id=old_id)
+    if not _MOVE_DEVICE:  # pragma: no cover - cores before the single-entry devices
+        for device in dr.async_entries_for_config_entry(dev_reg, new_id):
+            if old_id in device.config_entries:
+                dev_reg.async_update_device(device.id, remove_config_entry_id=old_id)
 
 
 def _remove_old_issues(hass: HomeAssistant, old_id: str) -> None:
