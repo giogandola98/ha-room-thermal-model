@@ -102,7 +102,8 @@ def test_latest_start_validates_the_scenario_on_its_whole_horizon(
     import rtm_core.model as model_mod
 
     m = trained("radiator", 14)
-    m.house = HouseParams(1.0, 0.05, 0.1, 0.0, True, (3, 6))
+    # a known siblings' duty: no frozen floor simulation (Phase 6 review I2)
+    m.house = HouseParams(1.0, 0.05, 0.1, 0.0, True, (3, 6), duty=0.8)
     now = _now(m)
     seen = []
     real = model_mod.sim_latest_start
