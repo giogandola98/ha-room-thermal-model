@@ -895,7 +895,7 @@ def _house_steps(
                     heating[i] = True
                 elif x[i] > sp + s.hysteresis_k:
                     heating[i] = False
-                ui = 1.0 if heating[i] else 0.0
+                ui = s.burner_duty if heating[i] else 0.0
             h = hist[i]
             h.append(ui)
             j = len(h) - 1 - d[i]
@@ -938,11 +938,13 @@ def generate_house(
     (``K`` = ``coupling``, symmetric, 1/h, diagonal ignored) with the dead time, the
     emitter lag and the on/off thermostat (hysteresis around its own comfort/eco
     schedule) or ``forced_effort`` of its :class:`RoomSpec`; ``a = 0`` with
-    ``forced_effort = 0`` is an unheated room. Every room sees the outdoor profile of
-    ``specs[0]``. The rooms advance together by the exact exponential update of each
-    minute (inputs held over the minute). ``exogenous[i]``: room ``i``'s temperature is
-    prescribed (minutes → °C) instead of simulated, and the others still exchange heat
-    with it (a neighbour the rooms are coupled to whose temperature follows no model).
+    ``forced_effort = 0`` is an unheated room; a thermostat that calls for heat delivers
+    ``burner_duty`` (a room that heats at part load, the burner cycles averaged). Every
+    room sees the outdoor profile of ``specs[0]``. The rooms advance together by the
+    exact exponential update of each minute (inputs held over the minute).
+    ``exogenous[i]``: room ``i``'s temperature is prescribed (minutes → °C) instead of
+    simulated, and the others still exchange heat with it (a neighbour the rooms are
+    coupled to whose temperature follows no model).
 
     The truth is richer than the zone model: a room's exchange is ``Σ_j K_ij·(T_i − T_j)``
     with a different ``K_ij`` per room, not ``k_n·(T − mean)``, and the rest of the house
