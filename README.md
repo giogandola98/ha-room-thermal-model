@@ -378,9 +378,10 @@ and the statuses are in [docs/MODEL.md](docs/MODEL.md).
   which overstates the sun on a cloudy day. The main window direction is a single facade;
   a corner room with two is best left unset.
 - **Open windows without a sensor** are seen only as a fall: an opening while the
-  heating is on and the room still warms, or a slow one (on a synthetic leaky room,
-  falls under ~6 K/h with the heating off), is not detected; on the synthetic rooms
-  about 84 % of 1–3 K openings are. The live state needs two 5-minute rows of fall, so
+  heating is on is found when the room, which was warming, starts to fall; one that only
+  slows the warming, or a slow one (on a synthetic leaky room, falls under ~6 K/h with
+  the heating off), is not detected. On the synthetic rooms about 90 % of 1–3 K
+  openings are. The live state needs two 5-minute rows of fall, so
   `window_open` comes 10–15 minutes after the window opened (at once with a sensor).
   Before the first fit, the live state has only the 1.5 K/h floor: a room that cools
   faster than that can read as an open window for a while.
@@ -411,6 +412,34 @@ and the statuses are in [docs/MODEL.md](docs/MODEL.md).
 - Without an outdoor source, preheat estimates fall back to a seasonal profile and cannot
   follow the weather.
 
+### Known limits of 1.0
+
+Heatcast is checked against a fixed list of simulated rooms before every release (the
+acceptance suite, `tests/model/test_acceptance_v1.py`). It meets most of the targets.
+These are the ones it does not meet yet; the numbers are from the simulator, not from a
+real house, and the targets were not lowered:
+
+- **Floor heating.** The predicted heat-up time is off by 23–30 % on average, against
+  a target of 20 %. Floor heating reacts over hours, and a few weeks of data hold few
+  complete heat-ups. Treat the preheat time of a floor-heated room as a rough guide and
+  keep a margin.
+- **A slow radiator with a sensor that reports rarely** (every 30–60 minutes, in 0.2 K
+  steps). The heat-up time is off by about 24 % (target 20 %), and the model status
+  sometimes drops to `unreliable` for a few days before it recovers. Automations that
+  only act on `ready` or `provisional` simply wait in that case.
+- **A room without a radiator.** It does not get an arrival temperature yet: without
+  its own heating the model cannot separate the heat loss from the warmth coming from
+  the other rooms. It still helps the heated rooms next to it as a neighbour.
+- **Fit time on a very long history.** With more than a year of data, one hourly refit
+  takes about 0.7 s of processor time on a GitHub runner, against a target of 0.25 s.
+  It runs in the background once an hour, so it does not slow Home Assistant down, but
+  on a small single-board computer it can take a few seconds.
+- **The second winter is not always better than the first.** After a simulated year,
+  one of three rooms predicts its heat-ups 6 % worse in the second winter than in the
+  first (7.2 % against 6.8 % average error). The parameters it learns are the same both
+  winters, so the summer does not spoil the model; the difference comes from the
+  particular heat-ups of each winter.
+
 ## FAQ
 
 **My outdoor sensor is in the sun.** Use the outdoor mode `auto` (the default for new
@@ -422,9 +451,10 @@ issue tells you when the sensor is found in the sun.
 instead of minutes and the longest preheat is 12 h. Expect a few more days before the
 zone is ready, because each heat-up takes longer.
 
-**A room has no radiator.** Add it with the emitter type `unheated`. It gets the arrival
-temperature, the time constant and the coupling to its neighbours, which also improves
-the heated zones next to it; it never asks for a preheat.
+**A room has no radiator.** Add it with the emitter type `unheated`. It never asks for
+a preheat, and its temperature sensor can serve as a neighbour of the heated zones next to
+it. Its own arrival temperature is not reliable yet (see
+[Known limits of 1.0](#known-limits-of-10)).
 
 **I was away for two weeks.** Nothing to do. The model keeps its parameters while the
 house is cold and the heating off (a long cooling with the heating off is even useful
