@@ -126,12 +126,26 @@ def _predict_with(
     fit_ts: float,
     ring: Grid,
     ups: Sequence[HeatUp],
-) -> list[float | None]:
-    """Preheat minutes of a fresh model fitted on ``train`` (fit time ``fit_ts``)."""
+    feed: Sequence[tuple[float, Sample]] = (),
+    quantile: float | None = None,
+) -> list[tuple[float | None, float | None]]:
+    """(central, ``quantile``) preheat minutes of a fresh model fitted on ``train`` (fit
+    time ``fit_ts``) for each heat-up of ``ups`` (:func:`_estimates`). ``feed``: samples
+    given to the model (``add_sample``, no refit) up to each heat-up's start before it is
+    predicted."""
     model = factory()
     model.load_history(train, replace=True)
     model.fit(dt_of(fit_ts))
-    return predict_heatups(model, ring, ups)
+    if not feed:
+        return _estimates(model, ring, ups, quantile)
+    out: list[tuple[float | None, float | None]] = []
+    fed = 0
+    for u in ups:
+        while fed < len(feed) and feed[fed][0] <= ring.ts(u.k0):
+            model.add_sample(feed[fed][1])
+            fed += 1
+        out += _estimates(model, ring, [u], quantile)
+    return out
 
 
 def ring_outdoor(model: ThermalModel | None, ring: Grid) -> list[float | None]:
@@ -148,15 +162,28 @@ def ring_outdoor(model: ThermalModel | None, ring: Grid) -> list[float | None]:
 def predict_heatups(model: ThermalModel, ring: Grid, ups: Sequence[HeatUp]) -> list[float | None]:
     """Central preheat minutes of ``model`` at each heat-up's first row (None = no estimate),
     with the outdoor of that row as the model reads it (:func:`ring_outdoor`)."""
-    out: list[float | None] = []
+    return [c for c, _ in _estimates(model, ring, ups, None)]
+
+
+def _estimates(
+    model: ThermalModel, ring: Grid, ups: Sequence[HeatUp], quantile: float | None
+) -> list[tuple[float | None, float | None]]:
+    """(central, ``quantile``) minutes per heat-up (:func:`predict_heatups`); the second
+    is ``None`` without a ``quantile``."""
+    out: list[tuple[float | None, float | None]] = []
     outdoor = ring_outdoor(model, ring) if ups else []
     for u in ups:
         t0 = ring.indoor[u.k0]
         if t0 is None:
-            out.append(None)
+            out.append((None, None))
             continue
-        est = model.preheat(dt_of(ring.ts(u.k0)), t0, u.target_c, outdoor[u.k0])
-        out.append(est.minutes if est.reachable else None)
+        now = dt_of(ring.ts(u.k0))
+        est = model.preheat(now, t0, u.target_c, outdoor[u.k0])
+        q = None
+        if quantile is not None:
+            est_q = model.preheat(now, t0, u.target_c, outdoor[u.k0], quantile=quantile)
+            q = est_q.minutes if est_q.reachable else None
+        out.append((est.minutes if est.reachable else None, q))
     return out
 
 
@@ -257,6 +284,9 @@ def evaluate_model(
     factory: Callable[[], ThermalModel],
     run: SyntheticRun,
     protocol: Literal["rolling", "block"],
+    *,
+    live: bool = False,
+    quantile: float | None = None,
 ) -> dict[str, Any]:
     """Preheat accuracy of a model on one synthetic run (``summarize`` of the heat-ups).
 
@@ -271,19 +301,32 @@ def evaluate_model(
       block's heat-ups are predicted by a model fitted on all the other blocks (data on both
       sides), never on rows inside the block.
 
+    ``live`` (rolling only): before each heat-up the model is given the fold's samples up
+    to its start (``add_sample``, no refit), as a live zone would have them: the heat
+    still in the emitter (a slab), the current readings. Without it the model predicts
+    from the state at the fold start.
+
+    ``quantile``: each heat-up is also predicted at that quantile; ``coverage`` = share of
+    the ``n_coverage`` heat-ups with such a prediction finished within it (spec §4.1
+    quantile coverage). Without it the result has no coverage keys.
+
     Heat-ups the model cannot predict (unfitted, unreachable) are counted in
     ``n_heatups`` but not in ``n``.
     """
     if protocol not in ("rolling", "block"):
         raise ValueError(f"unknown protocol {protocol!r}")
+    if live and protocol != "rolling":
+        raise ValueError("live feeding needs the rolling protocol")
     cfg = ModelConfig()
     ring = resample(run.samples, cfg.step_minutes, cfg.max_gap_minutes, cfg.outdoor_max_gap_minutes)
     ups = heatup_targets(ring)
     if ring.start_ts is None or not ups:
-        return {"protocol": protocol, "n_heatups": len(ups), **summarize([], [])}
+        res = {"protocol": protocol, "n_heatups": len(ups), **summarize([], [])}
+        return res | ({"n_coverage": 0, "coverage": None} if quantile is not None else {})
     t_start, t_end = ring.start_ts, ring.end_ts or ring.start_ts
     stamped = [(s.ts.timestamp(), s) for s in run.samples]
     pred: list[float | None] = []
+    pred_q: list[float | None] = []
     actual: list[float] = []
     for lo, hi in _folds(protocol, t_start, t_end):
         chunk = [u for u in ups if lo <= ring.ts(u.k0) < hi]
@@ -297,9 +340,17 @@ def evaluate_model(
             fit_ts = lo
         if not train:
             continue
-        pred += _predict_with(factory, [s for _, s in train], fit_ts, ring, chunk)
+        feed = [(t, s) for t, s in stamped if lo <= t < hi] if live else []
+        pairs = _predict_with(factory, [s for _, s in train], fit_ts, ring, chunk, feed, quantile)
+        pred += [c for c, _ in pairs]
+        pred_q += [q for _, q in pairs]
         actual += [u.actual_min for u in chunk]
-    return {"protocol": protocol, "n_heatups": len(ups), **summarize(pred, actual)}
+    res = {"protocol": protocol, "n_heatups": len(ups), **summarize(pred, actual)}
+    if quantile is not None:
+        hits = [a <= q for q, a in zip(pred_q, actual, strict=True) if q is not None]
+        res["n_coverage"] = len(hits)
+        res["coverage"] = sum(hits) / len(hits) if hits else None
+    return res
 
 
 # ----- status and maturity (spec §3.6) -----------------------------------------------

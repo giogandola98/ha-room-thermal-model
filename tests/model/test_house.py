@@ -82,13 +82,13 @@ def _specs() -> list[syn.RoomSpec]:
 
 
 @cache
-def _house(seed: int, coupling=None, duty: float = 1.0) -> syn.HouseRun:
-    """The 3-room house; ``coupling`` (tuple rows) replaces ``COUPLING``, ``duty`` is the
-    sibling's part load when its thermostat calls for heat."""
+def _house(seed: int, coupling=None, duty: float = 1.0, days: int = DAYS) -> syn.HouseRun:
+    """The 3-room house over ``days``; ``coupling`` (tuple rows) replaces ``COUPLING``,
+    ``duty`` is the sibling's part load when its thermostat calls for heat."""
     specs = _specs()
     specs[1] = dataclasses.replace(specs[1], burner_duty=duty)
     k = COUPLING if coupling is None else [list(r) for r in coupling]
-    return syn.generate_house(specs, k, DAYS, seed)
+    return syn.generate_house(specs, k, days, seed)
 
 
 def _minute_ts(h: syn.HouseRun, m: int):
@@ -100,9 +100,11 @@ def _upto(samples, ts):
 
 
 @cache
-def _trained_state(seed: int, coupling=None, duty: float = 1.0) -> dict:
-    h = _house(seed, coupling, duty)
-    end = _minute_ts(h, TRAIN_DAYS * 1440)
+def _trained_state(
+    seed: int, coupling=None, duty: float = 1.0, days: int = DAYS, train: int = TRAIN_DAYS
+) -> dict:
+    h = _house(seed, coupling, duty, days)
+    end = _minute_ts(h, train * 1440)
     m = ZoneModel(ModelConfig())
     m.load_history(_upto(h.rooms[0].samples, end), replace=True)
     m.set_house_signal(h.heat_signal([1]))
@@ -110,8 +112,10 @@ def _trained_state(seed: int, coupling=None, duty: float = 1.0) -> dict:
     return m.to_dict()
 
 
-def _trained(seed: int, coupling=None, duty: float = 1.0) -> ZoneModel:
-    return ZoneModel.from_dict(_trained_state(seed, coupling, duty), ModelConfig())
+def _trained(
+    seed: int, coupling=None, duty: float = 1.0, days: int = DAYS, train: int = TRAIN_DAYS
+) -> ZoneModel:
+    return ZoneModel.from_dict(_trained_state(seed, coupling, duty, days, train), ModelConfig())
 
 
 def _forecast(h: syn.HouseRun, m: int) -> list[ForecastPoint]:
@@ -146,23 +150,23 @@ def _rel_mae(pred: list[float], true: list[float]) -> float:
 
 
 @cache
-def _preheat_case(seed: int) -> dict:
+def _preheat_case(seed: int, days: int = DAYS, train: int = TRAIN_DAYS) -> dict:
     """Pre-heat from 03:00 (A at its eco setpoint) to 20.5 °C on every evaluation day
     (none dropped: a missing prediction is a failure), against both truths. Per row:
     ``together`` = the scenario's own minutes (``minutes_together``), ``together_pub`` =
     the published minutes under ``together``, ``alone_pub`` = published under ``alone``
     (bias-corrected), ``alone_raw`` = the same without the correction, ``frozen``; NaN =
     no prediction."""
-    h = _house(seed)
-    m = _trained(seed)
+    h = _house(seed, days=days)
+    m = _trained(seed, days=days, train=train)
     m.set_house_signal(h.heat_signal([1]))  # not persisted: the caller sets it again
     samples = h.rooms[0].samples
-    pos = sum(1 for s in samples if s.ts <= _minute_ts(h, TRAIN_DAYS * 1440))
+    pos = sum(1 for s in samples if s.ts <= _minute_ts(h, train * 1440))
     keys = ("together", "together_pub", "alone_pub", "alone_raw", "frozen", "t_true", "a_true")
     rows: dict[str, list[float]] = {k: [] for k in keys}
     hp = m.house
     assert hp is not None
-    for day in range(TRAIN_DAYS, DAYS - 1):
+    for day in range(train, days - 1):
         origin = day * 1440 + 3 * 60
         now = _minute_ts(h, origin)
         pos = _walk(m, samples, now, pos)

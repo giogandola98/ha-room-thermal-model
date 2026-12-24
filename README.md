@@ -549,7 +549,11 @@ selection follows Bacher & Madsen (2011).
 - Check the `reason` attribute of the preheat sensors (see above) to see why there is no
   value, and the `reliable` attribute of the parameter sensors.
 - Download diagnostics from Settings → Devices & services → Heatcast → zone, or call
-  `room_thermal_model.export_diagnostics`.
+  `room_thermal_model.export_diagnostics`. With `anonymize: true` the file has no entity
+  id, zone or friendly name and no location, and can be shared in an issue; anyone can
+  then score v0.5 and v1 on it with
+  `python -I scripts/replay/replay_eval.py <file>.json` (from a checkout of this
+  repository).
 - Changing the input sensors via **Reconfigure** keeps the stored data and the archive,
   drops only the learnt parameters and merges the recorder history of the new inputs over
   the stored data (the recorder wins where it has data); the next fit relearns the

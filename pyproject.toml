@@ -20,3 +20,10 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# the full v1 acceptance suite (seeds 4-5, 5-seed counts) is slow: nightly and on tags;
+# `-m slow` or `-m acceptance` on the command line overrides this default
+addopts = ["-m", "not slow"]
+markers = [
+    "acceptance: v1 acceptance scenarios of spec §4.2 (tests/model/test_acceptance_v1.py)",
+    "slow: part of the full acceptance run only (nightly, tags)",
+]

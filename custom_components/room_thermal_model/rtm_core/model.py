@@ -51,6 +51,7 @@ from .base import (
 )
 from .calibrate import Calibration
 from .emitter import (
+    LAG_WIN_REL,
     EmitterKind,
     lag_candidates,
     measured_dead_time,
@@ -76,6 +77,7 @@ from .estimate import (
     fit_house,
     fit_zone,
     limit_step,
+    open_loop_cv,
     select_model,
     validate_house,
 )
@@ -1100,8 +1102,8 @@ class ZoneModel(ThermalModel):
                 memo_w[tau, d] = concat_windows(arch(tau, d), ring_w) if has_archive else ring_w
             return memo_w[tau, d]
 
-        def fit(tau: float, d: int) -> ZoneParams:
-            return fit_zone(windows(tau, d), (), quantum=quantum, tau_h_min=tau, d_min=d)
+        def fit(tau: float, d: int, terms: tuple[str, ...] = ()) -> ZoneParams:
+            return fit_zone(windows(tau, d), terms, quantum=quantum, tau_h_min=tau, d_min=d)
 
         return out, nb, sun, prep, q, (arch if has_archive else None), windows, fit
 
@@ -1135,6 +1137,36 @@ class ZoneModel(ThermalModel):
         if not n_new or not n_old or s_old <= 0:
             return 0.0
         return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
+
+    @staticmethod
+    def _wins_held_out(
+        ring: FineRing,
+        windows: Callable[[float, int], Windows],
+        q: Callable[[float, int], np.ndarray],
+        quantum: float,
+        out: np.ndarray,
+        nb: np.ndarray | None,
+        sun: np.ndarray,
+        prep: RingPrep,
+        base: tuple[tuple[float, int], ZoneParams],
+        alt: tuple[tuple[float, int], ZoneParams],
+    ) -> bool:
+        """``alt`` (lag, selected set) beats ``base`` on held-out data: its blocked-CV
+        3-h open-loop RMSE (:func:`rtm_core.estimate.open_loop_cv`) is ``LAG_WIN_REL``
+        lower on the ring starts both lags score, both fitted on the windows usable by
+        the union of their terms."""
+        (lag0, p0), (lag1, p1) = base, alt
+        q0, q1 = q(*lag0), q(*lag1)
+        cands = tuple(t for t in TERMS if t in p0.terms or t in p1.terms)
+        need = tuple(t for t in cands if t in ("neighbor", "solar"))
+        data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q0, q1), require=need)
+        s0 = open_loop_cv(
+            windows(*lag0), p0.terms, quantum=quantum, data=data, q=q0, candidates=cands
+        )
+        s1 = open_loop_cv(
+            windows(*lag1), p1.terms, quantum=quantum, data=data, q=q1, candidates=cands
+        )
+        return math.isfinite(s1) and (not math.isfinite(s0) or s1 <= (1.0 - LAG_WIN_REL) * s0)
 
     @property
     def _solar_key(self) -> str | None:
@@ -1210,16 +1242,28 @@ class ZoneModel(ThermalModel):
         self._log_heatups(ring)
         out, nb, sun, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum, prep0)
         old = self._params
-        lag = search_lag(
-            ring,
-            fit_at,
-            self.emitter,
-            out=out,
-            nb=nb,
-            prep=prep,
-            incumbent=self._lag(),
-            archive=arch,
-        )
+        # "solar" is decided once a day (fit budget): between two checks a rejected term
+        # is not tried and a selected one is kept without re-scoring the set without it
+        solar_fresh = sun is not None and self._solar_fresh(now_ts)
+        solar_kept = solar_fresh and old is not None and "solar" in old.terms
+
+        def lag_search(with_solar: bool) -> tuple[float, int] | None:
+            """The lag search with the base terms, or with ``solar`` (fitted and scored
+            with the sun: under a strong sun the base terms can pick a wrong lag, Phase 7
+            review I1)."""
+            return search_lag(
+                ring,
+                (lambda tau, d: fit_at(tau, d, ("solar",))) if with_solar else fit_at,
+                self.emitter,
+                out=out,
+                nb=nb,
+                sun=sun if with_solar else None,
+                prep=prep,
+                incumbent=self._lag(),
+                archive=arch,
+            )
+
+        lag = lag_search(solar_kept)
         if lag is None:
             self._summary = {
                 "status": "insufficient_data",
@@ -1229,31 +1273,44 @@ class ZoneModel(ThermalModel):
             }
             return dict(self._summary)
         tau, d = lag
-        # "solar" is decided once a day (fit budget): between two checks a rejected term
-        # is not tried and a selected one is kept without re-scoring the set without it
         skip: tuple[str, ...] = ()
         fixed: tuple[str, ...] = ()
-        if sun is not None and self._solar_fresh(now_ts):
-            if old is not None and "solar" in old.terms:
+        if solar_fresh:
+            if solar_kept:
                 fixed = ("solar",)
             else:
                 skip = ("solar",)
-        new = select_model(
-            windows(tau, d),
-            ring,
-            q(tau, d),
-            quantum=quantum,
-            tau_h_min=tau,
-            d_min=d,
-            out=out,
-            nb=nb,
-            sun=sun,
-            prep=prep,
-            old=self._last_good,
-            incumbent_terms=None if old is None else old.terms,
-            skip_terms=skip,
-            fixed_terms=fixed,
-        )
+
+        def select_at(tau: float, d: int) -> ZoneParams:
+            return select_model(
+                windows(tau, d),
+                ring,
+                q(tau, d),
+                quantum=quantum,
+                tau_h_min=tau,
+                d_min=d,
+                out=out,
+                nb=nb,
+                sun=sun,
+                prep=prep,
+                old=self._last_good,
+                incumbent_terms=None if old is None else old.terms,
+                skip_terms=skip,
+                fixed_terms=fixed,
+            )
+
+        new = select_at(tau, d)
+        if sun is not None and not solar_fresh:
+            # the daily solar check: the lag searched again with the term; that lag and
+            # its selection win only on held-out data (blocked-CV 3-h open-loop error on
+            # the starts both lags score, ``LAG_WIN_REL`` better) and with solar selected
+            lag_s = lag_search(True)
+            if lag_s is not None and lag_s != (tau, d):
+                alt = select_at(*lag_s)
+                if "solar" in alt.terms and self._wins_held_out(
+                    ring, windows, q, quantum, out, nb, sun, prep, ((tau, d), new), (lag_s, alt)
+                ):
+                    (tau, d), new = lag_s, alt
         if sun is not None and "solar" in dict(new.selection):
             # scored this time (a full check, or a fixed solar that no longer held)
             self._solar_check = (now_ts, dict(new.selection)["solar"], self._solar_key)

@@ -1,0 +1,25 @@
+name: Acceptance
+
+# The full v1 acceptance suite (spec §4.2: every row, seeds 1-5) is slow: nightly, on
+# release tags and on demand. Pull requests run the 3-seed subset (ci.yml).
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements_test.txt
+      - run: pip install -r requirements_test.txt
+      - name: v1 acceptance, all seeds
+        run: pytest tests/model/test_acceptance_v1.py -q -m acceptance -n auto -rA

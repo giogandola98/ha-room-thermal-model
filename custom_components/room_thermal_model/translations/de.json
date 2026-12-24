@@ -306,6 +306,10 @@
       "name": "Diagnose exportieren",
       "description": "Schreibt die Diagnosedaten der ausgewählten Zonen in eine JSON-Datei im Konfigurationsordner und gibt deren Pfad zurück.",
       "fields": {
+        "anonymize": {
+          "name": "Anonymisieren",
+          "description": "Ersetzt Entitäts-IDs, den Zonennamen, die Anzeigenamen und den Namen des Zuhauses durch neutrale Platzhalter und lässt den Standort weg, damit die Datei geteilt werden kann (zum Beispiel mit scripts/replay/replay_eval.py). Die gelernten Daten bleiben erhalten."
+        },
         "entity_id": {
           "name": "Entitäten",
           "description": "Beliebige Entität der Zone (ihr Thermostat, ein Eingangssensor oder einer ihrer Sensoren). Leer lassen für alle Zonen."
