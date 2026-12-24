@@ -42,13 +42,13 @@ before 0.6.0 are described on the
   window direction is set) is offered to model selection as the term `solar` and kept
   only when it lowers the cross-validated 3-hour forecast error by 3 %. When kept, the
   pre-heat, coast and preheat start use the forecast's cloud coverage, once most of the
-  (recency-weighted) archive carries cloud coverage: until then `s` was fitted mostly
-  on the clear-sky index, and predictions stay clear-sky too. The term is decided once a
+  (recency-weighted) archive carries cloud coverage: until then `s` was fitted mostly on
+  the clear-sky index, and predictions stay clear-sky too. The term is decided once a
   day (the decision survives restarts): between two checks a rejected term is not tried
   and a selected one is kept without re-scoring the set without it, so an hourly refit
   costs about the same as before (the daily check itself costs ~75 ms more on a zone
-  where the term is selected, ~3 ms per hour amortised). On a synthetic sunny room the 6-hour daytime forecast
-  error falls by ~85–90 %.
+  where the term is selected, ~3 ms per hour amortised). On a synthetic sunny room the
+  6-hour daytime forecast error falls by ~85–90 %.
 - The main window direction (already asked in the surroundings step) is now used, and
   is also an option. Changing it keeps the data and refits the parameters. A zone that
   already had a direction set (0.6.0b0) keeps its parameters on upgrade.
@@ -59,16 +59,17 @@ before 0.6.0 are described on the
 - **Open windows.** The window sensors (asked in the surroundings step, stored since
   0.6.0b0) are now read, live and from the recorder history: while one reports open
   (`on`, or `open`), the rows are flagged and left out of learning. With or without a
-  sensor (another window, a contact that missed it), a fall faster than `max(1.5 K/h, 4 × the modelled loss)` for 10 minutes marks an opening
-  until the slope is back within twice the modelled one, at most an hour at a time; the
-  modelled loss includes the heat (a fall while heating counts in full, a throttling
-  valve's heat does not), and right after the heat stops the threshold is raised by the
-  heating rate × the heat that just stopped (a convector zone also needs 15 minutes of
-  fall), so a normal switch-off is not an opening. While a window is open now the status
-  is `window_open` and `preheat_minutes` keeps its last value. On synthetic rooms with
-  unflagged 1–3 K openings twice a week, about 84 % are masked and `b_o` stays within
-  3 % of the truth; rooms without openings have almost no row masked. The first fit
-  masks with provisional parameters (the base model fitted once on the same rows).
+  sensor (another window, a contact that missed it), a fall faster than `max(1.5 K/h, 4
+  × the modelled loss)` for 10 minutes marks an opening until the slope is back within
+  twice the modelled one, at most an hour at a time; the modelled loss includes the heat
+  (a fall while heating counts in full, a throttling valve's heat does not), and right
+  after the heat stops the threshold is raised by the heating rate × the heat that just
+  stopped (a convector zone also needs 15 minutes of fall), so a normal switch-off is
+  not an opening. While a window is open now the status is `window_open` and
+  `preheat_minutes` keeps its last value. On synthetic rooms with unflagged 1–3 K
+  openings twice a week, about 84 % are masked and `b_o` stays within 3 % of the truth;
+  rooms without openings have almost no row masked. The first fit masks with provisional
+  parameters (the base model fitted once on the same rows).
 
 ### Changed
 
@@ -80,8 +81,9 @@ before 0.6.0 are described on the
   unchanged. The detector uses the published parameters, so a refit right after another
   one can mask a few rows differently (a refit on the same data settles after one or
   two).
-- Store: each pending sample carries the window state as a 10th element (older cores
-  read the first nine); the fine record's window flags were already stored.
+- Store: each pending sample carries the weather value, the cloud coverage and the
+  window state as its 8th to 10th elements (0.6.0b0 reads the first seven); the fine
+  record's window flags were already stored.
 - Zones set up with 0.6.0b0 in `auto` (the default for new zones there) change on
   upgrade: their outdoor temperature becomes the calibrated weather (or the capped
   sensor), so their heat-up minutes, coasts and parameters move, most where the sensor
@@ -91,7 +93,11 @@ before 0.6.0 are described on the
   by side (the weather column was empty before); the outdoor mode is applied when the
   model reads them. Changing the outdoor mode or the outdoor sources no longer clears
   the daytime outdoor values of data older than the recorder history: everything is
-  kept and the parameters are refitted.
+  kept and the parameters are refitted. Rows written before the upgrade hold, in the
+  sensor column, the combined value of the mode then in use (their weather column is
+  empty): a mode change does not reconvert them, and every mode reads them as they are,
+  except that in `auto` the shade cap also applies to them on the days the sensor is
+  found in the sun.
 - Zones in `sensor`, `weather` or `min` (every zone set up before 0.6) read the same
   outdoor temperature as before, with two small exceptions. When the outdoor sensor is
   unavailable, its last value is carried for up to 3 hours (as for a missing sample)
@@ -102,13 +108,13 @@ before 0.6.0 are described on the
   re-import and no extra refit on upgrade. A zone in `min` because its sensor gets sun
   may switch to `auto`.
 - A downgrade to 0.6.0b0 keeps working: this version only adds store keys (the outdoor
-  calibration, a weather value per pending sample). But 0.6.0b0 reads the raw sensor
-  where it stored the combined value, in every row this version wrote (the 14-day ring
-  and the hourly archive). For a zone in `weather` or `min` whose sensor gets sun that
-  is as if it were in `sensor`: on a sunny synthetic room the outdoor loss falls by
-  about 55 % (a shaded sensor: about 1 %). After such a downgrade run the `retrain`
-  service with `replace` to rebuild from the recorder history (older data is then
-  lost).
+  calibration, the solar check, the learnt window direction, three values per pending
+  sample, the cloud columns). But 0.6.0b0 reads the raw sensor where it stored the
+  combined value, in every row this version wrote (the 14-day ring and the hourly
+  archive). For a zone in `weather` or `min` whose sensor gets sun that is as if it were
+  in `sensor`: on a sunny synthetic room the outdoor loss falls by about 55 % (a shaded
+  sensor: about 1 %). After such a downgrade run the `retrain` service with `replace` to
+  rebuild from the recorder history (older data is then lost).
 - The `scenario` attribute of `sensor.<zone>_preheat_minutes` is the scenario actually
   simulated: `together` or `alone` once the house model is validated, `frozen`
   otherwise (it was always `frozen` before). Without a validated house model the
@@ -172,8 +178,9 @@ what is migrated and how to go back.
 - **Hourly archive** of up to 730 days next to a 14-day, 5-minute record, so old seasons
   keep counting after the recorder has purged them.
 - **Long-term statistics back-fill**: on the first setup and after the upgrade, the
-  recorder's hourly statistics of the room, outdoor, neighbour and effort sensors fill the
-  archive for up to 730 days. An imported hour never replaces one Heatcast observed itself.
+  recorder's hourly statistics of the room, outdoor, neighbour and effort sensors fill
+  the archive for up to 730 days. An imported hour never replaces one Heatcast observed
+  itself.
 - New service `room_thermal_model.backfill_statistics` (optional `days`, 1–730) to run the
   import again, e.g. after changing the outdoor or neighbour sensors. `retrain` now also
   runs it.

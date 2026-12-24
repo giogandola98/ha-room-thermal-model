@@ -435,7 +435,8 @@ zone needs the fall to last 15 minutes. A fall of less than 0.5 K in all is a se
 step, not an opening. The first fit masks with provisional parameters (the base model
 fitted once on the same rows); before any fit the live state uses only the 1.5 K/h
 floor, and no opening starts within 30 minutes of the heating stopping. Marked rows are
-left out of learning. While a window is open now (a sensor reports it, or a detected
+left out of learning (a detected opening only while its rows are in the 14-day fine
+record; older hours keep the hourly guard). While a window is open now (a sensor reports it, or a detected
 opening still runs; once a sensor reports closed, the fall it reported does not keep it
 open) the status is `window_open` and `preheat_minutes` keeps its last value. Each fit
 masks with the parameters the previous one published, so a refit on the same data is
@@ -524,6 +525,20 @@ selection follows Bacher & Madsen (2011).
   sensor, a brief warm-up faster than the fitted heating rate) decays faster than the
   model explains: right after the heat stops such a decay can be marked as a short
   opening (30 minutes on one real room), and a slower decay of a few hours is not.
+- **Detected openings are masked only in the 14-day fine record.** Once those hours move
+  to the hourly archive only the hourly guard applies; on synthetic rooms `b_o` still
+  stays within 2.5 % of the truth after 90 days.
+- **Shade line in `auto` without a weather entity**, measured on synthetic profiles at
+  35/45/55° N: a shaded sensor at 55° N in March with a 14 K daily range can be taken
+  for one in the sun for a few days (its daytime readings are then capped, too cold); a
+  sensor in the sun at 35° N in July reading only 5 K too high can be missed (left
+  uncapped, too warm).
+- **An outdoor sensor in the sun in `sensor` or `min` mode hides the solar gain**: the
+  inflated outdoor already explains the warm days, so `s` is fitted at 0. Use `auto`
+  (the repair suggests it).
+- **The live open-window check** reads the outdoor of the last 3 hours with the archive
+  hours as context, not the fit's fine record: in `auto` its outdoor can differ
+  slightly from the fit's near a day boundary.
 - The heating effort from `hvac_action` is on/off; a real valve-opening sensor gives more
   precise results.
 - Without an outdoor source, preheat estimates fall back to a seasonal profile and cannot
