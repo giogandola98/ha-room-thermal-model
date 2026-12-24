@@ -194,7 +194,7 @@ async def test_a_window_direction_change_refits_the_parameters(
             "last_fit": None,
             "bootstrapped": True,
             "inputs": stored,
-            "inputs_window": True,  # written by this version
+            "inputs_window": "",  # written by this version, without a direction
             "history_merged": 3,
         },
     }
@@ -245,7 +245,7 @@ async def test_an_upgrade_with_the_window_direction_already_set_changes_nothing(
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     saved = hass_storage[key]["data"]
-    assert saved["inputs"][-1] == "@window=s" and saved["inputs_window"] is True
+    assert saved["inputs"][-1] == "@window=s" and saved["inputs_window"] == "s"
     # (b) a real change after the upgrade still resets
     hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "e"})
     await setup_entry(hass, entry)
@@ -261,8 +261,33 @@ async def test_setting_a_direction_on_a_zone_stored_without_one_resets(
     entry = make_entry(hass, full=True)
     key = f"{DOMAIN}.{entry.entry_id}"
     plain = ZoneInputs.from_data(dict(entry.data)).signature
-    hass_storage[key] = _store(key, plain, inputs_window=True)
+    hass_storage[key] = _store(key, plain, inputs_window="")
     hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "w"})
     no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]
+    await setup_entry(hass, entry)
+    assert entry.runtime_data.model.parameter_resets == 1
+
+
+async def test_a_downgrade_and_re_upgrade_with_the_same_direction_changes_nothing(
+    hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any], no_history: Any
+) -> None:
+    """Phase 7 R1: 0.6.0b0 carries the unknown ``inputs_window`` key but rewrites the
+    signature without the token; the key holds the direction the parameters were learnt
+    with, so a re-upgrade with that direction does not reset, another one does."""
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "s"})
+    old_signature = ZoneInputs.from_data({**entry.data, CONF_WINDOW_DIRECTION: "none"}).signature
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = _store(key, old_signature, inputs_window="s")  # after a downgrade
+    no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]
+    await setup_entry(hass, entry)
+    assert entry.runtime_data.model.parameter_resets == 0
+    assert entry.runtime_data.history_merged == HISTORY_MERGE_VERSION
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    # the downgraded core ran with the old direction; the user then picked another
+    hass_storage[key] = _store(key, old_signature, inputs_window="s")
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "n"})
     await setup_entry(hass, entry)
     assert entry.runtime_data.model.parameter_resets == 1

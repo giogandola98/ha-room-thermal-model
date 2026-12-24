@@ -213,6 +213,9 @@ def _age_limit(entity_id: str, max_age: timedelta, gaps: GapTracker | None) -> t
     return max_age if gaps is None else gaps.max_age(entity_id, max_age)
 
 
+WINDOW_TOKEN = "@window="  # signature token of the main window direction
+
+
 def _direction(value: Any) -> str | None:
     """A main window direction of the entry data (None: unset or not one of them)."""
     return value if value in WINDOW_DIRECTIONS and value != WINDOW_DIRECTION_NONE else None
@@ -308,7 +311,7 @@ class ZoneInputs:
             # parameters are refitted
             extra.append(f"@emitter={self.emitter_type}")
         if self.window_direction is not None:
-            extra.append(f"@window={self.window_direction}")
+            extra.append(f"{WINDOW_TOKEN}{self.window_direction}")
         return sorted(self.sample_entities) + extra
 
     @property
