@@ -569,7 +569,8 @@ def windows_from_archive(
     """One window per archive hour (``H`` = 1 h, ``y = t_end − t_start``).
 
     ``cols`` is :meth:`HourlyArchive.columns`; ``out`` the outdoor column to use (default:
-    ``out_sensor``, falling back to ``out_weather`` where the sensor is missing);
+    ``cols["out"]`` when present, the outdoor by the outdoor mode, else ``out_sensor``,
+    falling back to ``out_weather`` where the sensor is missing);
     ``weights`` per row (default: :func:`archive_weights`, computed over all rows before
     filtering). Hour means stand in for the integrals (``Iout = t_mean − out``,
     ``Iq = q``, ``Iq_cold = q·(T_ref − out)``, …).
@@ -603,6 +604,8 @@ def windows_from_archive(
     exact 5-minute ``q`` and joins stage 1 like a ring window.
     """
     ts = np.asarray(cols["ts"])
+    if out is None and "out" in cols:
+        out = cols["out"]  # the outdoor by the outdoor mode (ZoneModel._archive_cols)
     if out is None:
         out = np.where(np.isfinite(cols["out_sensor"]), cols["out_sensor"], cols["out_weather"])
     out = np.asarray(out, dtype=float)

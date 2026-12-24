@@ -64,7 +64,7 @@
         "data_description": {
           "outdoor_temperature_sensor": "Facultatif. Température extérieure actuelle (l'historique sert à l'apprentissage).",
           "weather_entity": "Facultatif. Prévisions pour la fenêtre de préchauffage (horaires, sinon biquotidiennes, sinon quotidiennes) et température extérieure en l'absence de capteur extérieur.",
-          "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent.",
+          "outdoor_mode": "Comment combiner la sonde extérieure et l'entité météo. Automatique (recommandé) : l'entité météo calibrée sur les relevés nocturnes de la sonde, si bien que le soleil sur la sonde ne fausse rien ; sans entité météo, les relevés diurnes ensoleillés de la sonde sont plafonnés. N'utilisez « la plus basse des deux » ou « météo » que pour garder une ancienne configuration. La changer conserve toutes les données enregistrées : les paramètres sont réappris.",
           "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions. Un capteur qui cesse de transmettre est exclu de la moyenne (corrigée de son écart habituel), les autres la maintiennent.",
           "window_sensors": "Facultatif. Contacts de fenêtre ou de porte de la pièce (pour la détection de fenêtre ouverte).",
           "window_direction": "Facultatif. Orientation de la fenêtre principale (pour les apports solaires).",
@@ -119,7 +119,7 @@
           "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes. Laissée à la valeur par défaut (360, 720 pour un plancher chauffant), elle suit le type d'émetteur s'il change ; toute autre valeur est conservée. Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon.",
           "house_scenario": "Pour une zone dont les zones voisines partagent son capteur d'arrivée : ensemble = elles préchauffent avec elle, seule = seule cette zone chauffe, automatique = ensemble quand une zone voisine chauffée partage le capteur d'arrivée, sinon seule. Ne s'applique que lorsque le modèle du reste de la maison fait mieux, sur les données passées de cette zone, que les voisines maintenues à leur température actuelle ; d'ici là l'attribut scenario des minutes de préchauffage vaut frozen.",
           "archive_days": "Jours d'historique horaire conservés (90-730). La réduire supprime les heures plus anciennes à la prochaine mise à jour horaire ; l'augmenter ensuite ne les restaure pas (lancez « Rattraper les statistiques » pour réimporter ce que l'enregistreur possède encore).",
-          "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent."
+          "outdoor_mode": "Comment combiner la sonde extérieure et l'entité météo. Automatique (recommandé) : l'entité météo calibrée sur les relevés nocturnes de la sonde, si bien que le soleil sur la sonde ne fausse rien ; sans entité météo, les relevés diurnes ensoleillés de la sonde sont plafonnés. N'utilisez « la plus basse des deux » ou « météo » que pour garder une ancienne configuration. La changer conserve toutes les données enregistrées : les paramètres sont réappris."
         }
       }
     }
@@ -345,6 +345,10 @@
     "heat_signal_never_on": {
       "title": "{zone} : le chauffage n'a jamais été vu allumé",
       "description": "Au cours des 14 derniers jours ({days} jours froids sous 12 °C), le signal de chauffage de la zone {zone} n'a jamais été actif : Heatcast ne peut pas apprendre de façon fiable à quelle vitesse elle chauffe. Vérifiez le signal de chauffage de la zone (thermostat, source de chaleur, capteur de demande) : un thermostat qui ne signale jamais le chauffage, ou une entité de source de chaleur jamais active, en est la cause habituelle. Si la pièce n'a pas de chauffage propre, réglez son type d'émetteur sur non chauffée. Ce message disparaît de lui-même dès que le chauffage est vu allumé. Si vous avez éteint le chauffage volontairement, ignorez ce message : il disparaît dès que le chauffage reprend."
+    },
+    "outdoor_sun_exposure": {
+      "title": "{zone} : la sonde extérieure est au soleil",
+      "description": "Par temps ensoleillé, la sonde extérieure de la zone {zone} indique jusqu'à {excess} K de plus que l'entité météo (ou, sans elle, que sa propre tendance du lever au coucher du soleil) : elle mesure le soleil, pas l'air. Avec la source de température extérieure sur Automatique, Heatcast le corrige seul et aucune action n'est nécessaire. Avec une autre source, passez-la sur Automatique dans les réglages de la zone, ou placez la sonde à l'ombre. Ce message disparaît de lui-même quand la sonde ne lit plus trop haut."
     }
   }
 }

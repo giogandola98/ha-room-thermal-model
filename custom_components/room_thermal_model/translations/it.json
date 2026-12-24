@@ -64,7 +64,7 @@
         "data_description": {
           "outdoor_temperature_sensor": "Facoltativo. Temperatura esterna attuale (lo storico viene usato per l'apprendimento).",
           "weather_entity": "Facoltativo. Previsione per la finestra di preriscaldamento (oraria, altrimenti due volte al giorno, altrimenti giornaliera) e temperatura esterna quando manca il sensore esterno.",
-          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano.",
+          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Automatica (consigliata): l'entità meteo calibrata sulle letture notturne del sensore, così il sole sul sensore non fa danni; senza entità meteo le letture diurne al sole vengono limitate. Usa 'il più basso dei due' o 'meteo' solo per mantenere una configurazione precedente. Cambiarla conserva tutti i dati salvati: i parametri vengono ricalcolati.",
           "neighbor_temperature_sensors": "Facoltativo. Sensori di temperatura delle stanze confinanti con questa zona. Il modello impara quanto calore la zona scambia con loro (una stanza più fredda delle vicine viene scaldata da loro) e nelle previsioni le considera ferme alla temperatura attuale. Un sensore che smette di comunicare viene escluso dalla media (corretta per il suo scarto abituale), così gli altri la mantengono.",
           "window_sensors": "Facoltativo. Contatti di finestre o porte della stanza (per il rilevamento della finestra aperta).",
           "window_direction": "Facoltativo. Direzione verso cui guarda la finestra principale (per l'apporto solare).",
@@ -119,7 +119,7 @@
           "max_preheat_minutes": "Anticipo massimo di inizio pre-riscaldamento / pre-riscalda ora, in minuti. Lasciato al valore predefinito (360, 720 per il pavimento radiante) segue il tipo di terminale se questo cambia; ogni altro valore resta. Una zona che ne richiede di più mostra comunque i suoi minuti di pre-riscaldamento (attributo capped) e parte con questo anticipo rispetto all'arrivo, con motivo beyond_horizon.",
           "house_scenario": "Per una zona le cui zone vicine condividono il suo sensore di arrivo: insieme = preriscaldano con lei, da sola = scalda solo questa zona, automatico = insieme quando una zona vicina riscaldata condivide il sensore di arrivo, altrimenti da sola. Vale solo quando il modello del resto della casa batte, sui dati passati di questa zona, le vicine tenute alla temperatura attuale; fino ad allora l'attributo scenario dei minuti di preriscaldamento è frozen.",
           "archive_days": "Giorni di storico orario conservati (90-730). Abbassandolo, le ore più vecchie vengono cancellate al successivo aggiornamento orario; rialzarlo non le recupera (esegui \"Recupera statistiche\" per reimportare ciò che il recorder ha ancora).",
-          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano."
+          "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Automatica (consigliata): l'entità meteo calibrata sulle letture notturne del sensore, così il sole sul sensore non fa danni; senza entità meteo le letture diurne al sole vengono limitate. Usa 'il più basso dei due' o 'meteo' solo per mantenere una configurazione precedente. Cambiarla conserva tutti i dati salvati: i parametri vengono ricalcolati."
         }
       }
     }
@@ -345,6 +345,10 @@
     "heat_signal_never_on": {
       "title": "{zone}: il riscaldamento non risulta mai acceso",
       "description": "Negli ultimi 14 giorni ({days} giorni freddi sotto i 12 °C) il segnale di riscaldamento della zona {zone} non è mai stato acceso, quindi Heatcast non può imparare in modo affidabile quanto velocemente si scalda. Controlla il segnale di riscaldamento della zona (termostato, fonte di calore, sensore di richiesta): la causa abituale è un termostato che non segnala mai il riscaldamento o un'entità della fonte di calore mai accesa. Se la stanza non ha un riscaldamento proprio, imposta il tipo di emettitore su non riscaldata. Questo messaggio sparisce da solo quando il riscaldamento risulta acceso. Se hai spento il riscaldamento di proposito, ignora questo messaggio: sparisce quando il riscaldamento riprende."
+    },
+    "outdoor_sun_exposure": {
+      "title": "{zone}: il sensore esterno prende il sole",
+      "description": "Nelle giornate di sole il sensore esterno della zona {zone} legge fino a {excess} K più dell'entità meteo (o, senza, del proprio andamento dall'alba al tramonto): misura il sole, non l'aria. Con la fonte della temperatura esterna su Automatica, Heatcast lo corregge da solo e non serve fare nulla. Con un'altra fonte, impostala su Automatica nelle impostazioni della zona, oppure sposta il sensore all'ombra. Questo messaggio sparisce da solo quando il sensore smette di leggere alto."
     }
   }
 }

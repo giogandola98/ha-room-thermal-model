@@ -284,8 +284,9 @@ class OutdoorUsedSensor(RTMSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """The raw sensor and the weather; the calibration offset and the sun excess come
-        with the outdoor calibration (spec §3.5) and are empty until then."""
+        """The raw sensor and the weather, and the outdoor calibration (spec §3.5): the
+        night offset sensor − weather, the sun excess of the sensor and whether it is
+        exposed (empty until measured, and without an outdoor sensor)."""
         zone = self.zone
         if zone is None:
             return {}
@@ -293,8 +294,9 @@ class OutdoorUsedSensor(RTMSensor):
             "sensor_c": _round(zone.outdoor_sensor_c),
             "weather_c": _round(zone.outdoor_weather_c),
             "outdoor_mode": self.coordinator.inputs.outdoor_mode,
-            "offset_k": None,
-            "sun_excess_k": None,
+            "offset_k": _round(zone.outdoor_offset_k),
+            "sun_excess_k": _round(zone.sun_excess_k),
+            "sun_exposed": zone.sun_exposed,
         }
 
 

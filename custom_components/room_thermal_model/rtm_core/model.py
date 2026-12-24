@@ -106,10 +106,12 @@ from .features import (
     windows_from_ring,
 )
 from .lag import lowpass, transit_state
+from .outdoor import effective_series
 from .ring import FineRing, ceil_ts, dt_of, floor_ts, resample, ts_of
 from .rollup import rollup
 from .simulate import Inputs, Plan, Scenario, time_to_target, trajectory
 from .simulate import latest_start as sim_latest_start
+from .sun import elevations_deg
 from .types import F_WINDOW, HourRow, HouseParams, ZoneParams
 
 STATE_VERSION = 5
@@ -117,6 +119,7 @@ MODEL_NAME = "ib"  # integral balance
 SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3, 4, 5})
 RING_DAYS = 14.0  # fine ring (spec §3)
 ARCHIVE_DAYS = 730  # the default of ModelConfig.archive_days
+CONTEXT_DAYS = 14  # outdoor ``auto``: archive days before the ring read with the ring
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
 HOUSE_KEEP_MAX_S = 7 * 86400.0  # a node kept without a house signal expires after this
@@ -315,7 +318,24 @@ class ZoneModel(ThermalModel):
         self.config = config or ModelConfig()
         # the house signal q_h of the sibling zones (set_house_signal), not persisted
         self._house_signal: np.ndarray | None = None
+        # the site (latitude, longitude) of the outdoor mode ``auto`` (set_site), not
+        # persisted; memo of the sun's elevation per row and of the archive's outdoor
+        self._site: tuple[float, float] | None = None
+        self._elev_memo: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._arch_out_memo: tuple[Any, np.ndarray, np.ndarray] | None = None
         self.reset()
+
+    def set_site(self, latitude: float | None, longitude: float | None) -> None:
+        """The zone's site, for the sun's elevation of the outdoor mode ``auto``
+        (:mod:`rtm_core.outdoor`: night offset, sun exposure, shade cap). Not persisted
+        (no location in the stores or diagnostics): the caller sets it after every
+        construction or restore. Without it ``auto`` reads like ``sensor``."""
+        site = (
+            None if latitude is None or longitude is None else (float(latitude), float(longitude))
+        )
+        if site != self._site:
+            self._site = site
+            self._elev_memo, self._arch_out_memo = {}, None
 
     # -- state ----------------------------------------------------------------------------
     @property
@@ -475,7 +495,8 @@ class ZoneModel(ThermalModel):
             self._last_sample_ts = t
         if s.indoor_c is not None and (self._last_indoor_ts is None or t > self._last_indoor_ts):
             self._last_indoor_ts = t
-        if s.outdoor_c is not None and (self._last_outdoor_ts is None or t > self._last_outdoor_ts):
+        has_out = s.outdoor_c is not None or s.weather_c is not None
+        if has_out and (self._last_outdoor_ts is None or t > self._last_outdoor_ts):
             self._last_outdoor_ts = t
 
     def add_sample(self, sample: Sample) -> None:
@@ -591,27 +612,6 @@ class ZoneModel(ThermalModel):
             self._ring.trim_before(hour)
 
     # -- input changes --------------------------------------------------------------------
-    def drop_outdoor(self, before_ts: float, keep: Callable[[float], bool]) -> int:
-        """Forget the outdoor value of ring rows and archive hours before ``before_ts``
-        where ``keep(ts)`` is False (the outdoor source changed). Returns rows cleared."""
-        ring = self._ring
-        cleared = 0
-        if ring.start_ts is not None:
-            for k in range(len(ring)):
-                ts = ring.ts(k)
-                if ts >= before_ts:
-                    break
-                if ring.outdoor[k] is not None and not keep(ts):
-                    ring.outdoor[k] = None
-                    cleared += 1
-        changed = [
-            r._replace(out_sensor=None)
-            for r in self.archive.rows()
-            if r.ts < before_ts and r.out_sensor is not None and not keep(float(r.ts))
-        ]
-        self.archive.extend(changed)  # same ts and valid_min: each replaces its row
-        return cleared + len(changed)
-
     def fill_neighbor(
         self, points: Sequence[tuple[float, float]], before_ts: float, max_gap_s: float = 7200.0
     ) -> int:
@@ -664,8 +664,12 @@ class ZoneModel(ThermalModel):
 
     def _archive_cols(self, before_ts: float | None) -> dict[str, np.ndarray]:
         """Archive columns of the hours that ended by ``before_ts`` (the ring start: the
-        ring covers the rest; an hour is never fitted twice)."""
+        ring covers the rest; an hour is never fitted twice), with ``out``: the outdoor
+        the model reads by the outdoor mode (:meth:`_archive_out`; derived, never
+        stored)."""
         cols = self.archive.columns()
+        if len(cols["ts"]):
+            cols = {**cols, "out": self._archive_out(cols)}
         if before_ts is None or not len(cols["ts"]):
             return cols
         keep = cols["ts"] + 3600 <= before_ts
@@ -719,11 +723,97 @@ class ZoneModel(ThermalModel):
     def _ring_ts(self, ring: FineRing) -> np.ndarray:
         return float(ring.start_ts or 0.0) + ring.step_s * np.arange(len(ring), dtype=float)
 
-    @staticmethod
-    def _measured_out(ring: FineRing) -> np.ndarray:
+    def _elevations(self, ts: np.ndarray, slot: str) -> np.ndarray | None:
+        """The sun's elevation at the sorted epoch seconds ``ts`` (degrees; ``None``
+        without a site). Kept per ``slot`` (``ring``, ``archive``, ``context``): only the
+        timestamps the slot did not have yet are computed (an hourly refit adds one
+        archive hour and twelve ring rows)."""
+        if self._site is None:
+            return None
+        ts = np.asarray(ts, dtype=float)
+        old = self._elev_memo.get(slot)
+        if old is not None and len(old[0]):
+            i = np.clip(np.searchsorted(old[0], ts), 0, len(old[0]) - 1)
+            hit = old[0][i] == ts
+            if hit.all():
+                elev = old[1][i]
+            else:
+                elev = np.empty(len(ts))
+                elev[hit] = old[1][i[hit]]
+                elev[~hit] = elevations_deg(ts[~hit], *self._site)
+        else:
+            elev = elevations_deg(ts, *self._site)
+        self._elev_memo[slot] = (ts, elev)
+        return elev
+
+    def _effective(
+        self, ts: np.ndarray, sensor: np.ndarray, weather: np.ndarray, elev
+    ) -> np.ndarray:
+        lon = self._site[1] if self._site is not None else 0.0
+        return effective_series(self.config.outdoor_mode, ts, sensor, weather, elev, lon)
+
+    def _measured_out(self, ring: FineRing) -> np.ndarray:
+        """The outdoor per ring row by the outdoor mode, from the raw sensor and weather
+        columns (:func:`rtm_core.outdoor.effective_series`); NaN where neither has a
+        value."""
+        fit_ring = ring is self._fit_ring
+        if fit_ring and "measured_out" in self._fit_cols:
+            return self._fit_cols["measured_out"]
         out = nan_array(ring.outdoor)
         wx = nan_array(ring.weather)
-        return np.where(np.isfinite(out), out, wx)
+        if self.config.outdoor_mode != "auto" or self._site is None or not len(ring):
+            return self._effective(np.zeros(0), out, wx, None)
+        fit = self._fit_ring
+        if (
+            fit is not None
+            and not fit_ring
+            and ring.start_ts == fit.start_ts
+            and len(ring) <= len(fit)
+            and ring.step_s == fit.step_s
+        ):
+            # a head of the fit's ring (rolling origin): the outdoor is an input known
+            # in advance, read with the whole ring
+            return self._measured_out(fit)[: len(ring)]
+        ts = self._ring_ts(ring)
+        elev = self._elevations(ts, "ring")
+        assert elev is not None
+        # the archive hours of the 14 days before the ring: the trailing offset and
+        # exposure windows of the ring's first days
+        cols = self.archive.columns()
+        a_ts = np.asarray(cols["ts"], dtype=float)
+        start = float(ring.start_ts or 0.0)
+        sel = (a_ts + 3600.0 <= start) & (a_ts >= start - CONTEXT_DAYS * 86400.0)
+        if not sel.any():
+            eff = self._effective(ts, out, wx, elev)
+        else:
+            c_ts = a_ts[sel] + 1800.0
+            c_el = self._elevations(c_ts, "context")
+            assert c_el is not None
+            eff = self._effective(
+                np.concatenate((c_ts, ts)),
+                np.concatenate((np.asarray(cols["out_sensor"], dtype=float)[sel], out)),
+                np.concatenate((np.asarray(cols["out_weather"], dtype=float)[sel], wx)),
+                np.concatenate((c_el, elev)),
+            )[int(sel.sum()) :]
+        if fit_ring:
+            self._fit_cols["measured_out"] = eff
+        return eff
+
+    def _archive_out(self, cols: dict[str, np.ndarray]) -> np.ndarray:
+        """The outdoor per archive hour by the outdoor mode (the sun at mid-hour);
+        memoised per archive state (the column cache is rebuilt on every change)."""
+        memo = self._arch_out_memo
+        key = (self.config.outdoor_mode, self._site)
+        # the memo holds the ts array it was computed for (no id reuse)
+        if memo is not None and memo[0] == key and memo[1] is cols["ts"]:
+            return memo[2]
+        o_s = np.asarray(cols["out_sensor"], dtype=float)
+        o_w = np.asarray(cols["out_weather"], dtype=float)
+        ts = np.asarray(cols["ts"], dtype=float) + 1800.0
+        elev = self._elevations(ts, "archive") if self.config.outdoor_mode == "auto" else None
+        out = self._effective(ts, o_s, o_w, elev)
+        self._arch_out_memo = (key, cols["ts"], out)
+        return out
 
     def _season(self, ring: FineRing | None) -> tuple[float | None, float, dict[int, float]]:
         """``(T_c, amplitude, day levels)`` for ``ring``: the running fit's own profile
@@ -763,7 +853,8 @@ class ZoneModel(ThermalModel):
         if tc is None or not len(cols.get("ts", ())):
             return cols
         ts = np.asarray(cols["ts"], dtype=float) + 1800.0
-        return {**cols, "out_sensor": np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)}
+        prof = np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)
+        return {**cols, "out_sensor": prof, "out": prof}
 
     def _learn_seasonal(
         self, ring: FineRing, quantum: float, now_ts: float
@@ -1101,13 +1192,12 @@ class ZoneModel(ThermalModel):
         if len(cols.get("ts", ())):
             q, _, _ = archive_q(cols, *lag, error=False)
             bad = (np.asarray(cols["flags"], dtype=np.int64) & ARCHIVE_DROP_FLAGS) != 0
-            o_s = np.asarray(cols["out_sensor"], dtype=float)
             parts.append(
                 {
                     "ts": np.asarray(cols["ts"], dtype=float),
                     "t": np.where(bad, np.nan, np.asarray(cols["t_mean"], dtype=float)),
                     "nb": np.asarray(cols["nb_mean"], dtype=float),
-                    "out": np.where(np.isfinite(o_s), o_s, np.asarray(cols["out_weather"], float)),
+                    "out": np.asarray(cols["out"], dtype=float),
                     "q": q,
                     "sun": np.asarray(cols["sun"], dtype=float),
                     "valid_min": np.asarray(cols["valid_min"], dtype=float),
@@ -1124,14 +1214,13 @@ class ZoneModel(ThermalModel):
 
             t_rows = np.where(prep.point_bad | prep.window, np.nan, prep.t)
             bad = (prep.point_bad | prep.window)[sl].reshape(hours, per).any(axis=1)
-            o_s, o_w = mean(nan_array(ring.outdoor)), mean(nan_array(ring.weather))
             valid = np.isfinite(nan_array(ring.indoor)[sl].reshape(hours, per)).sum(axis=1)
             parts.append(
                 {
                     "ts": ts[sl][::per],
                     "t": np.where(bad, np.nan, mean(t_rows)),
                     "nb": mean(nan_array(ring.neighbor)),
-                    "out": np.where(np.isfinite(o_s), o_s, o_w),
+                    "out": mean(self._col(ring, "out")),
                     "q": mean(self._q(ring, lag)),
                     "sun": mean(sun)
                     if (sun := self._sun(ring)) is not None
@@ -1387,7 +1476,9 @@ class ZoneModel(ThermalModel):
         ref = ts_of(now) if now is not None else self._last_sample_ts
         if ref is None:
             return None
-        return heat_signal_check(self._ring, self.archive.columns(), ref)
+        return heat_signal_check(
+            self._ring, self._archive_cols(None), ref, ring_out=self._out(self._ring)
+        )
 
     def window_suspected(self) -> bool | None:
         """A suspected window opening in the newest hour at the last fit (the fit's
@@ -1650,10 +1741,10 @@ class ZoneModel(ThermalModel):
         return min(1.0, max(0.0, loss / a_eff))
 
     def _seasonal_outdoor(self, now_ts: float) -> float | None:
-        cols = self.archive.columns()
+        cols = self._archive_cols(None)
         if not len(cols["ts"]):
             return None
-        out = np.where(np.isfinite(cols["out_sensor"]), cols["out_sensor"], cols["out_weather"])
+        out = cols["out"]
         doy = (np.asarray(cols["ts"], dtype=float) / 86400.0) % 365.25
         now_doy = (now_ts / 86400.0) % 365.25
         dist = np.abs(((doy - now_doy) + 182.625) % 365.25 - 182.625)
@@ -2124,7 +2215,16 @@ class ZoneModel(ThermalModel):
             "config": asdict(self.config),
             "ring": self._ring.to_dict(),
             "pending": [
-                [t, s.indoor_c, s.outdoor_c, s.effort, int(s.excluded), s.setpoint_c, s.neighbor_c]
+                [
+                    t,
+                    s.indoor_c,
+                    s.outdoor_c,
+                    s.effort,
+                    int(s.excluded),
+                    s.setpoint_c,
+                    s.neighbor_c,
+                    s.weather_c,
+                ]
                 for t, s in self._pending
             ],
             "last_sample_ts": self._last_sample_ts,
@@ -2172,8 +2272,9 @@ class ZoneModel(ThermalModel):
                     t, ind, out, eff, exc = row[:5]
                     sp = row[5] if len(row) > 5 else None
                     nb = row[6] if len(row) > 6 else None
+                    wx = row[7] if len(row) > 7 else None
                     model._pending.append(
-                        (float(t), Sample(dt_of(float(t)), ind, out, eff, bool(exc), sp, nb))
+                        (float(t), Sample(dt_of(float(t)), ind, out, eff, bool(exc), sp, nb, wx))
                     )
                 except (TypeError, ValueError, IndexError):
                     continue

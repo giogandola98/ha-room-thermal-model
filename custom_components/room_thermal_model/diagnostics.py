@@ -59,6 +59,13 @@ async def async_get_config_entry_diagnostics(
         },
         "model_config": asdict(coordinator.model_config),
         "adapter": coordinator.adapters.adapter.name if coordinator.adapters.adapter else None,
+        # the outdoor calibration's results only (its daily sums would hint at the
+        # longitude: no location data here)
+        "outdoor_calibration": {
+            "offset_k": coordinator.outdoor_cal.offset,
+            "sun_excess_k": coordinator.outdoor_cal.sun_excess_k,
+            "exposed": coordinator.outdoor_cal.exposed,
+        },
         "bootstrapped": coordinator.bootstrapped,
         "bootstrapping": coordinator.bootstrapping,
         "last_fit": coordinator.last_fit,

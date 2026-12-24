@@ -608,6 +608,7 @@ def heat_signal_check(
     now_ts: float,
     days: int = HEAT_SIGNAL_DAYS,
     cold_c: float = HEAT_SIGNAL_COLD_C,
+    ring_out: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Whether the heat signal stayed off through the last ``days`` days of the heating
     season (spec §3.7: the repair "heat signal never on for 14 days").
@@ -620,6 +621,8 @@ def heat_signal_check(
     ``cold_c``. ``never_on``: at least ``HEAT_SIGNAL_MIN_COLD_DAYS`` cold days and no effort
     above ``HEAT_SIGNAL_ON`` anywhere in the window. A summer (warm days), a short or
     patchy history, an unknown effort or a single heating spell never give ``never_on``.
+    The outdoor: ``ring_out`` per ring row and the archive's ``out`` column when given
+    (the outdoor by the outdoor mode), else the raw sensor, then the weather.
     """
     start = now_ts - days * 86400.0
     ts_l: list[np.ndarray] = []
@@ -642,7 +645,9 @@ def heat_signal_check(
             o_s, o_w = col("out_sensor")[sel], col("out_weather")[sel]
             ts_l.append(ts[sel])
             u_l.append(col("u_mean")[sel])
-            out_l.append(np.where(np.isfinite(o_s), o_s, o_w))
+            out_l.append(
+                col("out")[sel] if "out" in archive_cols else np.where(np.isfinite(o_s), o_s, o_w)
+            )
             w_l.append(np.ones(int(sel.sum())))
     if ring_start is not None:
         n = len(ring)
@@ -650,7 +655,12 @@ def heat_signal_check(
         sel = (ts >= start) & (ts < now_ts)
         if sel.any():
             u = np.array([np.nan if v is None else v for v in ring.effort], dtype=float)
-            o = np.array([np.nan if v is None else v for v in ring.outdoor], dtype=float)
+            if ring_out is not None:
+                o = np.asarray(ring_out, dtype=float)
+            else:
+                o_s = np.array([np.nan if v is None else v for v in ring.outdoor], dtype=float)
+                o_w = np.array([np.nan if v is None else v for v in ring.weather], dtype=float)
+                o = np.where(np.isfinite(o_s), o_s, o_w)
             ts_l.append(ts[sel])
             u_l.append(u[sel])
             out_l.append(o[sel])

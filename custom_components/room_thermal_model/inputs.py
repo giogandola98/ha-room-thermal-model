@@ -23,11 +23,15 @@ Rules:
   ``defrosting``/``cooling`` = 0, ``None`` or an unknown action = not observed). A climate
   without the ``hvac_action`` attribute falls back to: HVAC mode not ``off`` and target >
   current + 0.2 K → 1, else 0;
-* outdoor temperature, by ``outdoor_mode``: ``sensor`` (default) = the outdoor sensor
-  when valid, else the weather entity's ``temperature`` attribute; ``weather`` = the
-  weather attribute, else the sensor; ``min`` = the lower of the two when both are valid
-  (an outdoor sensor that the sun warms in the afternoon reads too high, never too low),
-  else whichever is valid; unknown when neither is;
+* outdoor temperature: a sample carries the raw outdoor sensor (``outdoor_c``) and the
+  raw weather entity's ``temperature`` attribute (``weather_c``) side by side; the
+  ``outdoor_mode`` combines them when the model reads them (:mod:`.rtm_core.outdoor`),
+  so a mode change never rewrites stored data. :func:`outdoor_temperature` is that
+  combination without the ``auto`` calibration: ``sensor`` (default) = the sensor when
+  valid, else the weather; ``weather`` = the weather, else the sensor; ``min`` = the
+  lower of the two when both are valid, else whichever is valid; ``auto`` = the weather,
+  else the sensor (the coordinator adds the calibration offset and the shade cap);
+  unknown when neither is;
 * neighbour temperature (optional): the mean of the neighbouring rooms' temperature
   sensors that have a valid, recently reported value, each minus its long-run offset
   (``neighbor_mean``), so a dropped-out sensor does not make the mean jump; missing only
@@ -99,12 +103,11 @@ from .const import (
     FALLBACK_EFFORT_MARGIN_K,
     HEATING_ACTIONS,
     NON_HEATING_ACTIONS,
-    OUTDOOR_MODE_MIN,
-    OUTDOOR_MODE_WEATHER,
     OUTDOOR_MODES,
 )
 from .rtm_core.base import Sample
 from .rtm_core.features import neighbor_mean
+from .rtm_core.outdoor import effective_outdoor
 
 if TYPE_CHECKING:
     from .adapters import Adapter
@@ -482,23 +485,24 @@ def indoor_temperature(
     return climate_current(state, system_unit)
 
 
-def outdoor_temperature(
+def outdoor_sources(
     inputs: ZoneInputs, states: dict[str, State | None], system_unit: str
-) -> float | None:
-    """Outdoor temperature in °C, combining the sensor and the weather by ``outdoor_mode``."""
+) -> tuple[float | None, float | None]:
+    """The raw outdoor sensor and the raw weather temperature in °C (None = none)."""
     sensor = sensor_celsius(states.get(inputs.outdoor_sensor)) if inputs.outdoor_sensor else None
     weather = (
         weather_temperature(states.get(inputs.weather), system_unit) if inputs.weather else None
     )
-    if sensor is None:
-        return weather
-    if weather is None:
-        return sensor
-    if inputs.outdoor_mode == OUTDOOR_MODE_WEATHER:
-        return weather
-    if inputs.outdoor_mode == OUTDOOR_MODE_MIN:
-        return min(sensor, weather)
-    return sensor
+    return sensor, weather
+
+
+def outdoor_temperature(
+    inputs: ZoneInputs, states: dict[str, State | None], system_unit: str
+) -> float | None:
+    """Outdoor temperature in °C, combining the sensor and the weather by ``outdoor_mode``
+    (``auto`` without its calibration: the weather, else the sensor)."""
+    sensor, weather = outdoor_sources(inputs, states, system_unit)
+    return effective_outdoor(inputs.outdoor_mode, sensor, weather, None, 0.0, None, None)
 
 
 def neighbor_temperature(
@@ -582,10 +586,12 @@ def build_sample(
         effort = 0.0
     else:
         effort = heating_effort(inputs, states, system_unit)
+    sensor, weather = outdoor_sources(inputs, states, system_unit)
     return Sample(
         ts=ts,
         indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age, gaps),
-        outdoor_c=outdoor_temperature(inputs, states, system_unit),
+        outdoor_c=sensor,
+        weather_c=weather,
         effort=effort,
         excluded=(inputs.climate is not None and not _valid(climate)) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),

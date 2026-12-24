@@ -64,7 +64,7 @@
         "data_description": {
           "outdoor_temperature_sensor": "Optional. Current outdoor temperature (history is used for learning).",
           "weather_entity": "Optional. Forecast for the preheat window (hourly, else twice daily, else daily) and outdoor temperature when no outdoor sensor is set.",
-          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree.",
+          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Automatic (recommended): the weather entity calibrated on the sensor's night readings, so sun on the sensor does no harm; without a weather entity the sensor's sunny daytime readings are capped. Use 'lower of the two' or 'weather' only to keep an older setup. Changing it keeps all stored data: the parameters are refitted.",
           "neighbor_temperature_sensors": "Optional. Temperature sensors of the rooms next to this zone. The model learns how much heat the zone exchanges with them (a room colder than its neighbours is warmed by them) and holds them at their current temperature in its predictions. A sensor that stops reporting is left out of the mean (corrected for its usual offset), so the others keep it going.",
           "window_sensors": "Optional. Window or door contacts of the room (for the open-window detection).",
           "window_direction": "Optional. Direction the main window faces (for the sun gain).",
@@ -119,7 +119,7 @@
           "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes. Left at the default (360, 720 for floor heating) it follows the emitter type if that changes; any other value is kept. A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon.",
           "house_scenario": "For a zone whose neighbouring zones share its arrival sensor: together = they pre-heat with it, alone = only this zone heats, auto = together when a heated neighbouring zone shares the arrival sensor, else alone. It applies only once the model of the rest of the house beats holding the neighbours at their current temperature on this zone's past data; until then the preheat minutes attribute scenario is frozen.",
           "archive_days": "Days of hourly history kept (90-730). Lowering it deletes the older hours at the next hourly update; raising it again does not bring them back (run \"Back-fill statistics\" to re-import what the recorder still has).",
-          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree."
+          "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Automatic (recommended): the weather entity calibrated on the sensor's night readings, so sun on the sensor does no harm; without a weather entity the sensor's sunny daytime readings are capped. Use 'lower of the two' or 'weather' only to keep an older setup. Changing it keeps all stored data: the parameters are refitted."
         }
       }
     }
@@ -345,6 +345,10 @@
     "heat_signal_never_on": {
       "title": "{zone}: the heating was never seen on",
       "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn reliably how fast it heats up. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on. If you switched the heating off on purpose, ignore this: it clears once heating resumes."
+    },
+    "outdoor_sun_exposure": {
+      "title": "{zone}: the outdoor sensor is in the sun",
+      "description": "On sunny days the outdoor sensor of the zone {zone} reads up to {excess} K above the weather entity (or, without one, above its own sunrise-to-sunset trend): it measures the sun, not the air. With the outdoor temperature source set to Automatic, Heatcast corrects this by itself and no action is needed. With another source, switch it to Automatic in the zone settings, or move the sensor into the shade. This message goes away by itself when the sensor no longer reads high."
     }
   }
 }

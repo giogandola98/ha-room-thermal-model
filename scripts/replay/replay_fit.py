@@ -94,11 +94,15 @@ def run(path: str, horizons: list[int]) -> None:
         f"calibration {s.get('calibration')}"
     )
 
+    # the outdoor by the zone's outdoor mode (the ring stores the raw sensor and weather;
+    # a dump has no site, so ``auto`` reads like ``sensor`` here)
+    out = [None if v != v else float(v) for v in model._measured_out(ring)]
+
     def coast(k: int, steps: int) -> float | None:
         t0 = ring.indoor[k]
         if t0 is None:
             return None
-        return model.coast(dt_of(ring.ts(k)), t0, steps * ring.step_minutes, ring.outdoor[k])
+        return model.coast(dt_of(ring.ts(k)), t0, steps * ring.step_minutes, out[k])
 
     res = open_loop_errors(coast, ring, horizons)
     parts = []
@@ -110,7 +114,7 @@ def run(path: str, horizons: list[int]) -> None:
     full: list[float | None] = []
     cal: list[float | None] = []
     for u in ups:
-        est = model.preheat(dt_of(ring.ts(u.k0)), u.t0_c, u.target_c, ring.outdoor[u.k0])
+        est = model.preheat(dt_of(ring.ts(u.k0)), u.t0_c, u.target_c, out[u.k0])
         full.append(est.minutes_full_power if est.reachable else None)
         cal.append(est.minutes if est.reachable else None)
     actual = [u.actual_min for u in ups]

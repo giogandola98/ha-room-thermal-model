@@ -14,8 +14,9 @@ Row ``k`` of a :class:`FineRing` describes the interval ``[t_k, t_k + step)``:
   Each effort observation is held until the next one, at most ``max_gap``; ``None`` when
   less than half of the interval is covered.
 - ``excluded[k]``: an excluded observation is in force somewhere in the interval.
-- ``weather[k]``: outdoor temperature of the weather entity (``None`` until a source feeds
-  it; ``outdoor`` stays the raw outdoor sensor). ``window[k]``: window-open flag for the
+- ``weather[k]``: outdoor temperature of the weather entity, carried like ``outdoor``
+  (``outdoor`` is the raw outdoor sensor: the outdoor mode combines the two when the
+  model reads them, :mod:`rtm_core.outdoor`). ``window[k]``: window-open flag for the
   interval (``False`` until a detector feeds it).
 
 Samples are ``Sample`` objects; ``None`` in a field means "not observed in this sample".
@@ -401,7 +402,11 @@ def resample(
         for k in range(k0, k1 + 1):
             excluded[k] = True
     grid.excluded = excluded
-    grid.weather = [None] * n  # no weather-entity / window source feeds the ring yet
+    weather_ev = [
+        (t, s.weather_c) for t, s in zip(times, rows, strict=True) if s.weather_c is not None
+    ]
+    # the weather entity's raw value, carried like the outdoor sensor
+    grid.weather = _locf(weather_ev, start_ts, step_s, n, out_gap_s)
     grid.window = [False] * n
     return grid
 
