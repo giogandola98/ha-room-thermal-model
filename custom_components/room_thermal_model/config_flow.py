@@ -458,17 +458,28 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
             **self.config_entry.options,
         }
         outdoor_mode = self.config_entry.data.get(CONF_OUTDOOR_MODE) or DEFAULT_OUTDOOR_MODE
+        direction = self.config_entry.data.get(CONF_WINDOW_DIRECTION) or WINDOW_DIRECTION_NONE
         if user_input is not None:
             mode = user_input.get(CONF_OUTDOOR_MODE, outdoor_mode)
-            data_changed = mode != outdoor_mode and mode in OUTDOOR_MODES
+            new_direction = user_input.get(CONF_WINDOW_DIRECTION, direction)
+            mode_changed = mode != outdoor_mode and mode in OUTDOOR_MODES
+            direction_changed = new_direction != direction and new_direction in WINDOW_DIRECTIONS
+            data_changed = mode_changed or direction_changed
             if data_changed:
-                # the outdoor mode is part of the zone's inputs (entry data, signature):
-                # changed here, it is written there (spec §3.7 lists it as an option)
-                data = _without(dict(self.config_entry.data), (CONF_OUTDOOR_MODE,))
+                # the outdoor mode is part of the zone's inputs (entry data, signature) and
+                # the window direction is set with the surroundings (entry data): changed
+                # here, they are written there (spec §3.7 lists the mode as an option)
+                data = _without(
+                    dict(self.config_entry.data), (CONF_OUTDOOR_MODE, CONF_WINDOW_DIRECTION)
+                )
+                mode = mode if mode_changed else outdoor_mode
+                new_direction = new_direction if direction_changed else direction
                 if mode != DEFAULT_OUTDOOR_MODE:
                     data[CONF_OUTDOOR_MODE] = mode
+                if new_direction != WINDOW_DIRECTION_NONE:
+                    data[CONF_WINDOW_DIRECTION] = new_direction
                 self.hass.config_entries.async_update_entry(self.config_entry, data=data)
-            user_input = _without(user_input, (CONF_OUTDOOR_MODE,))
+            user_input = _without(user_input, (CONF_OUTDOOR_MODE, CONF_WINDOW_DIRECTION))
             merged = {**current, **user_input}
             data = {
                 **current,
@@ -495,12 +506,14 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
                 data[CONF_MAX_PREHEAT_MINUTES] = int(cap)
             if data_changed and data == dict(self.config_entry.options):
                 # OptionsFlowWithReload reloads only when the options change: a change of
-                # the outdoor mode alone (entry data) reloads here, never twice
+                # the outdoor mode or the window direction alone (entry data) reloads
+                # here, never twice
                 self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
             return self.async_create_entry(data=data)
         suggested = {
             CONF_MAX_PREHEAT_MINUTES: emitter_default,
             CONF_OUTDOOR_MODE: outdoor_mode,
+            CONF_WINDOW_DIRECTION: direction,
             **current,
         }
         schema = vol.Schema(
@@ -511,6 +524,9 @@ class RoomThermalModelOptionsFlow(OptionsFlowWithReload):
                 ),
                 vol.Optional(CONF_HOUSE_SCENARIO): _select(HOUSE_SCENARIOS, CONF_HOUSE_SCENARIO),
                 vol.Optional(CONF_OUTDOOR_MODE): _select(OUTDOOR_MODES, CONF_OUTDOOR_MODE),
+                vol.Optional(CONF_WINDOW_DIRECTION): _select(
+                    WINDOW_DIRECTIONS, CONF_WINDOW_DIRECTION
+                ),
                 vol.Optional(CONF_MAX_PREHEAT_MINUTES): _number(
                     MAX_PREHEAT_MIN, MAX_PREHEAT_MAX, 10, "min"
                 ),

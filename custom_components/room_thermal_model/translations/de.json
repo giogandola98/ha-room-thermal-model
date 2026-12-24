@@ -67,7 +67,7 @@
           "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. Automatisch (empfohlen): die Wetter-Entität, kalibriert an den Nachtwerten des Sensors, sodass Sonne auf dem Sensor nicht stört; ohne Wetter-Entität werden die sonnigen Tageswerte des Sensors begrenzt. 'Niedrigerer der beiden' oder 'Wetter' nur verwenden, um eine ältere Einrichtung beizubehalten. Eine Änderung behält alle gespeicherten Daten: die Parameter werden neu gelernt.",
           "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur. Ein Sensor, der nichts mehr meldet, wird aus dem Mittelwert ausgelassen (korrigiert um seine übliche Abweichung), die übrigen halten ihn aufrecht.",
           "window_sensors": "Optional. Fenster- oder Türkontakte des Raums (für die Erkennung offener Fenster).",
-          "window_direction": "Optional. Himmelsrichtung des Hauptfensters (für den Sonneneintrag).",
+          "window_direction": "Optional. Himmelsrichtung des Hauptfensters. Der Sonneneintrag wird dann danach gewichtet, wie viel Sonne auf diese Fassade fällt; ohne Angabe wird die Sonne auf einer waagerechten Fläche verwendet. Der Sonneneintrag wird nur genutzt, wenn er die Vorhersagen verbessert. Eine Änderung behält alle Daten: Die Parameter werden neu berechnet.",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Homeward): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen."
         }
       }
@@ -103,7 +103,8 @@
           "max_preheat_minutes": "Längstes Vorheizen",
           "house_scenario": "Hausszenario",
           "archive_days": "Aufbewahrung des Archivs",
-          "outdoor_mode": "Quelle der Außentemperatur"
+          "outdoor_mode": "Quelle der Außentemperatur",
+          "window_direction": "Ausrichtung des Hauptfensters"
         },
         "data_description": {
           "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
@@ -119,7 +120,8 @@
           "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten. Auf dem Standard belassen (360, 720 bei Fußbodenheizung) folgt er der Art des Heizkörpers, wenn diese sich ändert; jeder andere Wert bleibt. Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon.",
           "house_scenario": "Für eine Zone, deren Nachbarzonen ihren Ankunftssensor teilen: gemeinsam = sie heizen mit vor, allein = nur diese Zone heizt, automatisch = gemeinsam, wenn eine beheizte Nachbarzone den Ankunftssensor teilt, sonst allein. Gilt erst, wenn das Modell des restlichen Hauses auf den bisherigen Daten dieser Zone besser ist als Nachbarn, die auf ihrer aktuellen Temperatur gehalten werden; bis dahin ist das Attribut scenario der Vorheizminuten frozen.",
           "archive_days": "Tage stündlicher Historie, die behalten werden (90-730). Ein kleinerer Wert löscht die älteren Stunden bei der nächsten stündlichen Aktualisierung; ein späteres Erhöhen holt sie nicht zurück („Statistiken nachladen“ importiert, was der Recorder noch hat).",
-          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. Automatisch (empfohlen): die Wetter-Entität, kalibriert an den Nachtwerten des Sensors, sodass Sonne auf dem Sensor nicht stört; ohne Wetter-Entität werden die sonnigen Tageswerte des Sensors begrenzt. 'Niedrigerer der beiden' oder 'Wetter' nur verwenden, um eine ältere Einrichtung beizubehalten. Eine Änderung behält alle gespeicherten Daten: die Parameter werden neu gelernt."
+          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. Automatisch (empfohlen): die Wetter-Entität, kalibriert an den Nachtwerten des Sensors, sodass Sonne auf dem Sensor nicht stört; ohne Wetter-Entität werden die sonnigen Tageswerte des Sensors begrenzt. 'Niedrigerer der beiden' oder 'Wetter' nur verwenden, um eine ältere Einrichtung beizubehalten. Eine Änderung behält alle gespeicherten Daten: die Parameter werden neu gelernt.",
+          "window_direction": "Optional. Himmelsrichtung des Hauptfensters. Der Sonneneintrag wird dann danach gewichtet, wie viel Sonne auf diese Fassade fällt; ohne Angabe wird die Sonne auf einer waagerechten Fläche verwendet. Der Sonneneintrag wird nur genutzt, wenn er die Vorhersagen verbessert. Eine Änderung behält alle Daten: Die Parameter werden neu berechnet."
         }
       }
     }

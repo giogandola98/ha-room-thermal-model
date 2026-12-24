@@ -67,7 +67,7 @@
           "outdoor_mode": "Comment combiner la sonde extérieure et l'entité météo. Automatique (recommandé) : l'entité météo calibrée sur les relevés nocturnes de la sonde, si bien que le soleil sur la sonde ne fausse rien ; sans entité météo, les relevés diurnes ensoleillés de la sonde sont plafonnés. N'utilisez « la plus basse des deux » ou « météo » que pour garder une ancienne configuration. La changer conserve toutes les données enregistrées : les paramètres sont réappris.",
           "neighbor_temperature_sensors": "Facultatif. Capteurs de température des pièces voisines de cette zone. Le modèle apprend combien de chaleur la zone échange avec elles et les considère à leur température actuelle dans ses prévisions. Un capteur qui cesse de transmettre est exclu de la moyenne (corrigée de son écart habituel), les autres la maintiennent.",
           "window_sensors": "Facultatif. Contacts de fenêtre ou de porte de la pièce (pour la détection de fenêtre ouverte).",
-          "window_direction": "Facultatif. Orientation de la fenêtre principale (pour les apports solaires).",
+          "window_direction": "Facultatif. Orientation de la fenêtre principale. Les apports solaires sont alors pondérés par l'ensoleillement de cette façade ; sinon, le soleil sur une surface horizontale est utilisé. Les apports solaires ne sont utilisés que s'ils améliorent les prévisions. La modifier conserve toutes les données : les paramètres sont recalculés.",
           "arrival_sensor": "Facultatif. Capteur horodaté avec l'arrivée prévue (par ex. sensor.house_next_return_eta de Homeward) : active les entités début du préchauffage et préchauffer maintenant."
         }
       }
@@ -103,7 +103,8 @@
           "max_preheat_minutes": "Préchauffage maximal",
           "house_scenario": "Scénario de la maison",
           "archive_days": "Conservation de l'archive",
-          "outdoor_mode": "Source de la température extérieure"
+          "outdoor_mode": "Source de la température extérieure",
+          "window_direction": "Orientation de la fenêtre principale"
         },
         "data_description": {
           "target_mode": "Utiliser une consigne fixe ou suivre la consigne du thermostat.",
@@ -119,7 +120,8 @@
           "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes. Laissée à la valeur par défaut (360, 720 pour un plancher chauffant), elle suit le type d'émetteur s'il change ; toute autre valeur est conservée. Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon.",
           "house_scenario": "Pour une zone dont les zones voisines partagent son capteur d'arrivée : ensemble = elles préchauffent avec elle, seule = seule cette zone chauffe, automatique = ensemble quand une zone voisine chauffée partage le capteur d'arrivée, sinon seule. Ne s'applique que lorsque le modèle du reste de la maison fait mieux, sur les données passées de cette zone, que les voisines maintenues à leur température actuelle ; d'ici là l'attribut scenario des minutes de préchauffage vaut frozen.",
           "archive_days": "Jours d'historique horaire conservés (90-730). La réduire supprime les heures plus anciennes à la prochaine mise à jour horaire ; l'augmenter ensuite ne les restaure pas (lancez « Rattraper les statistiques » pour réimporter ce que l'enregistreur possède encore).",
-          "outdoor_mode": "Comment combiner la sonde extérieure et l'entité météo. Automatique (recommandé) : l'entité météo calibrée sur les relevés nocturnes de la sonde, si bien que le soleil sur la sonde ne fausse rien ; sans entité météo, les relevés diurnes ensoleillés de la sonde sont plafonnés. N'utilisez « la plus basse des deux » ou « météo » que pour garder une ancienne configuration. La changer conserve toutes les données enregistrées : les paramètres sont réappris."
+          "outdoor_mode": "Comment combiner la sonde extérieure et l'entité météo. Automatique (recommandé) : l'entité météo calibrée sur les relevés nocturnes de la sonde, si bien que le soleil sur la sonde ne fausse rien ; sans entité météo, les relevés diurnes ensoleillés de la sonde sont plafonnés. N'utilisez « la plus basse des deux » ou « météo » que pour garder une ancienne configuration. La changer conserve toutes les données enregistrées : les paramètres sont réappris.",
+          "window_direction": "Facultatif. Orientation de la fenêtre principale. Les apports solaires sont alors pondérés par l'ensoleillement de cette façade ; sinon, le soleil sur une surface horizontale est utilisé. Les apports solaires ne sont utilisés que s'ils améliorent les prévisions. La modifier conserve toutes les données : les paramètres sont recalculés."
         }
       }
     }

@@ -1,0 +1,148 @@
+"""Solar proxy wiring (Task 7.2): cloud coverage from the weather entity (live, history and
+forecast) and the main window direction option."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import patch
+
+import voluptuous as vol
+from homeassistant.core import HomeAssistant, State
+
+from custom_components.room_thermal_model.const import (
+    CONF_HALF_LIFE_DAYS,
+    CONF_HISTORY_DAYS,
+    CONF_TARGET_MODE,
+    CONF_TARGET_TEMPERATURE,
+    CONF_UPDATE_INTERVAL_MINUTES,
+    CONF_WINDOW_DIRECTION,
+)
+from custom_components.room_thermal_model.forecast import parse_forecast
+from custom_components.room_thermal_model.history import reduce_states
+from custom_components.room_thermal_model.inputs import ZoneInputs, build_sample
+from custom_components.room_thermal_model.rtm_core.base import ForecastPoint
+
+from .conftest import (
+    CLIMATE,
+    OUTDOOR,
+    WEATHER,
+    climate_attrs,
+    make_entry,
+    set_inputs,
+    setup_entry,
+)
+
+C = "°C"
+T0 = datetime(2026, 1, 10, 8, 0, tzinfo=UTC)
+ZONE = ZoneInputs(climate=CLIMATE, outdoor_sensor=OUTDOOR, weather=WEATHER)
+
+
+def _weather(cloud: Any = 62.5, state: str = "cloudy", ts: datetime | None = None) -> State:
+    attrs: dict[str, Any] = {"temperature": 6.0, "temperature_unit": C}
+    if cloud is not None:
+        attrs["cloud_coverage"] = cloud
+    return State(WEATHER, state, attrs, last_updated=ts, last_changed=ts)
+
+
+def test_parse_forecast_carries_the_cloud_coverage() -> None:
+    items = [
+        {"datetime": T0.isoformat(), "temperature": 5.0, "cloud_coverage": 80},
+        {"datetime": (T0 + timedelta(hours=1)).isoformat(), "temperature": 6.0},
+        {
+            "datetime": (T0 + timedelta(hours=2)).isoformat(),
+            "temperature": 7.0,
+            "cloud_coverage": "x",
+        },
+    ]
+    points = parse_forecast(items, "hourly", C)
+    assert [p.cloud_pct for p in points] == [80.0, None, None]
+    assert [p.outdoor_c for p in points] == [5.0, 6.0, 7.0]
+
+
+def test_build_sample_reads_the_cloud_coverage_of_the_weather_entity() -> None:
+    climate = State(CLIMATE, "heat", climate_attrs())
+    sample = build_sample(ZONE, {CLIMATE: climate, WEATHER: _weather()}, T0, C)
+    assert sample.cloud_pct == 62.5
+    assert build_sample(ZONE, {CLIMATE: climate, WEATHER: _weather(None)}, T0, C).cloud_pct is None
+    off = _weather(state="unavailable")
+    assert build_sample(ZONE, {CLIMATE: climate, WEATHER: off}, T0, C).cloud_pct is None
+    no_weather = ZoneInputs(climate=CLIMATE)
+    assert (
+        build_sample(no_weather, {CLIMATE: climate, WEATHER: _weather()}, T0, C).cloud_pct is None
+    )
+
+
+def test_history_replay_keeps_the_cloud_coverage() -> None:
+    rows = {
+        CLIMATE: [
+            State(CLIMATE, "heat", climate_attrs(current=19.0), last_updated=T0, last_changed=T0)
+        ],
+        WEATHER: [_weather(40.0, ts=T0), _weather(90.0, ts=T0 + timedelta(minutes=12))],
+    }
+    samples = reduce_states(ZONE, C, [rows], T0 + timedelta(minutes=30))
+    clouds = [s.cloud_pct for s in samples if s.cloud_pct is not None]
+    assert clouds[0] == 40.0 and clouds[-1] == 90.0
+
+
+async def test_coordinator_reads_the_window_direction_and_keeps_the_forecast_cloud(
+    hass: HomeAssistant,
+) -> None:
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "sw"})
+    await setup_entry(hass, entry)
+    coord = entry.runtime_data
+    assert coord.model_config.window_direction == "sw"
+    pts = [ForecastPoint(T0, 5.0, cloud_pct=70.0)]
+    coord.inputs = replace(coord.inputs, outdoor_mode="auto")
+    with patch.object(type(coord.outdoor_cal), "offset", property(lambda _s: 1.5)):
+        shifted = coord._calibrated_forecast(pts)
+    assert shifted[0].outdoor_c == 6.5 and shifted[0].cloud_pct == 70.0
+
+
+def _suggested(result: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in result["data_schema"].schema:
+        if isinstance(key, vol.Marker) and "suggested_value" in (key.description or {}):
+            out[str(key)] = key.description["suggested_value"]
+    return out
+
+
+FORM = {
+    CONF_TARGET_MODE: "fixed",
+    CONF_TARGET_TEMPERATURE: 20.5,
+    CONF_HALF_LIFE_DAYS: 21,
+    CONF_HISTORY_DAYS: 30,
+    CONF_UPDATE_INTERVAL_MINUTES: 5,
+}
+
+
+async def test_options_change_the_window_direction(hass: HomeAssistant) -> None:
+    """The main window direction is an option too (stored in the entry data, like the
+    outdoor mode): a change reloads the zone with the new direction; "none" clears it."""
+    set_inputs(hass, full=True)
+    entry = await setup_entry(hass, make_entry(hass, full=True))
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert _suggested(result)[CONF_WINDOW_DIRECTION] == "none"
+    await hass.config_entries.options.async_configure(result["flow_id"], dict(FORM))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    before = entry.runtime_data
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(
+        result["flow_id"], {**FORM, CONF_WINDOW_DIRECTION: "se"}
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.data[CONF_WINDOW_DIRECTION] == "se"
+    assert CONF_WINDOW_DIRECTION not in entry.options
+    assert entry.runtime_data is not before
+    assert entry.runtime_data.model_config.window_direction == "se"
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert _suggested(result)[CONF_WINDOW_DIRECTION] == "se"
+    await hass.config_entries.options.async_configure(
+        result["flow_id"], {**FORM, CONF_WINDOW_DIRECTION: "none"}
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert CONF_WINDOW_DIRECTION not in entry.data
+    assert entry.runtime_data.model_config.window_direction is None

@@ -97,6 +97,7 @@ class HistoryReducer:
                 setpoint_c=sample.setpoint_c,
                 neighbor_c=sample.neighbor_c,
                 weather_c=sample.weather_c,
+                cloud_pct=sample.cloud_pct,
             )
             return
         self.samples.append(sample)

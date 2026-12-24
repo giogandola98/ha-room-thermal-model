@@ -496,6 +496,16 @@ def outdoor_sources(
     return sensor, weather
 
 
+def weather_cloud(inputs: ZoneInputs, states: dict[str, State | None]) -> float | None:
+    """The weather entity's ``cloud_coverage`` in % (None: no weather entity, invalid,
+    or no such attribute), for the solar proxy."""
+    state = states.get(inputs.weather) if inputs.weather else None
+    if not _valid(state):
+        return None
+    assert state is not None
+    return to_float(state.attributes.get("cloud_coverage"))
+
+
 def outdoor_temperature(
     inputs: ZoneInputs, states: dict[str, State | None], system_unit: str
 ) -> float | None:
@@ -592,6 +602,7 @@ def build_sample(
         indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age, gaps),
         outdoor_c=sensor,
         weather_c=weather,
+        cloud_pct=weather_cloud(inputs, states),
         effort=effort,
         excluded=(inputs.climate is not None and not _valid(climate)) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),
