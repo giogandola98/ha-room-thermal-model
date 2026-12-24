@@ -151,8 +151,8 @@ available.
 
 Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
 climate preset temperature; or the value of a sensor), preheat preset (`comfort`), target
-sensor, preheat quantile (0.8), house scenario (`auto`, `together`, `alone`; used by the
-house model of a later release), longest preheat (60–2880 min; left at its default it
+sensor, preheat quantile (0.8), house scenario (`auto`, `together`, `alone`; see
+[House scenario](#house-scenario)), longest preheat (60–2880 min; left at its default it
 follows the emitter type: 360 min, 720 for floor heating), archive retention (730 days,
 90–730), data half-life (21 days), history window (30 days), update interval (5 min),
 hold after the arrival time (30 min), maximum sensor age (360 min), outdoor temperature
@@ -217,16 +217,37 @@ the model status and the maturity: it never pre-heats):
 | Entity | Content |
 |---|---|
 | `sensor.<zone>_model_status` | **the one entity automations should gate on**: `learning` (no parameters yet; the preheat uses the emitter prior), `provisional` (parameters, but fewer than 5 heat-ups or predictions not yet better than "stays the same"), `ready`, `stale` (no usable data for 7 days), `unreliable` (the plausibility check failed), `no_temperature`, `no_outdoor`, `window_open`. Gate your own automations on `ready` or `provisional`. Attributes `reasons` (e.g. `no_heating_contrast`, `neighbor_lost`, `input_missing`, `heat_signal_never_on`), `missing_inputs`, `preheat_reason` (the `reason` of the preheat sensors), `heat_signal_never_on`, `maturity` |
-| `sensor.<zone>_preheat_minutes` | minutes of heating needed to reach the target (central estimate, corrected on real heat-ups); unknown while learning, when unreachable or without outdoor data (attribute `reason`, e.g. `unreachable`, `no_outdoor`). Attributes `minutes_p50`, `minutes_p80`, `minutes_p90` (calibrated quantiles), `scenario` (house scenario used), `minutes_alone` / `minutes_together` (empty until the house scenarios are learnt), `confidence` (`high` = ready, `medium` = provisional, `low` otherwise), `capped`, `minutes_full_power`, `band_correction_minutes` |
+| `sensor.<zone>_preheat_minutes` | minutes of heating needed to reach the target (central estimate, corrected on real heat-ups); unknown while learning, when unreachable or without outdoor data (attribute `reason`, e.g. `unreachable`, `no_outdoor`). Attributes `minutes_p50`, `minutes_p80`, `minutes_p90` (calibrated quantiles), `scenario` (the house scenario actually simulated: `together`, `alone`, or `frozen` while the zone has no validated model of the rest of the house; see [House scenario](#house-scenario)), `minutes_alone` / `minutes_together` (the heat-up under each scenario; empty without that model), `minutes_p80` / `minutes_p90` are never below `minutes_together`, `confidence` (`high` = ready, `medium` = provisional, `low` otherwise), `capped`, `minutes_full_power`, `band_correction_minutes` |
 | `sensor.<zone>_hold_cost` | K/h the zone loses at the target at the current outdoor temperature (what heating must supply to hold it); attribute `duty_percent` = share of full heating power |
 | `sensor.<zone>_max_reachable_temperature` | highest temperature reachable at the outdoor temperature averaged over the preheat window, capped at the climate's `max_temp` (30 °C when unknown); unknown while the model is unreliable (attribute `reliable`); the uncapped model value is in the `details` attribute of the preheat sensor as `t_infinity_c` |
 | `sensor.<zone>_model_maturity` | 0–100 %; attributes `rmse_c`, `baseline_rmse_c` (held-out, 3 h ahead: model and "stays the same" baseline), `duration_mae_minutes` (held-out heat-ups), `p80_coverage` (share of logged heat-ups done within the cautious value), `heating_hours`, `cooling_hours`; `rmse_4h_c` / `baseline_rmse_4h_c` / `episode_bias_minutes` are kept for compatibility and are empty with the v1 model |
 | `sensor.<zone>_preheat_start` | latest time to start heating to be at the target on arrival (only with an arrival sensor). The room keeps cooling until then, so it is computed from the temperature the room will have at the start time, not the current one. When the target is unreachable it aims at 0.5 K below the max reachable temperature instead |
 | `binary_sensor.<zone>_preheat_now` | on when it is time to start heating (only with an arrival sensor). It latches: once on it stays on until the arrival, also if the room reaches the target early or the arrival sensor is unknown for one or two updates. It is released when the arrival moves more than 30 min later than the arrival it latched on (attribute `arrival_at_latch`), when the arrival stays unavailable for more than two updates before its time (someone came home), or `arrival_hold_minutes` (option, default 30) after an arrival time that passed without anybody arriving. The latch survives a restart. Attributes: `arrival`, `preheat_start`, `arrival_at_latch`, `hold_until`, `lead_minutes` |
-| `sensor.<zone>_arrival_temperature` | temperature expected at the arrival without preheating, not below the setback setpoint (only with an arrival sensor; unknown while the model is unreliable) |
+| `sensor.<zone>_arrival_temperature` | temperature expected at the arrival without preheating, not below the setback setpoint (only with an arrival sensor; unknown while the model is unreliable). Attributes `low_c` / `high_c` (the band the arrival temperature falls in 8 times out of 10; it widens with the time to the arrival), `with_preheat_c` (the temperature at the arrival when the preheat starts at preheat start: the target when it is reached in time, lower when the target is unreachable or the start is limited by the longest preheat; empty for an unheated zone), `low_confidence` (true when the arrival is more than 24 h ahead: the part of the prediction with the least evidence) |
 | `sensor.<zone>_time_constant`, `_heating_rate`, `_dead_time` | diagnostic: learnt parameters; **unknown while the model is unreliable** (attribute `reliable`, the raw value in `raw_value`). With neighbouring rooms the time constant is the total one (1/(b_o + k_n)) and has the attributes `neighbor_weight`, `outdoor_time_constant_hours` and `neighbor_time_constant_hours`; the time constant and the dead time also show `emitter_lag_minutes` |
 | `sensor.<zone>_outdoor_used` | diagnostic, disabled by default: the outdoor temperature the model uses now; attributes `sensor_c`, `weather_c`, `outdoor_mode`, `offset_k` and `sun_excess_k` (the last two empty until the outdoor calibration arrives) |
 | `binary_sensor.<zone>_window_suspected` | diagnostic, disabled by default: on when the last fit suspected an open window in the newest hour (a fall the heat balance does not explain); unknown before the first fit |
+
+### House scenario
+
+Zones find each other: a zone whose room sensor is one of this zone's neighbouring room
+sensors is a *sibling*. Heatcast then learns a small model of the rest of the house (the
+neighbours warm up when the siblings heat) from the siblings' own heating signal, and
+uses it only where, on this zone's past data, it predicts better than holding the
+neighbours at their current temperature, separately for 3, 6, 12 and 24 hours ahead.
+The option *house scenario* says what the siblings do during a preheat:
+
+- `together`: the siblings pre-heat with this zone (at their recent share of heating);
+- `alone`: only this zone heats;
+- `auto` (default): `together` when a heated sibling uses the same arrival sensor, else
+  `alone`. An unheated sibling never counts.
+
+`sensor.<zone>_preheat_minutes` reports in `scenario` the scenario actually simulated.
+It is `frozen` (neighbours held at their current temperature, as in earlier releases)
+while the zone has no such model or the heat-up is longer than the hours it was
+validated for, so its value changes once the model is learnt. With `frozen` every
+value is the same as without siblings. A sibling that is not loaded yet (zones start in
+any order) keeps the last signal; the model is refitted when it is back.
 
 When the target is unreachable, `sensor.<zone>_preheat_minutes` stays unknown with reason
 `unreachable`, while preheat start and preheat now still work as described above.
