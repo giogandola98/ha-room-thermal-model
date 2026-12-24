@@ -682,7 +682,7 @@ async def test_the_upgrade_fits_once_after_the_history_merge(
     """Phase 4 review M6 (Task 8.1): the first refresh of an upgraded zone does not fit
     the stored data while the history merge is pending; the merge fits once its data is
     in (before: two full fits in a row, seconds of model lock on a Pi)."""
-    from custom_components.room_thermal_model.rtm_core.model import ZoneModel
+    from custom_components.heatcast.rtm_core.model import ZoneModel
 
     calls: list[float] = []
     real = ZoneModel.fit
