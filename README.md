@@ -385,8 +385,11 @@ main window's facade when its direction is set. The fine record keeps the cloud
 coverage, so the index is always computed from the raw data and a new window direction
 applies to all of it. The term `s·I_sun` (`s ≥ 0`) is offered to the model selection
 like the other optional terms and kept only when it lowers the cross-validated forecast
-error by 3 %; when kept, predictions use the forecast's cloud coverage along the way.
-When rejected it is tried again once a day, and nothing else changes. It is not yet
+error by 3 %; when kept, predictions use the forecast's cloud coverage along the way
+(once most of the recency-weighted archive carries cloud coverage; before that, e.g.
+right after the upgrade, `s` was fitted mostly on the clear-sky index and predictions
+use clear sky too). The term is decided once a day: rejected, it is not tried in
+between and nothing else changes; selected, it is kept in between. It is not yet
 validated on real data (built in December).
 
 **Data.** Two tiers, both kept in the zone's store:
@@ -483,7 +486,9 @@ selection follows Bacher & Madsen (2011).
 - **Sun and windows.** The solar term uses a clear-sky model and the weather entity's
   cloud coverage, not a measured irradiance: shading by buildings, trees or blinds is
   not known, and a zone without `cloud_coverage` history learns on the clear-sky index
-  (it then also predicts with clear sky). The main window direction is a single facade;
+  (it then also predicts with clear sky). When the forecast has no cloud coverage and
+  the weather entity reported none in the last outdoor gap, predictions use clear sky,
+  which overstates the sun on a cloudy day. The main window direction is a single facade;
   a corner room with two is best left unset. Open windows are detected from the
   temperature drop only.
 - The heating effort from `hvac_action` is on/off; a real valve-opening sensor gives more

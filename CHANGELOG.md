@@ -41,11 +41,15 @@ before 0.6.0 are described on the
   factor from the weather entity's `cloud_coverage`, × the facade share when the main
   window direction is set) is offered to model selection as the term `solar` and kept
   only when it lowers the cross-validated 3-hour forecast error by 3 %. When kept, the
-  pre-heat, coast and preheat start use the forecast's cloud coverage. A rejected term
-  is tried again once a day, so it costs almost nothing per refit. On a synthetic sunny
-  room the 6-hour daytime forecast error falls by ~85–90 %.
+  pre-heat, coast and preheat start use the forecast's cloud coverage, once most of the
+  (recency-weighted) archive carries cloud coverage: until then `s` was fitted mostly
+  on the clear-sky index, and predictions stay clear-sky too. The term is decided once a
+  day (the decision survives restarts): between two checks a rejected term is not tried
+  and a selected one is kept without re-scoring the set without it, so an hourly refit
+  costs about the same as before. On a synthetic sunny room the 6-hour daytime forecast
+  error falls by ~85–90 %.
 - The main window direction (already asked in the surroundings step) is now used, and
-  is also an option.
+  is also an option. Changing it keeps the data and refits the parameters.
 - The fine record and the hourly archive keep the weather entity's cloud coverage
   (new columns, written only when there is a value). A new zone also takes it from the
   recorder history of the weather entity; existing zones collect it from now on (no
@@ -89,7 +93,9 @@ before 0.6.0 are described on the
   house model on, `max_reachable_temperature` is the steady state of the coupled house
   under the scenario.
 - Zones whose `solar` term is not selected publish the same values as before; the fit
-  diagnostics list the term's gain under `selection`. Where it is selected, the
+  diagnostics list the term's gain under `selection`, and with a home location `solar`
+  no longer appears in `dropped_inputs` (the sun index is always available: it is
+  offered, not dropped). Where it is selected, the
   parameters (`c` most), heat-up minutes and coasts change by day.
 - A downgrade to 0.6.0b0 drops the cloud columns at its next save (it ignores them, and
   the `solar` term) and fits as before.
