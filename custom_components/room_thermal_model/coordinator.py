@@ -71,7 +71,6 @@ from .const import (
     CONF_TARGET_MODE,
     CONF_TARGET_TEMPERATURE,
     CONF_UPDATE_INTERVAL_MINUTES,
-    CONF_WINDOW_DIRECTION,
     CONF_ZONE_NAME,
     DEFAULT_ARCHIVE_DAYS,
     DEFAULT_ARRIVAL_HOLD_MINUTES,
@@ -113,8 +112,6 @@ from .const import (
     TARGET_MODE_CLIMATE,
     TARGET_MODE_CLIMATE_PRESET,
     TARGET_MODE_ENTITY,
-    WINDOW_DIRECTION_NONE,
-    WINDOW_DIRECTIONS,
 )
 from .forecast import WeatherForecast
 from .history import (
@@ -345,11 +342,6 @@ def _parse_dt(value: Any) -> datetime | None:
     return dt_util.parse_datetime(value) if isinstance(value, str) and value else None
 
 
-def _window_direction(value: Any) -> str | None:
-    """The main window direction of the entry data for the model (None: not set)."""
-    return value if value in WINDOW_DIRECTIONS and value != WINDOW_DIRECTION_NONE else None
-
-
 def _float_or_none(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -424,7 +416,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             emitter_type=self.inputs.emitter_type,
             archive_days=float(options.get(CONF_ARCHIVE_DAYS) or DEFAULT_ARCHIVE_DAYS),
             outdoor_mode=self.inputs.outdoor_mode,
-            window_direction=_window_direction(entry.data.get(CONF_WINDOW_DIRECTION)),
+            window_direction=self.inputs.window_direction,
         )
         self.model: ThermalModel = create_model(self.model_config)
         self._set_site()

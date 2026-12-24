@@ -94,6 +94,7 @@ from .const import (
     CONF_ROOM_SENSOR,
     CONF_SOURCE_POWER,
     CONF_WEATHER,
+    CONF_WINDOW_DIRECTION,
     CONF_WINDOW_SENSORS,
     COOLING_ACTIONS,
     DEFAULT_EMITTER_TYPE,
@@ -104,6 +105,8 @@ from .const import (
     HEATING_ACTIONS,
     NON_HEATING_ACTIONS,
     OUTDOOR_MODES,
+    WINDOW_DIRECTION_NONE,
+    WINDOW_DIRECTIONS,
 )
 from .rtm_core.base import Sample
 from .rtm_core.features import neighbor_mean
@@ -210,6 +213,11 @@ def _age_limit(entity_id: str, max_age: timedelta, gaps: GapTracker | None) -> t
     return max_age if gaps is None else gaps.max_age(entity_id, max_age)
 
 
+def _direction(value: Any) -> str | None:
+    """A main window direction of the entry data (None: unset or not one of them)."""
+    return value if value in WINDOW_DIRECTIONS and value != WINDOW_DIRECTION_NONE else None
+
+
 @dataclass(frozen=True, slots=True)
 class ZoneInputs:
     """Entity ids of one zone (from the config entry data).
@@ -230,6 +238,7 @@ class ZoneInputs:
     unheated: bool = False  # room without its own heat source (u ≡ 0)
     emitter_type: str = DEFAULT_EMITTER_TYPE
     window_sensors: tuple[str, ...] = ()  # stored for the window detection (Task 7.x)
+    window_direction: str | None = None  # main window direction (solar proxy), None = unset
 
     @classmethod
     def from_data(cls, data: Any) -> ZoneInputs:
@@ -254,6 +263,7 @@ class ZoneInputs:
             unheated=unheated,
             emitter_type=emitter,
             window_sensors=_entity_tuple(data.get(CONF_WINDOW_SENSORS)),
+            window_direction=_direction(data.get(CONF_WINDOW_DIRECTION)),
         )
 
     @property
@@ -281,10 +291,12 @@ class ZoneInputs:
 
     @property
     def signature(self) -> list[str]:
-        """What the learnt data depends on: the sample entities and the outdoor mode.
+        """What the learnt data depends on: the sample entities, the outdoor mode, the
+        emitter type and the main window direction (the solar proxy's facade: ``s`` was
+        fitted on it).
 
-        The default outdoor mode adds nothing, so the signature of a zone set up before
-        the option existed does not change.
+        Defaults add nothing, so the signature of a zone set up before an option existed
+        (or that leaves it unset) does not change.
         """
         extra = (
             []
@@ -295,6 +307,8 @@ class ZoneInputs:
             # another emitter type has another lag grid and prior: the data stay, the
             # parameters are refitted
             extra.append(f"@emitter={self.emitter_type}")
+        if self.window_direction is not None:
+            extra.append(f"@window={self.window_direction}")
         return sorted(self.sample_entities) + extra
 
     @property

@@ -18,11 +18,12 @@ from custom_components.room_thermal_model.const import (
     CONF_TARGET_TEMPERATURE,
     CONF_UPDATE_INTERVAL_MINUTES,
     CONF_WINDOW_DIRECTION,
+    DOMAIN,
 )
 from custom_components.room_thermal_model.forecast import parse_forecast
 from custom_components.room_thermal_model.history import reduce_states
 from custom_components.room_thermal_model.inputs import ZoneInputs, build_sample
-from custom_components.room_thermal_model.rtm_core.base import ForecastPoint
+from custom_components.room_thermal_model.rtm_core.base import ForecastPoint, Sample
 
 from .conftest import (
     CLIMATE,
@@ -146,3 +147,54 @@ async def test_options_change_the_window_direction(hass: HomeAssistant) -> None:
     await hass.async_block_till_done(wait_background_tasks=True)
     assert CONF_WINDOW_DIRECTION not in entry.data
     assert entry.runtime_data.model_config.window_direction is None
+
+
+# -- fix round 1 ---------------------------------------------------------------------------
+def test_signature_changes_only_with_a_window_direction() -> None:
+    """I1: a zone without a direction keeps the exact old signature (owner parity); a set
+    direction is part of what the parameters depend on."""
+    plain = ZoneInputs.from_data({"climate_entity": CLIMATE, "weather_entity": WEATHER})
+    none = ZoneInputs.from_data(
+        {"climate_entity": CLIMATE, "weather_entity": WEATHER, CONF_WINDOW_DIRECTION: "none"}
+    )
+    south = ZoneInputs.from_data(
+        {"climate_entity": CLIMATE, "weather_entity": WEATHER, CONF_WINDOW_DIRECTION: "s"}
+    )
+    bad = ZoneInputs.from_data(
+        {"climate_entity": CLIMATE, "weather_entity": WEATHER, CONF_WINDOW_DIRECTION: "up"}
+    )
+    assert plain.signature == sorted([CLIMATE, WEATHER])
+    assert none.signature == plain.signature == bad.signature
+    assert south.window_direction == "s" and none.window_direction is None
+    assert south.signature == [*sorted([CLIMATE, WEATHER]), "@window=s"]
+
+
+async def test_a_window_direction_change_refits_the_parameters(
+    hass: HomeAssistant, fake_model: None, hass_storage: dict[str, Any], no_history: Any
+) -> None:
+    """I1: the UI promises a refit; a stored model learnt without the direction has its
+    parameters reset (the data stay)."""
+    set_inputs(hass, full=True)
+    entry = make_entry(hass, full=True)
+    stored = ZoneInputs.from_data(dict(entry.data)).signature
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_DIRECTION: "e"})
+    key = f"{DOMAIN}.{entry.entry_id}"
+    hass_storage[key] = {
+        "version": 2,
+        "minor_version": 1,
+        "key": key,
+        "data": {
+            "schema": 2,
+            "model": {"fake": True, "fitted": True},
+            "last_fit": None,
+            "bootstrapped": True,
+            "inputs": stored,
+            "history_merged": 3,
+        },
+    }
+    no_history.return_value = [Sample(T0, 20.0, 5.0, 0.0)]
+    await setup_entry(hass, entry)
+    model = entry.runtime_data.model
+    assert model.parameter_resets == 1
+    assert model.history_calls == [False]  # data kept, the history merged over it
+    assert entry.runtime_data.inputs.signature[-1] == "@window=e"
