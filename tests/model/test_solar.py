@@ -193,14 +193,14 @@ def _solar_spec(seed: int, gain: float) -> syn.RoomSpec:
 
 
 @cache
-def _run(seed: int, gain: float) -> syn.SyntheticRun:
-    return syn.generate(
-        _solar_spec(seed, gain), FIT_DAYS + TEST_DAYS, sample_minutes=5, windows=False
-    )
+def _run(seed: int, gain: float, days: int = FIT_DAYS + TEST_DAYS) -> syn.SyntheticRun:
+    return syn.generate(_solar_spec(seed, gain), days, sample_minutes=5, windows=False)
 
 
-def _model(run: syn.SyntheticRun, site: bool, direction: str | None = None) -> ZoneModel:
-    cut = run.start + timedelta(days=FIT_DAYS)
+def _model(
+    run: syn.SyntheticRun, site: bool, direction: str | None = None, fit_days: int = FIT_DAYS
+) -> ZoneModel:
+    cut = run.start + timedelta(days=fit_days)
     m = ZoneModel(ModelConfig(window_direction=direction))
     if site:
         m.set_site(*syn.SUN_SITE)
@@ -209,8 +209,8 @@ def _model(run: syn.SyntheticRun, site: bool, direction: str | None = None) -> Z
     return m
 
 
-def _test_ring(run: syn.SyntheticRun) -> FineRing:
-    cut = run.start + timedelta(days=FIT_DAYS)
+def _test_ring(run: syn.SyntheticRun, fit_days: int = FIT_DAYS) -> FineRing:
+    cut = run.start + timedelta(days=fit_days)
     cfg = ModelConfig()
     return resample(
         [s for s in run.samples if s.ts >= cut],
@@ -299,6 +299,28 @@ def test_solar_is_selected_and_beats_no_solar_on_held_out_days(seed):
     r1, r0 = _daytime_rmse(with_sun, ring), _daytime_rmse(without, ring)
     print(f"\nseed {seed}: 6-h daytime RMSE {r1:.3f} vs {r0:.3f} without solar")
     assert r1 <= 0.85 * r0
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize("gain", [3.0, 4.0])
+def test_under_strong_sun_the_lag_is_searched_with_the_solar_term(seed, gain):
+    """Phase 7 review I1 (Task 8.1): the lag searched with the base terms only can be a
+    wrong one when the sun heats strongly (seed 3, gain 3: (60, 0) for the true (0, 20)),
+    and ``solar`` is then rejected at that lag. The daily solar check searches the lag
+    again with the term and keeps it when it wins on held-out data."""
+    run = _run(seed, gain)
+    m = _model(run, True)
+    p = m.zone_params()
+    spec = _solar_spec(seed, gain)
+    truth = spec.dead_time_minutes + spec.emitter_tau_minutes
+    ratio = (p.tau_h_min + p.d_min) / truth
+    print(f"\nseed {seed} gain {gain}: lag ({p.tau_h_min}, {p.d_min}), terms {p.terms}")
+    assert "solar" in p.terms, m.last_fit_summary()["selection"]
+    assert 0.6 <= ratio <= 1.6
+    # the next hourly refit keeps the lag and the term (no flip between daily checks)
+    m.fit(run.start + timedelta(days=FIT_DAYS, hours=1))
+    q = m.zone_params()
+    assert (q.tau_h_min, q.d_min) == (p.tau_h_min, p.d_min) and "solar" in q.terms
 
 
 @pytest.mark.parametrize("seed", [1, 2])
