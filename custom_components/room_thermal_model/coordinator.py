@@ -17,6 +17,7 @@ Concurrency rules:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -167,6 +168,15 @@ HEAT_CHECK_RUN, HEAT_CHECK_HOLD, HEAT_CHECK_SKIP = "run", "hold", "skip"
 # the house signal could not be built (a heated sibling not loaded, no common hour): the
 # model's signal is left as it is (never set: unset, the companion node is not fitted)
 KEEP_SIGNAL = object()
+_GATHER = object()  # _async_fit_if_due: gather the house signal itself
+
+
+def signal_hash(signal: np.ndarray | None) -> str | None:
+    """A digest of a house signal (``None``: unset), to tell an unchanged one."""
+    if signal is None:
+        return None
+    arr = np.ascontiguousarray(signal, dtype=float)
+    return hashlib.sha1(repr(arr.shape).encode() + arr.tobytes()).hexdigest()
 
 
 def combine_house_signal(parts: list[np.ndarray]) -> np.ndarray | None:
@@ -435,6 +445,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._sibling_fit_unsub: CALLBACK_TYPE | None = None
         self._sibling_missing_since: datetime | None = None
         self._sibling_missing_logged = False
+        self._signal_hash: str | None = None  # of the house signal last set in the model
 
     # ------------------------------------------------------------------ helpers
 
@@ -585,8 +596,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         # contract: set at setup, then before every fit)
         signal = await self._async_house_signal()
         if signal is not KEEP_SIGNAL:
-            async with self._lock:
-                self.model.set_house_signal(signal)  # type: ignore[attr-defined]
+            await self._async_model_job(self._set_signal, signal)
         self._async_subscribe()
         # a bootstrap or a history merge reads the offsets itself first: only one read
         retrain_scheduled = not self.bootstrapped or self.history_merged < HISTORY_MERGE_VERSION
@@ -1023,9 +1033,24 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if option in ("together", "alone"):
             return option
         for sibling in async_get_registry(self.hass).siblings_of(self):
-            if not sibling.inputs.unheated and same_arrival(self, sibling):
+            if (
+                not sibling.inputs.unheated
+                and not sibling.heating_switched_off()
+                and same_arrival(self, sibling)
+            ):
                 return "together"
         return "alone"
+
+    def heating_switched_off(self) -> bool:
+        """The user switched this zone's heating off (its climate ``off`` and not an
+        automatic stop, :meth:`_heat_check_mode`): it pre-heats with nobody (Phase 6
+        review I1)."""
+        state = self._climate_state()
+        return (
+            state is not None
+            and state.state == "off"
+            and self._heat_check_mode(state) == HEAT_CHECK_SKIP
+        )
 
     def _siblings_not_loaded(self) -> list[str]:
         """Titles of the configured, enabled, heated zones whose room sensor is one of
@@ -1053,7 +1078,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if self._unloading:
             return
         self.config_entry.async_create_background_task(
-            self.hass, self.async_refresh(), f"{DOMAIN}_sibling_refresh"
+            self.hass, self.async_request_refresh(), f"{DOMAIN}_sibling_refresh"
         )
         if self._sibling_fit_unsub is not None:
             self._sibling_fit_unsub()
@@ -1069,11 +1094,16 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._sibling_fit_unsub = async_call_later(self.hass, SIBLING_FIT_DELAY_S, _fire)
 
     async def _async_sibling_fit(self) -> None:
-        """The refit after a sibling registered (after a running bootstrap or merge)."""
+        """The refit after a sibling registered (after a running bootstrap or merge),
+        only when the re-gathered house signal differs from the one the model has
+        (Phase 6 review M5)."""
         async with self._retrain_lock:
             if self._unloading:
                 return
-            fitted = await self._async_fit_if_due(dt_util.utcnow(), force=True)
+            signal = await self._async_house_signal()
+            if signal is KEEP_SIGNAL or signal_hash(signal) == self._signal_hash:
+                return
+            fitted = await self._async_fit_if_due(dt_util.utcnow(), force=True, signal=signal)
             if fitted:
                 await self._async_snapshot(force=True)
         if fitted and not self._unloading:
@@ -1144,10 +1174,23 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             parts.append(hours)
         if not parts:
             return np.empty((0, 2))
-        signal = combine_house_signal(parts)
+        signal = await self.hass.async_add_executor_job(combine_house_signal, parts)
         return KEEP_SIGNAL if signal is None else signal
 
-    async def _async_fit_if_due(self, now: datetime, force: bool = False) -> bool:
+    def _set_signal(self, signal: np.ndarray) -> None:
+        """Set the house signal in the model (executor, under the lock) and its hash."""
+        self.model.set_house_signal(signal)  # type: ignore[attr-defined]
+        self._signal_hash = signal_hash(signal)
+
+    def _fit_with_signal(self, now: datetime, signal: Any) -> Any:
+        """One executor job: set the house signal (unless ``KEEP_SIGNAL``), then fit."""
+        if signal is not KEEP_SIGNAL:
+            self._set_signal(signal)
+        return self.model.fit(now)
+
+    async def _async_fit_if_due(
+        self, now: datetime, force: bool = False, signal: Any = _GATHER
+    ) -> bool:
         """Refit in the executor when due. Returns True when a fit succeeded.
 
         The house signal is gathered first, with no lock of this zone held (the
@@ -1156,14 +1199,13 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             async with self._lock:
                 if not self.model.fit_due(now):
                     return False
-        signal = await self._async_house_signal()
+        if signal is _GATHER:
+            signal = await self._async_house_signal()
         async with self._lock:
             if not force and not self.model.fit_due(now):
                 return False
-            if signal is not KEEP_SIGNAL:
-                self.model.set_house_signal(signal)  # type: ignore[attr-defined]
             try:
-                summary = await self._async_locked_job(self.model.fit, now)
+                summary = await self._async_locked_job(self._fit_with_signal, now, signal)
             except MODEL_ERRORS:
                 _LOGGER.warning("Fit of %s failed", self.zone_name, exc_info=True)
                 return False

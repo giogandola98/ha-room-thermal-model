@@ -92,10 +92,13 @@ def _zone(
     return entry
 
 
-async def _history(hass: HomeAssistant, no_history: Any) -> None:
+async def _history(hass: HomeAssistant, no_history: Any, coupled: bool = False) -> None:
+    """10 days of a synthetic radiator room; ``coupled``: with neighbours (the fit has
+    a neighbour term, so the zone can keep a companion node)."""
+    spec = radiator_room(k_n=0.08, neighbor_c=18.0) if coupled else radiator_room()
     run = await hass.async_add_executor_job(
         lambda: generate(
-            radiator_room(), days=10, start=dt_util.utcnow() - timedelta(days=10), sample_minutes=5
+            spec, days=10, start=dt_util.utcnow() - timedelta(days=10), sample_minutes=5
         )
     )
     no_history.return_value = run.samples
@@ -112,10 +115,11 @@ async def _pair(
     no_history: Any,
     arrival_b: str = ETA_1,
     hours: float = 6.0,
+    coupled: bool = False,
     **options: Any,
 ) -> tuple[MockConfigEntry, MockConfigEntry]:
     """Zones a and b, siblings of each other; a uses ETA_1, b ``arrival_b``."""
-    await _history(hass, no_history)
+    await _history(hass, no_history, coupled)
     _arrival(hass, ETA_1, hours)
     _arrival(hass, ETA_2, hours)
     a = _zone(hass, "a", ("b",), ETA_1, **options)
@@ -503,9 +507,11 @@ class _Fits:
 
 async def _persist_nodes(hass: HomeAssistant, no_history: Any) -> tuple[Any, Any]:
     """a and b with an enabled node each, last fitted 2 h ago, unloaded (stored)."""
-    a, b = await _pair(hass, no_history)
+    a, b = await _pair(hass, no_history, coupled=True)
     for entry in (a, b):
         model = entry.runtime_data.model
+        p = model.zone_params()
+        assert p is not None and p.reliable and "neighbor" in p.terms  # can keep a node
         model.house = NODE
         model._last_fit_ts = dt_util.utcnow().timestamp() - 7200.0
         model._data_end_at_fit = None
@@ -514,6 +520,11 @@ async def _persist_nodes(hass: HomeAssistant, no_history: Any) -> tuple[Any, Any
         assert await hass.config_entries.async_unload(entry.entry_id)
     no_history.return_value = []
     return a, b
+
+
+def _kept(house: HouseParams | None) -> bool:
+    """The persisted node, kept (its clock started: an injected node had no fit time)."""
+    return house is not None and house._replace(fit_ts=None) == NODE and house.fit_ts is not None
 
 
 async def _fire_sibling_fits(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
@@ -536,7 +547,7 @@ async def test_a_restart_keeps_the_node_until_the_sibling_is_back(
     assert await hass.config_entries.async_setup(a.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert fits.of(a) == [None]  # the first fit, before the sibling
-    assert a.runtime_data.model.house == NODE
+    assert _kept(a.runtime_data.model.house)
     restore()
     assert await hass.config_entries.async_reload(b.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -560,7 +571,7 @@ async def test_zones_set_up_together_keep_their_nodes_and_refit_once_with_a_sign
     assert all(ok)
     await hass.async_block_till_done(wait_background_tasks=True)
     for entry in (a, b):
-        assert entry.runtime_data.model.house == NODE
+        assert _kept(entry.runtime_data.model.house)
     before = {e.entry_id: len(fits.of(e)) for e in (a, b)}
     await _fire_sibling_fits(hass, freezer)
     for entry in (a, b):
@@ -579,11 +590,69 @@ async def test_many_registrations_give_one_fit(
     await hass.async_block_till_done(wait_background_tasks=True)
     fits = _Fits(monkeypatch)
     registry = async_get_registry(hass)
+    a.runtime_data.model._house_signal = None  # so that the re-gathered one is new
+    a.runtime_data._signal_hash = None
     for _ in range(3):  # b re-registers three times in a row
         registry.unregister(b.entry_id)
         registry.register(b.runtime_data)
     await _fire_sibling_fits(hass, freezer)
     assert len(fits.of(a)) == 1
+
+
+async def test_an_unchanged_signal_skips_the_registration_fit(
+    hass: HomeAssistant,
+    no_history: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Phase 6 review M5: the refit after a registration only when the re-gathered
+    house signal differs from the one the model has (a hash)."""
+    a, b = await _pair(hass, no_history)
+    await _fire_sibling_fits(hass, freezer)  # the registrations at setup
+    fits = _Fits(monkeypatch)
+    registry = async_get_registry(hass)
+    registry.unregister(b.entry_id)
+    registry.register(b.runtime_data)
+    await _fire_sibling_fits(hass, freezer)
+    assert fits.of(a) == []
+
+
+async def test_a_sibling_with_its_heating_switched_off_is_not_together(
+    hass: HomeAssistant, no_history: Any
+) -> None:
+    """Phase 6 review I1: a sibling whose HVAC mode is off does not pre-heat with this
+    zone: `auto` is `alone` while no other heated sibling shares the arrival."""
+    a, _ = await _pair(hass, no_history)
+    _with_node(a)
+    hass.states.async_set("climate.b", "off", climate_attrs(current=17.0))
+    await hass.async_block_till_done()
+    await _refresh(hass, a)
+    assert _attrs(hass, "a", "preheat_minutes")["scenario"] == "alone"
+    hass.states.async_set("climate.b", "heat", climate_attrs(current=17.0))
+    await hass.async_block_till_done()
+    await _refresh(hass, a)
+    assert _attrs(hass, "a", "preheat_minutes")["scenario"] == "together"
+
+
+async def test_the_signal_is_combined_in_the_executor(
+    hass: HomeAssistant, no_history: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 6 review M3: the siblings' hours are combined off the event loop."""
+    import threading
+
+    from custom_components.room_thermal_model import coordinator as coord
+
+    a, _ = await _pair(hass, no_history)
+    threads: list[str] = []
+    real = coord.combine_house_signal
+
+    def spy(parts: Any) -> Any:
+        threads.append(threading.current_thread().name)
+        return real(parts)
+
+    monkeypatch.setattr(coord, "combine_house_signal", spy)
+    await a.runtime_data._async_fit_if_due(dt_util.utcnow(), force=True)
+    assert threads and all(t != threading.main_thread().name for t in threads)
 
 
 async def test_auto_becomes_together_when_the_sibling_registers(
