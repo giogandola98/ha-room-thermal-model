@@ -203,6 +203,7 @@ def _house_to_dict(h: HouseParams | None) -> dict[str, Any] | None:
         "enabled": bool(h.enabled),
         "horizons_ok": [int(x) for x in h.horizons_ok],
         "alone_rate": [[int(hz), float(r)] for hz, r in h.alone_rate],
+        "duty": None if h.duty is None else float(h.duty),
     }
 
 
@@ -221,7 +222,13 @@ def _house_from_dict(d: Any) -> HouseParams | None:
             for hz, r in d.get("alone_rate", ())
             if int(hz) in ok and math.isfinite(float(r))
         )
-        return HouseParams(*vals, bool(d.get("enabled", False)), ok, rate)
+        duty = d.get("duty")
+        duty = (
+            float(min(1.0, max(0.0, duty)))
+            if isinstance(duty, (int, float)) and math.isfinite(duty)
+            else None
+        )
+        return HouseParams(*vals, bool(d.get("enabled", False)), ok, rate, duty)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -410,7 +417,7 @@ class ZoneModel(ThermalModel):
         0..1)``: the siblings' *actual* hourly heat, their archive ``q_mean`` as it is
         (Task 6.3 passes it unscaled: the duty ``together`` uses is derived here, see
         :meth:`sibling_duty`; the signal is not persisted, so it is set again after a
-        restart, until then ``together`` uses duty 1). An
+        restart; until then ``together`` uses the duty fitted with the node). An
         empty array (0 rows): there is no heated sibling, ``q_h = 0``. ``None`` (the
         default, never set): unknown, the companion node is not fitted (it stays off).
         An hour missing from a non-empty signal is unknown. Used by the next fits; not
@@ -1171,6 +1178,8 @@ class ZoneModel(ThermalModel):
         win = house_windows(data)
         house = fit_house(win)
         house, scores = validate_house(p, data, win, house)
+        # the siblings' duty at the end of the data, kept with the node (review round 3)
+        house = house._replace(duty=self._signal_duty(ring.end_ts))
         return house, {**scores, "windows": int(len(win.y))}
 
     def _sun(self, ring: FineRing) -> np.ndarray | None:
@@ -1594,21 +1603,36 @@ class ZoneModel(ThermalModel):
         latest = self._last_sample_ts
         ref = ts_of(now) if now is not None else latest
         duty = self.sibling_duty(ref)
+        duty = 1.0 if duty is None else duty  # (unknown: preheat floors at frozen)
         if now is not None and (latest is None or ts_of(now) - latest > STATE_MAX_AGE_S):
             return Inputs(out_fn, self._current_neighbor(), None, 0.0, floor_c, None, duty)
         u = self._effort_now()
         q0, h = self._transit(p, u, len(u))
         return Inputs(out_fn, self._current_neighbor(), None, q0, floor_c, h or None, duty)
 
-    def sibling_duty(self, now_ts: float | None) -> float:
+    def sibling_duty(self, now_ts: float | None) -> float | None:
+        """The siblings' duty while heating at ``now_ts``: the live one from the house
+        signal when it is set (:meth:`_signal_duty`), else the one fitted with the node
+        (``HouseParams.duty``, review round 3: after a restart), else ``None`` (unknown:
+        ``together`` is then floored at frozen)."""
+        live = self._signal_duty(now_ts)
+        if live is not None:
+            return live
+        h = self.house
+        return None if h is None else h.duty
+
+    def _signal_duty(self, now_ts: float | None) -> float | None:
         """The siblings' recent duty while heating (review round 2): the mean of the house
         signal over its heating hours (``q_h`` at least ``DUTY_HEATING_REL`` of the
         window's 95th percentile and above ``DUTY_Q_MIN``) of the ``DUTY_WINDOW_S``
-        before ``now_ts``, clipped to [0, 1]; 1 without such hours (no signal, an empty
-        one, nothing recent). ``together`` simulates the siblings at ``q·duty``: the
-        caller passes the siblings' hourly ``q`` itself, the duty is derived here."""
+        before ``now_ts``, clipped to [0, 1]; 1 without such hours in a set signal (an
+        empty one, nothing recent: no heated sibling seen heating); ``None`` without a
+        signal. ``together`` simulates the siblings at ``q·duty``: the caller passes the
+        siblings' hourly ``q`` itself, the duty is derived here."""
         sig = self._house_signal
-        if sig is None or not len(sig) or now_ts is None:
+        if sig is None or now_ts is None:
+            return None
+        if not len(sig):
             return 1.0
         sel = (sig[:, 0] < now_ts) & (sig[:, 0] >= now_ts - DUTY_WINDOW_S)
         q = sig[sel, 1]
@@ -1628,6 +1652,7 @@ class ZoneModel(ThermalModel):
         max_c: float | None,
         scenario: Scenario = "frozen",
         minutes: float | None = None,
+        duty: float = 1.0,
     ) -> float | None:
         """Steady state at full heat with the outdoor ``out_c``: with the neighbours now
         (``scenario`` ``"frozen"``, or without an enabled companion node), else with the
@@ -1652,8 +1677,7 @@ class ZoneModel(ThermalModel):
             # 0 = M·x + g with x = (T, T_nb): the coupled steady state
             m11, m12, m21, m22 = -loss, k_n, h.k_z, -(h.b_h + h.k_z)
             g1 = a_eff + p.b_o * out_c + p.c
-            duty = self.sibling_duty(self._last_sample_ts) if scenario == "together" else 0.0
-            g2 = h.a_h * duty + h.c_h + h.b_h * out_c
+            g2 = h.a_h * (duty if scenario == "together" else 0.0) + h.c_h + h.b_h * out_c
             det = m11 * m22 - m12 * m21
             if det > 1e-12:  # a stable house (else: the neighbours now)
                 t_inf = (-g1 * m22 + m12 * g2) / det
@@ -1741,13 +1765,19 @@ class ZoneModel(ThermalModel):
         if node_on and scen == "alone":
             full, used = alone, a_used
         elif node_on and scen == "together":
-            # the siblings at their recent duty (Inputs.duty_h): no frozen floor
+            # the siblings at their duty (Inputs.duty_h): no frozen floor, unless the duty
+            # is unknown (an old node, no signal: review round 3)
             full, used = together, t_used
         else:
             full, used = raw(scen)
         cautious = together  # the cautious quantiles never below `together`
+        if node_on and self.sibling_duty(ts_of(now)) is None and frozen_min is not None:
+            if together is not None:
+                together = cautious = max(together, frozen_min)
+            if scen == "together" and full is not None:
+                full = max(full, frozen_min)
         out_used = out_fn(0.0)
-        t_max = self._max_reachable(p, out_used, max_c, used, full)
+        t_max = self._max_reachable(p, out_used, max_c, used, full, inp.duty_h)
         # a target the simulation reaches is reachable (review round 2, M4): only the cap
         # (max setpoint) holds it below; the steady state decides only when it does not
         capped_below = max_c is not None and target_c > max_c + 1e-9
@@ -1863,9 +1893,11 @@ class ZoneModel(ThermalModel):
         # the simulation runs from now to the arrival (coast, then heat-up): that horizon
         # must be validated for the companion node, not only the pre-heat cap
         scen = effective_scenario(self.house, max(total, 0.0), self._scenarios(scenario))
-        t_max = self._max_reachable(p, out_fn(max(0.0, total)), max_c, scen, max(total, 0.0))
         floor = floor_c if floor_c is not None and floor_c < start_c else None
         inp = self._inputs(p, out_fn, floor, now)
+        t_max = self._max_reachable(
+            p, out_fn(max(0.0, total)), max_c, scen, max(total, 0.0), inp.duty_h
+        )
         if t_max is not None and goal > t_max:
             # the steady state decides only when heating from now does not reach the goal
             # in the simulation (review round 2, M4), or above the cap (max setpoint)

@@ -465,10 +465,14 @@ def test_an_old_state_without_a_duty_keeps_together_at_or_above_frozen():
     tog = m.preheat(*args, scenario="together")
     fr = m.preheat(*args, scenario="frozen")
     assert tog.minutes_full_power >= fr.minutes_full_power - 1e-9
-    m.set_house_signal(h.heat_signal([1]))
-    assert m.preheat(*args, scenario="together").minutes_full_power == pytest.approx(
-        _together_vs_duty(0.3)["pred"][0]
-    )
+    # (at duty 1 the siblings would make it shorter: the floor holds it at frozen)
+    assert tog.minutes_full_power == pytest.approx(fr.minutes_full_power)
+    m.set_house_signal(h.heat_signal([1]))  # a signal gives the duty: no floor
+    ref = ZoneModel.from_dict(st, ModelConfig())
+    ref.set_house_signal(h.heat_signal([1]))
+    want = ref.preheat(*args, scenario="together").minutes_full_power
+    assert m.preheat(*args, scenario="together").minutes_full_power == pytest.approx(want)
+    assert want > fr.minutes_full_power  # the siblings at 0.3: longer than frozen
 
 
 @pytest.mark.parametrize("day", [30, 34, 35, 36])
@@ -713,6 +717,7 @@ def test_the_companion_node_is_persisted_as_new_model_keys():
         hd["enabled"],
         tuple(hd["horizons_ok"]),
         tuple((int(h), b) for h, b in hd["alone_rate"]),
+        hd["duty"],
     )
     old = {k: v for k, v in state.items() if k != "house"}
     assert ZoneModel.from_dict(old, ModelConfig()).house is None

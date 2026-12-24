@@ -96,6 +96,9 @@ class HouseParams(NamedTuple):
     to true temperature rise on `alone`-like runs (the zone heats, the siblings do not);
     the published `alone` minutes are the simulated ones times this factor, so a node
     that heats too fast there does not publish short heat-ups (Task 6.2 review I1).
+    ``duty``: the siblings' duty while heating at the fit
+    (:meth:`rtm_core.model.ZoneModel.sibling_duty`), used under ``together`` when no
+    house signal is set (after a restart); ``None``: not known (an older state).
     """
 
     a_h: float
@@ -105,6 +108,7 @@ class HouseParams(NamedTuple):
     enabled: bool
     horizons_ok: tuple[int, ...] = ()
     alone_rate: tuple[tuple[int, float], ...] = ()
+    duty: float | None = None
 
 
 class Plan(NamedTuple):
