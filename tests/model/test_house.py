@@ -383,12 +383,16 @@ def test_preheat_alone_is_reported_and_its_published_value_is_bias_corrected(see
     assert pub["failures"] <= raw["failures"]
 
 
-def _together_vs_duty(duty: float) -> dict[str, np.ndarray]:
+def _together_vs_duty(duty: float, signal: bool = True, state=None) -> dict[str, np.ndarray]:
     """Published `together` minutes of a house whose sibling heats at ``duty`` part load,
-    against the truth with the sibling at that load from the pre-heat start."""
+    against the truth with the sibling at that load from the pre-heat start. ``signal``:
+    the house signal is set again after loading (else: a restart, only the persisted
+    node); ``state`` replaces the trained state."""
     h = _house(1, None, duty)
-    m = _trained(1, None, duty)
-    m.set_house_signal(h.heat_signal([1]))  # not persisted: the caller sets it again
+    st = _trained_state(1, None, duty) if state is None else state
+    m = ZoneModel.from_dict(st, ModelConfig())
+    if signal:
+        m.set_house_signal(h.heat_signal([1]))  # not persisted: the caller sets it again
     samples = h.rooms[0].samples
     pos = sum(1 for s in samples if s.ts <= _minute_ts(h, TRAIN_DAYS * 1440))
     pred, true, p80 = [], [], []
@@ -430,6 +434,41 @@ def test_together_uses_the_siblings_recent_duty(duty):
     assert abs(float(np.mean(rel))) <= 0.10
     assert rel.min() >= -0.10
     assert np.all(r["p80"][ok] >= pred[ok] - 1e-9)
+
+
+@pytest.mark.parametrize("duty", [0.5, 0.3])
+def test_after_a_restart_together_uses_the_persisted_duty(duty):
+    """Review round 3: the duty is fitted with the node and persisted; after a restart
+    (no signal set) `together` is as good as with the signal set."""
+    st = _trained_state(1, None, duty)
+    assert st["house"]["duty"] is not None and 0.0 < st["house"]["duty"] <= 1.0
+    live = _together_vs_duty(duty, signal=True)
+    cold = _together_vs_duty(duty, signal=False)
+    ok = np.isfinite(cold["true"])
+    rel = (cold["pred"][ok] - cold["true"][ok]) / cold["true"][ok]
+    print(f"\nrestart, duty {duty}: signed {np.mean(rel):+.3f} worst {rel.min():+.3f}")
+    assert abs(float(np.mean(rel))) <= 0.10 and rel.min() >= -0.10
+    assert np.allclose(cold["pred"], live["pred"], rtol=0.03, equal_nan=True)
+
+
+def test_an_old_state_without_a_duty_keeps_together_at_or_above_frozen():
+    """Review round 3: a node persisted without a duty (older state) and no signal: the
+    published `together` is floored at frozen until a fit or a signal gives a duty."""
+    st = _trained_state(1, None, 0.3)
+    old = {**st, "house": {k: v for k, v in st["house"].items() if k != "duty"}}
+    m = ZoneModel.from_dict(old, ModelConfig())
+    assert m.house is not None and m.house.duty is None
+    h = _house(1, None, 0.3)
+    o = TRAIN_DAYS * 1440 + 180
+    now = _minute_ts(h, o)
+    args = (now, float(h.temps[o, 0]), TARGET_C, float(h.outdoor[o]), _forecast(h, o))
+    tog = m.preheat(*args, scenario="together")
+    fr = m.preheat(*args, scenario="frozen")
+    assert tog.minutes_full_power >= fr.minutes_full_power - 1e-9
+    m.set_house_signal(h.heat_signal([1]))
+    assert m.preheat(*args, scenario="together").minutes_full_power == pytest.approx(
+        _together_vs_duty(0.3)["pred"][0]
+    )
 
 
 @pytest.mark.parametrize("day", [30, 34, 35, 36])
