@@ -152,19 +152,15 @@ def test_ring_neighbor_column():
     assert isinstance(ring, FineRing)
 
 
-def test_drop_outdoor_and_fill_neighbor_cover_ring_and_archive():
+def test_fill_neighbor_covers_ring_and_archive():
+    # (an outdoor-source change no longer clears old outdoor values: Task 7.1 stores the
+    # raw sensor and weather and applies the outdoor mode when reading)
     samples = _simulate(0.0, days=16.0)
     model = ZoneModel(ModelConfig())
     model.load_history(samples, replace=True)
     ring = model.ring
     assert len(model.archive) > 0  # two days rolled up
-    cut = ring.ts(100)
-    cleared = model.drop_outdoor(cut, lambda ts: int(ts / 3600) % 2 == 0)
-    assert cleared > 0
-    assert all(ring.outdoor[k] is None for k in range(100) if int(ring.ts(k) / 3600) % 2 == 1)
-    assert ring.outdoor[100] is not None  # rows from the cut on are untouched
-    arch = model.archive.rows()
-    assert all(r.out_sensor is None for r in arch if int(r.ts / 3600) % 2 == 1)
+    assert not hasattr(model, "drop_outdoor")
     ring.neighbor = [None] * len(ring)
     t0 = ring.ts(0)
     points = [(t0 - 1800.0, 18.0), (t0 + 1800.0, 20.0), (t0 + 3 * 3600.0, 21.0)]

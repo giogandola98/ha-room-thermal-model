@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import reduce
 from typing import Any
@@ -90,7 +90,7 @@ from .const import (
     ISSUE_INPUT_MISSING,
     ISSUE_SETPOINT_BELOW_CURRENT,
     ISSUE_STORAGE_NEWER_VERSION,
-    NIGHT_SUN_ELEVATION_DEG,
+    OUTDOOR_MODE_AUTO,
     PREHEAT_HOLD_MINUTES,
     REASON_SIBLING_UNAVAILABLE,
     SAMPLE_DEBOUNCE_S,
@@ -123,6 +123,7 @@ from .history import (
 )
 from .inputs import (
     INVALID_STATES,
+    WINDOW_TOKEN,
     GapTracker,
     ZoneInputs,
     build_sample,
@@ -130,11 +131,13 @@ from .inputs import (
     climate_preset_temperature,
     climate_target,
     entity_celsius,
-    sensor_celsius,
-    weather_temperature,
 )
 from .registry import async_get_registry, same_arrival
-from .repairs import async_update_heat_signal_issue, async_update_input_issues
+from .repairs import (
+    async_update_heat_signal_issue,
+    async_update_input_issues,
+    async_update_sun_exposure_issue,
+)
 from .rtm_core import ZoneModel, create_model
 from .rtm_core.archive import HourlyArchive
 from .rtm_core.base import (
@@ -149,6 +152,7 @@ from .rtm_core.base import (
 )
 from .rtm_core.evaluate import Status
 from .rtm_core.model import LOW_CONFIDENCE_MINUTES
+from .rtm_core.outdoor import OutdoorCalibration, effective_outdoor
 from .rtm_core.sun import elevation_deg
 from .storage import (
     ARCHIVE_SCHEMA,
@@ -235,6 +239,11 @@ class ZoneData:
     heat_signal: dict[str, Any] | None = None
     outdoor_sensor_c: float | None = None
     outdoor_weather_c: float | None = None
+    # the outdoor calibration (spec §3.5): night offset sensor − weather, sun excess and
+    # exposure of the outdoor sensor (None without an outdoor sensor)
+    outdoor_offset_k: float | None = None
+    sun_excess_k: float | None = None
+    sun_exposed: bool | None = None
     window_suspected: bool | None = None
     # v1 (Task 6.3, spec §3.3/§3.7): the p10–p90 band of the arrival temperature, the
     # arrival temperature with the planned pre-heat, an arrival beyond 24 h, and the
@@ -407,8 +416,14 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             max_preheat_minutes=_float_or_none(options.get(CONF_MAX_PREHEAT_MINUTES)),
             emitter_type=self.inputs.emitter_type,
             archive_days=float(options.get(CONF_ARCHIVE_DAYS) or DEFAULT_ARCHIVE_DAYS),
+            outdoor_mode=self.inputs.outdoor_mode,
+            window_direction=self.inputs.window_direction,
         )
         self.model: ThermalModel = create_model(self.model_config)
+        self._set_site()
+        # the live night offset and sun exposure of the outdoor sensor (spec §3.5),
+        # persisted with the zone; the longitude only places the solar day
+        self.outdoor_cal = OutdoorCalibration(hass.config.longitude)
         self.forecast: WeatherForecast | None = (
             WeatherForecast(hass, self.inputs.weather) if self.inputs.weather else None
         )
@@ -455,7 +470,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         return self.hass.config.units.temperature_unit
 
     def _states(self) -> dict[str, State | None]:
-        return {e: self.hass.states.get(e) for e in self.inputs.sample_entities}
+        return {e: self.hass.states.get(e) for e in self.inputs.state_entities}
 
     def _climate_state(self) -> State | None:
         return self.hass.states.get(self.inputs.climate) if self.inputs.climate else None
@@ -544,11 +559,29 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if isinstance(model_data, dict) and archive is not None:
             # the model state as ZoneModel.from_dict reads it: main + archive store
             model_data = {**model_data, "archive": archive["archive"]}
+        self.outdoor_cal = OutdoorCalibration.from_dict(
+            stored.get("outdoor_calibration"), self.hass.config.longitude
+        )
         stored_inputs = stored.get("inputs")
-        inputs_changed = stored_inputs is not None and stored_inputs != self.inputs.signature
-        # a different outdoor source makes the stored outdoor column inconsistent: data older
-        # than the recorder history keeps it only at night, where the sources agree
-        rebuild_outdoor = inputs_changed and self._outdoor_changed(stored_inputs)
+        current_inputs = self.inputs.signature
+        learnt_window = stored.get("inputs_window")
+        if not isinstance(learnt_window, str):
+            # stored before the window direction joined the signature (0.6.0b0 kept it in
+            # the entry, but the model did not use it): the stored parameters did not
+            # depend on it, so an upgrade adopts the current direction without a reset
+            current_inputs = [x for x in current_inputs if not x.startswith(WINDOW_TOKEN)]
+        elif (
+            learnt_window
+            and isinstance(stored_inputs, list)
+            and not any(str(x).startswith(WINDOW_TOKEN) for x in stored_inputs)
+        ):
+            # the key is the direction the parameters were learnt with; a signature
+            # without the token was rewritten by an older core after a downgrade (it
+            # carries unknown keys): the direction is the key's
+            stored_inputs = [*stored_inputs, f"{WINDOW_TOKEN}{learnt_window}"]
+        inputs_changed = stored_inputs is not None and stored_inputs != current_inputs
+        # (an outdoor-source change keeps the stored outdoor columns: they hold the raw
+        # sensor and weather, the outdoor mode is applied when the model reads them)
         # neighbour sensors: rebuild their column of older data from long-term statistics
         backfill_neighbors = inputs_changed and bool(self.inputs.neighbor_sensors)
         if isinstance(model_data, dict) and model_data:
@@ -559,6 +592,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             except MODEL_ERRORS as err:
                 _LOGGER.warning("Discarding unreadable model of %s: %s", self.zone_name, err)
             else:
+                self._set_site()
                 self.snapshot = stored.get("model")
                 self.archive_snapshot = archive
         if self.snapshot is None and archive is not None and isinstance(self.model, ZoneModel):
@@ -630,7 +664,6 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.config_entry.async_create_background_task(
                 self.hass,
                 self.async_retrain(
-                    rebuild_outdoor=rebuild_outdoor,
                     backfill_neighbors=backfill_neighbors,
                     free_refit=free_refit,
                 ),
@@ -640,18 +673,6 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.config_entry.async_create_background_task(
                 self.hass, self.async_backfill_statistics(), f"{DOMAIN}_backfill"
             )
-
-    def _outdoor_changed(self, stored_inputs: Any) -> bool:
-        """True when the outdoor mode, the weather entity or the outdoor sensor changed.
-
-        (A removed outdoor sensor is not told apart from a removed neighbour sensor: the
-        stored list has no roles. Such data is merged, not replaced.)
-        """
-        if not isinstance(stored_inputs, list):
-            return False
-        changed = set(map(str, stored_inputs)) ^ set(self.inputs.signature)
-        outdoor = {e for e in (self.inputs.outdoor_sensor, self.inputs.weather) if e}
-        return any(e in outdoor or e.startswith(("@outdoor_mode", "weather.")) for e in changed)
 
     def _restore_neighbor_offsets(self, raw: Any) -> None:
         """Stored offsets of the current neighbour sensors (anything else is dropped)."""
@@ -894,7 +915,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
     @callback
     def _queue_sample(self, ts: datetime) -> None:
         """Build a sample from the current states and queue it for the model."""
-        self._pending.append(self.current_sample(ts))
+        self._pending.append(self._calibrated(self.current_sample(ts)))
         self._last_sample_at = ts
         if self._flush_task is None or self._flush_task.done():
             self._flush_task = self.config_entry.async_create_background_task(
@@ -999,17 +1020,44 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             return HEAT_CHECK_HOLD
         return HEAT_CHECK_SKIP
 
-    def _outdoor_sensor_c(self) -> float | None:
-        sensor = self.inputs.outdoor_sensor
-        return sensor_celsius(self.hass.states.get(sensor)) if sensor else None
+    def _set_site(self) -> None:
+        """The home's location for the outdoor mode ``auto`` (the sun's elevation); not
+        stored with the model (no location in the stores or diagnostics)."""
+        set_site = getattr(self.model, "set_site", None)
+        if set_site is not None:
+            set_site(self.hass.config.latitude, self.hass.config.longitude)
 
-    def _outdoor_weather_c(self) -> float | None:
-        weather = self.inputs.weather
-        return (
-            weather_temperature(self.hass.states.get(weather), self.system_unit)
-            if weather
-            else None
+    def _elevation(self, ts: float) -> float:
+        return elevation_deg(ts, self.hass.config.latitude, self.hass.config.longitude)
+
+    def _calibrated(self, sample: Sample) -> Sample:
+        """Feed one live sample to the outdoor calibration (zones with an outdoor
+        sensor); returns the sample unchanged."""
+        if self.inputs.outdoor_sensor:
+            ts = sample.ts.timestamp()
+            self.outdoor_cal.update(ts, sample.outdoor_c, sample.weather_c, self._elevation(ts))
+        return sample
+
+    def _effective_outdoor(self, sample: Sample) -> float | None:
+        """The outdoor temperature the model uses now (spec §3.5, by the outdoor mode)."""
+        ts = sample.ts.timestamp()
+        return effective_outdoor(
+            self.inputs.outdoor_mode,
+            sample.outdoor_c,
+            sample.weather_c,
+            self.outdoor_cal,
+            ts,
+            self._elevation(ts),
+            self.outdoor_cal.day_anchor(ts),
         )
+
+    def _calibrated_forecast(self, forecast: list[ForecastPoint]) -> list[ForecastPoint]:
+        """``auto`` with an outdoor sensor: the weather forecast + the night offset (the
+        forecast source calibrated on the local sensor, like the current weather)."""
+        offset = self.outdoor_cal.offset
+        if self.inputs.outdoor_mode != OUTDOOR_MODE_AUTO or not offset or not forecast:
+            return forecast
+        return [replace(p, outdoor_c=p.outdoor_c + offset) for p in forecast]
 
     async def _async_get_forecast(self, now: datetime) -> list[ForecastPoint]:
         if self.forecast is None:
@@ -1224,11 +1272,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self._last_sample_at is None
             or (now - self._last_sample_at).total_seconds() >= SAMPLE_DEBOUNCE_S
         ):
-            self._pending.append(self.current_sample(now))
+            self._pending.append(self._calibrated(self.current_sample(now)))
             self._last_sample_at = now
         await self._async_flush_samples()
         fitted = await self._async_fit_if_due(now)
-        forecast = await self._async_get_forecast(now)
+        forecast = self._calibrated_forecast(await self._async_get_forecast(now))
         current = self.current_sample(now)
         target_c, target_source = self._target()
         arrival_state = (
@@ -1236,7 +1284,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         )
         arrival = parse_arrival(arrival_state, now)
         indoor = current.indoor_c
-        outdoor = current.outdoor_c
+        outdoor = self._effective_outdoor(current)
         climate_state = self._climate_state()
         # the climate's max setpoint caps the maximum reachable temperature
         max_c = climate_max_temp(climate_state, self.system_unit)
@@ -1349,6 +1397,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if indoor is None and model_status != Status.STALE:
             # the room temperature is missing now (the model sees it a few samples later)
             model_status = str(Status.NO_TEMPERATURE)
+        prev = self.data
+        if model_status == Status.WINDOW_OPEN and prev is not None and prev.preheat is not None:
+            # a window open (spec §3.5): the pre-heat keeps its last value (the room's
+            # fall is not the room's dynamics; the model learns nothing from it either)
+            estimate, lead = prev.preheat, prev.lead_minutes
         never_on = bool(heat_signal and heat_signal.get("never_on"))
         if never_on:
             reasons = (*reasons, ISSUE_HEAT_SIGNAL_NEVER_ON)
@@ -1454,8 +1507,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             status_reasons=tuple(dict.fromkeys(reasons)),
             missing_inputs=self.missing_inputs,
             heat_signal=heat_signal,
-            outdoor_sensor_c=self._outdoor_sensor_c(),
-            outdoor_weather_c=self._outdoor_weather_c(),
+            outdoor_sensor_c=current.outdoor_c,
+            outdoor_weather_c=current.weather_c,
+            outdoor_offset_k=self.outdoor_cal.offset if self.inputs.outdoor_sensor else None,
+            sun_excess_k=self.outdoor_cal.sun_excess_k if self.inputs.outdoor_sensor else None,
+            sun_exposed=self.outdoor_cal.exposed if self.inputs.outdoor_sensor else None,
             window_suspected=window_suspected,
             coast_low_c=coast_low,
             coast_high_c=coast_high,
@@ -1470,6 +1526,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.config_entry.entry_id,
             self.zone_name,
             heat_signal if heat_check_on else None,
+        )
+        async_update_sun_exposure_issue(
+            self.hass,
+            self.config_entry.entry_id,
+            self.zone_name,
+            self.outdoor_cal if self.inputs.outdoor_sensor else None,
         )
         await self._async_snapshot(force=fitted)
         return data
@@ -1564,6 +1626,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "last_fit": self.last_fit.isoformat() if self.last_fit else None,
             "bootstrapped": self.bootstrapped,
             "inputs": self.inputs.signature,
+            # the window direction the signature was computed with ("" = none): kept by an
+            # older core across a downgrade, which rewrites the signature without it
+            "inputs_window": self.inputs.window_direction or "",
             "history_merged": self.history_merged,
             "latch": self.latch.to_dict() if self.latch else None,
             "backfill_end_ts": self.backfill_end_ts,
@@ -1572,6 +1637,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             "neighbor_offsets": self.neighbor_offsets,
             "adapter": self.adapters.state(),
             "gaps": self.gaps.to_dict(),
+            "outdoor_calibration": self.outdoor_cal.to_dict(),
         }
 
     # ------------------------------------------------------------------ actions
@@ -1580,7 +1646,6 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self,
         bootstrap: bool = False,
         replace: bool = False,
-        rebuild_outdoor: bool = False,
         backfill_neighbors: bool = False,
         backfill: bool = False,
         free_refit: bool = False,
@@ -1588,9 +1653,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         """Merge the recorder history into the model data (or replace the data with it).
 
         The history wins where it has data; older stored data (beyond the recorder
-        retention) is kept unless ``replace``. After an input change, ``rebuild_outdoor``
-        keeps the outdoor value of the older data only at night and ``backfill_neighbors``
-        fills its neighbour column from the long-term statistics. With ``backfill`` (the
+        retention) is kept unless ``replace``. After an input change ``backfill_neighbors``
+        fills the neighbour column of the older data from the long-term statistics (its
+        outdoor columns stay: they hold the raw sensor and weather, read by the outdoor
+        mode). With ``backfill`` (the
         first setup, the retrain service) or a pending back-fill (after the v0.5 upgrade)
         the archive is back-filled from the long-term statistics before the fit
         (:meth:`async_backfill_statistics`); an input change alone does not re-import.
@@ -1624,9 +1690,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                     else:
                         self._dirty = True
                         history_start = min(s.ts for s in samples)
-                        await self._async_rebuild_old_data(
-                            history_start, rebuild_outdoor, backfill_neighbors
-                        )
+                        await self._async_rebuild_old_data(history_start, backfill_neighbors)
+                        await self._async_seed_calibration()
                 if backfill or self.backfill_end_ts is not None:
                     imported = (await self._async_backfill())["rows"]
                 await self._async_flush_samples()
@@ -1649,23 +1714,34 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             await self.async_request_refresh()
         return len(samples)
 
+    async def _async_seed_calibration(self) -> None:
+        """A fresh outdoor calibration (at most one day seen: a new zone, an upgrade)
+        learns from the model's ring, the raw sensor and weather of the last 14 days
+        (the live samples included), instead of waiting days for its first nights."""
+        ring = getattr(self.model, "ring", None)
+        if not self.inputs.outdoor_sensor or self.outdoor_cal.n_days > 1 or ring is None:
+            return
+        lat, lon = self.hass.config.latitude, self.hass.config.longitude
+
+        def build() -> OutdoorCalibration:
+            cal = OutdoorCalibration(lon)
+            if ring.start_ts is None:
+                return cal
+            for k in range(len(ring)):
+                ts = ring.ts(k)
+                cal.update(ts, ring.outdoor[k], ring.weather[k], elevation_deg(ts, lat, lon))
+            return cal
+
+        seeded = await self._async_model_job(build)
+        if seeded.n_days > self.outdoor_cal.n_days:
+            self.outdoor_cal = seeded
+            self._dirty = True
+
     async def _async_rebuild_old_data(
-        self, history_start: datetime, rebuild_outdoor: bool, backfill_neighbors: bool
+        self, history_start: datetime, backfill_neighbors: bool
     ) -> None:
         """Make data older than the recorder history consistent with the new inputs."""
         before = history_start.timestamp()
-        if rebuild_outdoor:
-            lat, lon = self.hass.config.latitude, self.hass.config.longitude
-
-            def night(ts: float) -> bool:
-                return elevation_deg(ts, lat, lon) < NIGHT_SUN_ELEVATION_DEG
-
-            cleared = await self._async_model_job(self.model.drop_outdoor, before, night)
-            _LOGGER.info(
-                "Outdoor source of %s changed: %d older daytime rows cleared",
-                self.zone_name,
-                cleared,
-            )
         if backfill_neighbors:
             start = history_start - timedelta(days=self.history_days)
             points = await async_load_neighbor_statistics(

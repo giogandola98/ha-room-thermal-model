@@ -61,7 +61,8 @@ def rollup(
       signal before the emitter lag, from which the archive windows recompute ``q`` when
       the searched lag differs); ``q_tau_min`` / ``q_d_min``: ``q_lag``, the ``(τ_h, d)``
       in minutes ``q`` was computed with (``None`` = unknown).
-    - ``sun``: mean of ``sun`` (``None`` when not given).
+    - ``sun``: mean of ``sun`` (``None`` when not given); ``cloud``: mean of the ring's
+      cloud column (``None`` when no row has a value).
     - ``flags`` (OR-ed over the hour): ``F_WINDOW`` from ``ring.window``, ``F_EXCLUDED``
       from ``ring.excluded``, ``F_THROTTLE`` from :func:`~rtm_core.features.throttle_mask`,
       ``F_GLITCH`` from :func:`~rtm_core.features.glitch_mask`.
@@ -90,6 +91,7 @@ def rollup(
     end = min(ring.end_ts or start, upto_ts)
     h = math.ceil(start / HOUR_S - 1e-9) * HOUR_S
     max_rows = int(round(MAX_INTERP_HOURS * 60.0 / ring.step_minutes))
+    cloud = ring.cloud_col()
     stair = interpolate_steps(ring.indoor, ring.excluded, max_rows, GLITCH_JUMP_K)
     throttle = throttle_mask(ring)
     glitch = glitch_mask(ring.indoor)
@@ -132,6 +134,7 @@ def rollup(
                     flags=flags,
                     q_tau_min=None if q_lag is None else float(q_lag[0]),
                     q_d_min=None if q_lag is None else float(q_lag[1]),
+                    cloud=_mean(cloud[sl]),
                 )
             )
         h += HOUR_S

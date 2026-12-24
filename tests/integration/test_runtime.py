@@ -207,13 +207,18 @@ async def test_forecast_passed_to_model(hass: HomeAssistant, fake_model: None) -
 
 
 async def test_weather_outdoor_fallback(hass: HomeAssistant, fake_model: None) -> None:
-    """Weather only (no outdoor sensor): its temperature attribute is the outdoor value."""
+    """Weather only (no outdoor sensor): its temperature attribute is the outdoor value.
+
+    (Task 7.1: the sample keeps the raw sources, the weather in ``weather_c``; the outdoor
+    mode picks it when the model reads them.)"""
     set_inputs(hass)
     hass.states.async_set(WEATHER, "sunny", {"temperature": 7.5, "temperature_unit": "°C"})
     entry = make_entry(hass)
     hass.config_entries.async_update_entry(entry, data={**entry.data, "weather_entity": WEATHER})
     await setup_entry(hass, entry)
-    assert entry.runtime_data.model.samples[-1].outdoor_c == 7.5
+    sample = entry.runtime_data.model.samples[-1]
+    assert (sample.outdoor_c, sample.weather_c) == (None, 7.5)
+    assert entry.runtime_data.data.outdoor_c == 7.5
 
 
 async def test_preheat_start_and_now(

@@ -47,7 +47,8 @@ def test_held_out_blocks_from_day_four():
     assert all(curve[d][0] >= 1 for d in curve if d >= 4), curve
 
 
-@pytest.mark.xfail(strict=True, reason="ready on day 9: 8 held-out origins on day 8 (10 needed)")
+# Met since the open-window mask (Task 7.3): ready on day 9 before (8 held-out origins on
+# day 8, 10 needed); the openings dropped from the fits leave enough on day 8.
 def test_a_radiator_room_is_ready_by_day_eight():
     curve = _curve()
     ready = [d for d, (_, st) in curve.items() if st == Status.READY.value]
@@ -56,7 +57,8 @@ def test_a_radiator_room_is_ready_by_day_eight():
 
 def test_the_newest_block_shrinks_while_the_ring_is_short():
     """What the shrinking block does reach: held-out blocks on days 3–4 and from day 8,
-    ready on day 9 (13 with the fixed 7-day block, whose training stayed at 2 days)."""
+    ready on day 9 at the latest (13 with the fixed 7-day block, whose training stayed at
+    2 days; day 8 with the open-window mask)."""
     curve = _curve()
     assert curve[3][0] >= 1 and curve[4][0] >= 1
     assert all(curve[d][0] >= 1 for d in curve if d >= 8), curve

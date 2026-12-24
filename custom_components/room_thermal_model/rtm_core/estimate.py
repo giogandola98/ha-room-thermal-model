@@ -505,6 +505,7 @@ def select_terms(
     candidates: Sequence[str] = TERMS,
     dropped_inputs: Sequence[str] = (),
     incumbent_terms: Sequence[str] | None = None,
+    fixed_terms: Sequence[str] = (),
 ) -> ZoneParams:
     """Forward selection of the optional terms (spec §3.1, [Bacher & Madsen 2011]).
 
@@ -524,11 +525,25 @@ def select_terms(
     enters at +3 % and leaves only when the set without it is 3 % better. An incumbent
     that uses a term no longer offered (an input dropped), or whose fit is unusable, does
     not hold: the structure change is forced.
+
+    ``"solar"`` (spec §3.5: ships behind model selection at zero cost when rejected) is
+    not scored when its fit puts ``s`` at 0: that is the model without the term, its gain
+    is 0.
+
+    ``fixed_terms`` (offered candidates the caller keeps without re-scoring them, e.g.
+    ``"solar"`` between its daily checks) start the selection: the base is
+    ``build(fixed)``, only the other candidates are tried on top of it, and the fixed
+    terms get no ``selection`` entry. A fixed base that is not usable (unreliable, or
+    ``s`` at 0 for solar) does not hold: the full selection runs instead.
     """
     dropped = tuple(dropped_inputs)
     pool = [t for t in TERMS if t in candidates and t not in dropped]
-    current: tuple[str, ...] = ()
+    current = tuple(t for t in TERMS if t in fixed_terms and t in pool)
     best = build(current)
+    if current and (not best.reliable or ("solar" in current and best.s <= 0.0)):
+        current = ()
+        best = build(current)
+    pool = [t for t in pool if t not in current]
     if not best.reliable and best.reason != "implausible":
         return best._replace(dropped_inputs=dropped)
     # an implausible base is still the reference: a missing term can be why it is
@@ -539,6 +554,11 @@ def select_terms(
         trial: list[tuple[float, str, ZoneParams]] = []
         for t in pool:
             p = build((*current, t))
+            if t == "solar" and p.reliable and p.s <= 0.0:
+                # fitted at s = 0 (s ≥ 0): the very model without the term, no gain;
+                # its held-out score (the costly part) is not computed
+                gains[t] = 0.0
+                continue
             sc = score(p) if p.reliable else math.inf
             if not math.isfinite(sc):
                 gains[t] = math.nan  # not usable (unreliable fit or no score)
@@ -590,6 +610,8 @@ def select_model(
     prep: RingPrep | None = None,
     old: ZoneParams | None = None,
     incumbent_terms: Sequence[str] | None = None,
+    skip_terms: Sequence[str] = (),
+    fixed_terms: Sequence[str] = (),
 ) -> ZoneParams:
     """Model selection at one emitter lag: candidates, score and the dead-neighbour rule.
 
@@ -615,6 +637,11 @@ def select_model(
       implausible fit is reported as ``"neighbor_lost"`` instead of ``"implausible"``.
       Once the sensor reports again (half of the last 14 days), ``"neighbor"`` is a
       candidate again and selection decides as usual.
+    - ``skip_terms``: terms not tried this time although their inputs exist (the caller
+      re-checks a rejected ``"solar"`` once a day); unlike a dropped input they are not
+      reported in ``dropped_inputs``. ``fixed_terms``: offered terms kept without
+      re-scoring them (a selected ``"solar"`` between its daily checks; see
+      :func:`select_terms`).
     - **Ring too short for k_n** (:func:`ring_supports_neighbor`; ``k_n`` is fitted on
       ring windows only when there are archive windows): handled like a lost neighbour,
       but flagged ``neighbor_ring_short`` and never reported as ``"neighbor_lost"``.
@@ -642,7 +669,7 @@ def select_model(
         dropped.append("neighbor")
         ring_short = True
     dropped = [t for t in TERMS if t in dropped]
-    cands = tuple(t for t in TERMS if t not in dropped)
+    cands = tuple(t for t in TERMS if t not in dropped and t not in skip_terms)
     require = tuple(t for t in cands if t in ("neighbor", "solar"))
     if require:
         data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q,), require=require)
@@ -652,6 +679,7 @@ def select_model(
         candidates=cands,
         dropped_inputs=tuple(dropped),
         incumbent_terms=incumbent_terms,
+        fixed_terms=fixed_terms,
     )
     if "neighbor" in dropped and _had_input(windows, "neighbor"):
         carries_kn = (

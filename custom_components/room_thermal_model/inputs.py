@@ -23,11 +23,15 @@ Rules:
   ``defrosting``/``cooling`` = 0, ``None`` or an unknown action = not observed). A climate
   without the ``hvac_action`` attribute falls back to: HVAC mode not ``off`` and target >
   current + 0.2 K → 1, else 0;
-* outdoor temperature, by ``outdoor_mode``: ``sensor`` (default) = the outdoor sensor
-  when valid, else the weather entity's ``temperature`` attribute; ``weather`` = the
-  weather attribute, else the sensor; ``min`` = the lower of the two when both are valid
-  (an outdoor sensor that the sun warms in the afternoon reads too high, never too low),
-  else whichever is valid; unknown when neither is;
+* outdoor temperature: a sample carries the raw outdoor sensor (``outdoor_c``) and the
+  raw weather entity's ``temperature`` attribute (``weather_c``) side by side; the
+  ``outdoor_mode`` combines them when the model reads them (:mod:`.rtm_core.outdoor`),
+  so a mode change never rewrites stored data. :func:`outdoor_temperature` is that
+  combination without the ``auto`` calibration: ``sensor`` (default) = the sensor when
+  valid, else the weather; ``weather`` = the weather, else the sensor; ``min`` = the
+  lower of the two when both are valid, else whichever is valid; ``auto`` = the weather,
+  else the sensor (the coordinator adds the calibration offset and the shade cap);
+  unknown when neither is;
 * neighbour temperature (optional): the mean of the neighbouring rooms' temperature
   sensors that have a valid, recently reported value, each minus its long-run offset
   (``neighbor_mean``), so a dropped-out sensor does not make the mean jump; missing only
@@ -90,6 +94,7 @@ from .const import (
     CONF_ROOM_SENSOR,
     CONF_SOURCE_POWER,
     CONF_WEATHER,
+    CONF_WINDOW_DIRECTION,
     CONF_WINDOW_SENSORS,
     COOLING_ACTIONS,
     DEFAULT_EMITTER_TYPE,
@@ -99,12 +104,13 @@ from .const import (
     FALLBACK_EFFORT_MARGIN_K,
     HEATING_ACTIONS,
     NON_HEATING_ACTIONS,
-    OUTDOOR_MODE_MIN,
-    OUTDOOR_MODE_WEATHER,
     OUTDOOR_MODES,
+    WINDOW_DIRECTION_NONE,
+    WINDOW_DIRECTIONS,
 )
 from .rtm_core.base import Sample
 from .rtm_core.features import neighbor_mean
+from .rtm_core.outdoor import effective_outdoor
 
 if TYPE_CHECKING:
     from .adapters import Adapter
@@ -207,6 +213,14 @@ def _age_limit(entity_id: str, max_age: timedelta, gaps: GapTracker | None) -> t
     return max_age if gaps is None else gaps.max_age(entity_id, max_age)
 
 
+WINDOW_TOKEN = "@window="  # signature token of the main window direction
+
+
+def _direction(value: Any) -> str | None:
+    """A main window direction of the entry data (None: unset or not one of them)."""
+    return value if value in WINDOW_DIRECTIONS and value != WINDOW_DIRECTION_NONE else None
+
+
 @dataclass(frozen=True, slots=True)
 class ZoneInputs:
     """Entity ids of one zone (from the config entry data).
@@ -226,7 +240,8 @@ class ZoneInputs:
     heat_source_power: str | None = None  # numeric power sensor of the heat source
     unheated: bool = False  # room without its own heat source (u ≡ 0)
     emitter_type: str = DEFAULT_EMITTER_TYPE
-    window_sensors: tuple[str, ...] = ()  # stored for the window detection (Task 7.x)
+    window_sensors: tuple[str, ...] = ()  # window / door contacts: reported openings
+    window_direction: str | None = None  # main window direction (solar proxy), None = unset
 
     @classmethod
     def from_data(cls, data: Any) -> ZoneInputs:
@@ -251,6 +266,7 @@ class ZoneInputs:
             unheated=unheated,
             emitter_type=emitter,
             window_sensors=_entity_tuple(data.get(CONF_WINDOW_SENSORS)),
+            window_direction=_direction(data.get(CONF_WINDOW_DIRECTION)),
         )
 
     @property
@@ -278,10 +294,12 @@ class ZoneInputs:
 
     @property
     def signature(self) -> list[str]:
-        """What the learnt data depends on: the sample entities and the outdoor mode.
+        """What the learnt data depends on: the sample entities, the outdoor mode, the
+        emitter type and the main window direction (the solar proxy's facade: ``s`` was
+        fitted on it).
 
-        The default outdoor mode adds nothing, so the signature of a zone set up before
-        the option existed does not change.
+        Defaults add nothing, so the signature of a zone set up before an option existed
+        (or that leaves it unset) does not change.
         """
         extra = (
             []
@@ -292,7 +310,16 @@ class ZoneInputs:
             # another emitter type has another lag grid and prior: the data stay, the
             # parameters are refitted
             extra.append(f"@emitter={self.emitter_type}")
+        if self.window_direction is not None:
+            extra.append(f"{WINDOW_TOKEN}{self.window_direction}")
         return sorted(self.sample_entities) + extra
+
+    @property
+    def state_entities(self) -> list[str]:
+        """Entities whose states a sample reads: the sample entities and the window
+        sensors (the window sensors stay out of the signature: adding one keeps the
+        parameters)."""
+        return list(dict.fromkeys([*self.sample_entities, *self.window_sensors]))
 
     @property
     def all_entities(self) -> list[str]:
@@ -482,23 +509,49 @@ def indoor_temperature(
     return climate_current(state, system_unit)
 
 
-def outdoor_temperature(
+def outdoor_sources(
     inputs: ZoneInputs, states: dict[str, State | None], system_unit: str
-) -> float | None:
-    """Outdoor temperature in °C, combining the sensor and the weather by ``outdoor_mode``."""
+) -> tuple[float | None, float | None]:
+    """The raw outdoor sensor and the raw weather temperature in °C (None = none)."""
     sensor = sensor_celsius(states.get(inputs.outdoor_sensor)) if inputs.outdoor_sensor else None
     weather = (
         weather_temperature(states.get(inputs.weather), system_unit) if inputs.weather else None
     )
-    if sensor is None:
-        return weather
-    if weather is None:
-        return sensor
-    if inputs.outdoor_mode == OUTDOOR_MODE_WEATHER:
-        return weather
-    if inputs.outdoor_mode == OUTDOOR_MODE_MIN:
-        return min(sensor, weather)
-    return sensor
+    return sensor, weather
+
+
+def weather_cloud(inputs: ZoneInputs, states: dict[str, State | None]) -> float | None:
+    """The weather entity's ``cloud_coverage`` in % (None: no weather entity, invalid,
+    or no such attribute), for the solar proxy."""
+    state = states.get(inputs.weather) if inputs.weather else None
+    if not _valid(state):
+        return None
+    assert state is not None
+    return to_float(state.attributes.get("cloud_coverage"))
+
+
+WINDOW_OPEN_STATES = frozenset({"on", "open"})
+
+
+def window_open(inputs: ZoneInputs, states: dict[str, State | None]) -> bool | None:
+    """Whether a window / door sensor of the zone reports open (``on``, or ``open`` for
+    a cover-like entity): True when any does, False when every valid one is closed, None
+    without window sensors or when none has a valid state (spec §3.5)."""
+    known = [
+        s.state in WINDOW_OPEN_STATES
+        for e in inputs.window_sensors
+        if _valid(s := states.get(e)) and s is not None
+    ]
+    return any(known) if known else None
+
+
+def outdoor_temperature(
+    inputs: ZoneInputs, states: dict[str, State | None], system_unit: str
+) -> float | None:
+    """Outdoor temperature in °C, combining the sensor and the weather by ``outdoor_mode``
+    (``auto`` without its calibration: the weather, else the sensor)."""
+    sensor, weather = outdoor_sources(inputs, states, system_unit)
+    return effective_outdoor(inputs.outdoor_mode, sensor, weather, None, 0.0, None, None)
 
 
 def neighbor_temperature(
@@ -582,12 +635,16 @@ def build_sample(
         effort = 0.0
     else:
         effort = heating_effort(inputs, states, system_unit)
+    sensor, weather = outdoor_sources(inputs, states, system_unit)
     return Sample(
         ts=ts,
         indoor_c=indoor_temperature(inputs, states, system_unit, ts, max_age, gaps),
-        outdoor_c=outdoor_temperature(inputs, states, system_unit),
+        outdoor_c=sensor,
+        weather_c=weather,
+        cloud_pct=weather_cloud(inputs, states),
         effort=effort,
         excluded=(inputs.climate is not None and not _valid(climate)) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),
         neighbor_c=neighbor_temperature(inputs, states, ts, max_age, gaps, neighbor_offsets),
+        window_open=window_open(inputs, states),
     )

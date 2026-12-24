@@ -67,7 +67,7 @@ class HistoryReducer:
         # its own scale and never touches the live instance's history)
         self.adapters = AdapterCache(inputs)
         self.samples: list[Sample] = []
-        self._current: dict[str, State | None] = dict.fromkeys(inputs.sample_entities)
+        self._current: dict[str, State | None] = dict.fromkeys(inputs.state_entities)
         self._last_ts: datetime | None = None
         self._last_row_ts: datetime | None = None
         self._max_carry = timedelta(minutes=HISTORY_MAX_CARRY_MINUTES)
@@ -96,6 +96,9 @@ class HistoryReducer:
                 excluded=sample.excluded,
                 setpoint_c=sample.setpoint_c,
                 neighbor_c=sample.neighbor_c,
+                weather_c=sample.weather_c,
+                cloud_pct=sample.cloud_pct,
+                window_open=sample.window_open,
             )
             return
         self.samples.append(sample)
@@ -199,7 +202,7 @@ def _load_chunked(
     if gaps is not None:
         reducer.gaps = gaps  # a private tracker of the caller: merged on the event loop
     window = timedelta(days=HISTORY_CHUNK_DAYS)
-    entity_ids = inputs.sample_entities
+    entity_ids = inputs.state_entities
     chunk_start = start
     while chunk_start < end:
         chunk_end = min(chunk_start + window, end)

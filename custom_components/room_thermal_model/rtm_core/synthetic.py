@@ -37,7 +37,12 @@ exactly minute by minute::
 - optional sun (``sun_index``): a solar index per minute, clear-sky irradiance from the
   sun's elevation (Haurwitz, W/m² / 1000) × a daily cloud factor ``0.35 + 0.65·(1 − cloud)``
   at a generic 45° N / 0° E site; the room gains ``solar_gain · index`` K/h (0 = index
-  only, the sun does not heat the room);
+  only, the sun does not heat the room); with ``cloud_report`` every sample carries the
+  day's cloud as ``Sample.cloud_pct`` (a weather entity's ``cloud_coverage``);
+- optional outdoor sensor in the sun (``sensor_sun_k``): the sensor reads up to that many
+  K too high while the sun is up (:meth:`SunProfile.sensor_bias`), and an optional
+  weather entity (``weather``): ``Sample.weather_c`` = the true outdoor −
+  ``weather_offset_k``, refreshed hourly (own random stream);
 - optional constant heat signal (``forced_effort``): the thermostat is bypassed and the
   reported and delivered effort stay at that value (a run without heating contrast);
 - disturbances: unflagged window openings (1–3 K drop in 10–20 min by default), missing data
@@ -60,6 +65,7 @@ from .base import Sample, ThermalParameters
 from .sun import elevation_deg
 
 SUN_SITE = (45.0, 0.0)  # generic synthetic site (latitude, longitude), not a real home
+SENSOR_SUN_FULL_DEG = 10.0  # a sun-exposed sensor box takes its full excess at this elevation
 
 DEFAULT_START = datetime(2025, 1, 6, 0, 0, tzinfo=UTC)  # a Monday
 
@@ -101,7 +107,17 @@ class RoomSpec:
     effort_events: bool = False  # extra effort-only samples at every reported switch
     sun_index: bool = False  # produce the per-minute solar index (SyntheticRun.sun)
     solar_gain: float = 0.0  # K/h per unit of the solar index (needs sun_index)
+    cloud_report: bool = False  # samples carry the day's cloud in % (needs sun_index)
     cold_gain: float = 0.0  # a1: heating rate a + a1·(20 − T_out) (weather compensation)
+    # outdoor sensor in the sun: + this many K at a clear-sky noon (scaled by the sun's
+    # elevation over the day's highest and by the day's clouds, SunProfile.sensor_bias;
+    # 0 = shaded)
+    sensor_sun_k: float = 0.0
+    # a weather entity: ``Sample.weather_c`` = the true outdoor − ``weather_offset_k``
+    # (the local sensor reads that much above the forecast source at night), updated
+    # hourly, with its own noise
+    weather: bool = False
+    weather_offset_k: float = 0.0
     seed: int = 1
 
     @property
@@ -215,10 +231,24 @@ class SunProfile:
             elevation_deg(start_ts + i * self.STEP_MIN * 60.0, *SUN_SITE) for i in range(n)
         ]
 
-    def __call__(self, t_min: float) -> float:
+    def elevation(self, t_min: float) -> float:
         i, f = divmod(t_min / self.STEP_MIN, 1.0)
         i = int(i)
-        elev = self.elev[i] + (self.elev[i + 1] - self.elev[i]) * f
+        return self.elev[i] + (self.elev[i + 1] - self.elev[i]) * f
+
+    def sensor_bias(self, t_min: float, k: float) -> float:
+        """Sun on an outdoor sensor: ``k`` K on a clear day once the sun is
+        :data:`SENSOR_SUN_FULL_DEG` up (linear from the horizon), ×
+        ``0.15 + 0.85·(1 − cloud)`` of the day (an overcast day still warms it by 15 %:
+        +1.5 K for ``k`` = 10)."""
+        elev = self.elevation(t_min)
+        if elev <= 0.0:
+            return 0.0
+        cloud = self.cloud[int(t_min // 1440)]
+        return k * min(1.0, elev / SENSOR_SUN_FULL_DEG) * (0.15 + 0.85 * (1.0 - cloud))
+
+    def __call__(self, t_min: float) -> float:
+        elev = self.elevation(t_min)
         if elev <= 0.0:
             return 0.0
         cz = math.sin(math.radians(elev))
@@ -341,6 +371,11 @@ def generate(
     nb_list: list[float] = []
     sun_profile = SunProfile(spec, days, start) if spec.sun_index else None
     sun_list: list[float] = []
+    # the sun on the outdoor sensor (same clouds as the solar index) and the weather
+    # entity: their own random streams, so the other runs keep their noise
+    sensor_sun = (sun_profile or SunProfile(spec, days, start)) if spec.sensor_sun_k > 0 else None
+    wx_rng = random.Random(spec.seed * 7907 + 13) if spec.weather else None
+    wx_value: float | None = None
     emitter = 0.0
     em_alpha = (
         1.0 - math.exp(-1.0 / spec.emitter_tau_minutes) if spec.emitter_tau_minutes > 0 else 1.0
@@ -351,6 +386,8 @@ def generate(
     for m in range(n):
         ts = start + timedelta(minutes=m)
         tout = outdoor(m)
+        if wx_rng is not None and m % 60 == 0:
+            wx_value = round(tout - spec.weather_offset_k + wx_rng.gauss(0.0, 0.3), 1)
         sp = spec.comfort_c if _in_comfort(spec, ts) else spec.eco_c
         if temp < sp - spec.hysteresis_k:
             heating = True
@@ -405,6 +442,8 @@ def generate(
             if m in glitch:
                 meas = round(meas + glitch[m], 1)
             o = round(tout + rng.gauss(0.0, 0.1), 1) if spec.has_outdoor else None
+            if o is not None and sensor_sun is not None:
+                o = round(o + sensor_sun.sensor_bias(m, spec.sensor_sun_k), 1)
             samples.append(
                 Sample(
                     ts,
@@ -414,6 +453,12 @@ def generate(
                     excluded[m],
                     setpoint_c=sp,
                     neighbor_c=None if tnb is None else round(tnb + rng.gauss(0.0, 0.05), 1),
+                    weather_c=wx_value,
+                    cloud_pct=(
+                        round(100.0 * sun_profile.cloud[m // 1440], 1)
+                        if spec.cloud_report and sun_profile is not None
+                        else None
+                    ),
                 )
             )
         # advance one minute

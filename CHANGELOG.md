@@ -17,9 +17,104 @@ before 0.6.0 are described on the
 - `sensor.<zone>_arrival_temperature` attributes `low_c` / `high_c` (an 80 % band that
   widens with the time to the arrival), `with_preheat_c` (the temperature the planned
   preheat gives at the arrival) and `low_confidence` (arrival more than 24 h ahead).
+- **Outdoor mode `auto` works** (it read like `sensor` in 0.6.0b0). With a weather entity
+  the outdoor temperature is the weather entity's plus the mean difference to the
+  outdoor sensor at night (the last 7 days, sun below −3°): the forecast source
+  calibrated on the local sensor, so sun on the sensor no longer shortens the learnt
+  time constant. The weather forecast gets the same offset. A week without nights with
+  both values keeps the last offset.
+- Without a weather entity, `auto` caps the sensor's daytime readings by its *shade line*
+  + 1 K, but only once the sensor is found in the sun: on at least 3 of the last 14 days
+  its excess over the line from its sunrise to its sunset reading peaked within 1.5 h of
+  solar noon and, before noon and normalised by the sun's height (÷ sin elevation),
+  exceeded 9 K. The air's own afternoon warming does not count (a shaded sensor's
+  excess peaks later and stays small before noon), so a shaded sensor is left as it is.
+  Before today's sunset reading the line follows the mean sunrise→sunset slope of the
+  sunny days of the last week (no such day: no cap).
+- Repair `outdoor_sun_exposure` (informational, with hysteresis): raised when the
+  outdoor sensor is found in the sun (more than 3 K above the weather on 3 of the last 14
+  days, or the shade-line rule above), cleared once its sun excess has stayed below 2 K
+  for 3 days in a row; an ignored issue stays ignored until then. It shows the measured
+  excess. In `auto` nothing needs doing; in another mode it suggests `auto`.
+- `sensor.<zone>_outdoor_used` attributes `offset_k`, `sun_excess_k` and `sun_exposed`.
+- **Solar gain term.** A sun index (clear-sky irradiance from the sun's height × a cloud
+  factor from the weather entity's `cloud_coverage`, × the facade share when the main
+  window direction is set) is offered to model selection as the term `solar` and kept
+  only when it lowers the cross-validated 3-hour forecast error by 3 %. When kept, the
+  pre-heat, coast and preheat start use the forecast's cloud coverage, once most of the
+  (recency-weighted) archive carries cloud coverage: until then `s` was fitted mostly on
+  the clear-sky index, and predictions stay clear-sky too. The term is decided once a
+  day (the decision survives restarts): between two checks a rejected term is not tried
+  and a selected one is kept without re-scoring the set without it, so an hourly refit
+  costs about the same as before (the daily check itself costs ~75 ms more on a zone
+  where the term is selected, ~3 ms per hour amortised). On a synthetic sunny room the
+  6-hour daytime forecast error falls by ~85–90 %.
+- The main window direction (already asked in the surroundings step) is now used, and
+  is also an option. Changing it keeps the data and refits the parameters. A zone that
+  already had a direction set (0.6.0b0) keeps its parameters on upgrade.
+- The fine record and the hourly archive keep the weather entity's cloud coverage
+  (new columns, written only when there is a value). A new zone also takes it from the
+  recorder history of the weather entity; existing zones collect it from now on (no
+  re-import).
+- **Open windows.** The window sensors (asked in the surroundings step, stored since
+  0.6.0b0) are now read, live and from the recorder history: while one reports open
+  (`on`, or `open`), the rows are flagged and left out of learning. With or without a
+  sensor (another window, a contact that missed it), a fall faster than `max(1.5 K/h, 4
+  × the modelled loss)` for 10 minutes marks an opening until the slope is back within
+  twice the modelled one, at most an hour at a time; the modelled loss includes the heat
+  (a fall while heating counts in full, a throttling valve's heat does not), and right
+  after the heat stops the threshold is raised by the heating rate × the heat that just
+  stopped (a convector zone also needs 15 minutes of fall), so a normal switch-off is
+  not an opening. While a window is open now the status is `window_open` and
+  `preheat_minutes` keeps its last value. On synthetic rooms with unflagged 1–3 K
+  openings twice a week, about 84 % are masked and `b_o` stays within 3 % of the truth;
+  rooms without openings have almost no row masked. The first fit masks with provisional
+  parameters (the base model fitted once on the same rows).
 
 ### Changed
 
+- `binary_sensor.<zone>_window_suspected` (diagnostic) is now the live state: on while a
+  window is open now (a window sensor, or an opening detected on the newest rows), the
+  same condition as the status `window_open`. It was the last fit's guess for the newest
+  hour. The fit's guard it replaces (a fall of 0.6 K in 15 minutes beyond the room's own
+  99th percentile, held 2 hours) is gone; the hourly guard on archive hours is
+  unchanged. The detector uses the published parameters, so a refit right after another
+  one can mask a few rows differently (a refit on the same data settles after one or
+  two).
+- Store: each pending sample carries the weather value, the cloud coverage and the
+  window state as its 8th to 10th elements (0.6.0b0 reads the first seven); the fine
+  record's window flags were already stored.
+- Zones set up with 0.6.0b0 in `auto` (the default for new zones there) change on
+  upgrade: their outdoor temperature becomes the calibrated weather (or the capped
+  sensor), so their heat-up minutes, coasts and parameters move, most where the sensor
+  gets sun. `sensor.<zone>_outdoor_used` shows that value, and the forecast used by
+  the pre-heat carries the night offset.
+- The stored outdoor columns are the raw outdoor sensor and the raw weather value side
+  by side (the weather column was empty before); the outdoor mode is applied when the
+  model reads them. Changing the outdoor mode or the outdoor sources no longer clears
+  the daytime outdoor values of data older than the recorder history: everything is
+  kept and the parameters are refitted. Rows written before the upgrade hold, in the
+  sensor column, the combined value of the mode then in use (their weather column is
+  empty): a mode change does not reconvert them, and every mode reads them as they are,
+  except that in `auto` the shade cap also applies to them on the days the sensor is
+  found in the sun.
+- Zones in `sensor`, `weather` or `min` (every zone set up before 0.6) read the same
+  outdoor temperature as before, with two small exceptions. When the outdoor sensor is
+  unavailable, its last value is carried for up to 3 hours (as for a missing sample)
+  before the weather takes over, where the weather took over at once before. In `min`,
+  the hours older than 14 days compare the hourly means of the two sources instead of
+  averaging the lower of the two per 5 minutes: they differ only in hours where the two
+  cross, by a few tenths of a kelvin. Stored data keeps its meaning, so there is no
+  re-import and no extra refit on upgrade. A zone in `min` because its sensor gets sun
+  may switch to `auto`.
+- A downgrade to 0.6.0b0 keeps working: this version only adds store keys (the outdoor
+  calibration, the solar check, the learnt window direction, three values per pending
+  sample, the cloud columns). But 0.6.0b0 reads the raw sensor where it stored the
+  combined value, in every row this version wrote (the 14-day ring and the hourly
+  archive). For a zone in `weather` or `min` whose sensor gets sun that is as if it were
+  in `sensor`: on a sunny synthetic room the outdoor loss falls by about 55 % (a shaded
+  sensor: about 1 %). After such a downgrade run the `retrain` service with `replace` to
+  rebuild from the recorder history (older data is then lost).
 - The `scenario` attribute of `sensor.<zone>_preheat_minutes` is the scenario actually
   simulated: `together` or `alone` once the house model is validated, `frozen`
   otherwise (it was always `frozen` before). Without a validated house model the
@@ -28,6 +123,13 @@ before 0.6.0 are described on the
   steady state at full heat (`max_reachable_temperature`) lies just below it. With the
   house model on, `max_reachable_temperature` is the steady state of the coupled house
   under the scenario.
+- Zones whose `solar` term is not selected publish the same values as before; the fit
+  diagnostics list the term's gain under `selection`, and with a home location `solar`
+  no longer appears in `dropped_inputs` (the sun index is always available: it is
+  offered, not dropped). Where it is selected, the
+  parameters (`c` most), heat-up minutes and coasts change by day.
+- A downgrade to 0.6.0b0 drops the cloud columns at its next save (it ignores them, and
+  the `solar` term) and fits as before.
 - `together` assumes the siblings heat at their share of heating over the last 14 days;
   when they did not heat at all (heating off, summer) that share is unknown and the
   heat-up is never shorter than with frozen neighbours. A sibling whose heating is
@@ -76,8 +178,9 @@ what is migrated and how to go back.
 - **Hourly archive** of up to 730 days next to a 14-day, 5-minute record, so old seasons
   keep counting after the recorder has purged them.
 - **Long-term statistics back-fill**: on the first setup and after the upgrade, the
-  recorder's hourly statistics of the room, outdoor, neighbour and effort sensors fill the
-  archive for up to 730 days. An imported hour never replaces one Heatcast observed itself.
+  recorder's hourly statistics of the room, outdoor, neighbour and effort sensors fill
+  the archive for up to 730 days. An imported hour never replaces one Heatcast observed
+  itself.
 - New service `room_thermal_model.backfill_statistics` (optional `days`, 1–730) to run the
   import again, e.g. after changing the outdoor or neighbour sensors. `retrain` now also
   runs it.

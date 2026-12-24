@@ -72,6 +72,7 @@ from .episodes import (
 from .estimate import (
     C_MAX,
     HOUSE_HORIZONS_H,
+    TERMS,
     fit_house,
     fit_zone,
     limit_step,
@@ -101,15 +102,18 @@ from .features import (
     house_windows,
     nan_array,
     prepare_ring,
-    window_drop_mask,
+    window_mask,
     windows_from_archive,
     windows_from_ring,
 )
 from .lag import lowpass, transit_state
+from .outdoor import effective_series
 from .ring import FineRing, ceil_ts, dt_of, floor_ts, resample, ts_of
 from .rollup import rollup
-from .simulate import Inputs, Plan, Scenario, time_to_target, trajectory
+from .simulate import STEP_MIN, Inputs, Plan, Scenario, time_to_target, trajectory
 from .simulate import latest_start as sim_latest_start
+from .solar import DIRECTIONS, solar_index
+from .sun import elevations_deg, positions_deg
 from .types import F_WINDOW, HourRow, HouseParams, ZoneParams
 
 STATE_VERSION = 5
@@ -117,8 +121,15 @@ MODEL_NAME = "ib"  # integral balance
 SUPPORTED_STATE_VERSIONS = frozenset({1, 2, 3, 4, 5})
 RING_DAYS = 14.0  # fine ring (spec §3)
 ARCHIVE_DAYS = 730  # the default of ModelConfig.archive_days
+CONTEXT_DAYS = 14  # outdoor ``auto``: archive days before the ring read with the ring
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
+# a rejected solar term (spec §3.5) is tried again by the first fit a day after: its
+# held-out score is the costly part of selection, and a day adds one day of sun
+SOLAR_RECHECK_S = 86400.0
+# the forecast cloud attenuates the predicted sun only when at least this share of the
+# fit's weighted data carried cloud (else s was fitted mostly on the clear-sky proxy)
+CLOUD_FIT_SHARE = 0.5
 HOUSE_KEEP_MAX_S = 7 * 86400.0  # a node kept without a house signal expires after this
 PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
 PLATEAU_SLOPE_K_H = 0.3  # ... (|dT/dt| below this) receives only the heat it loses ...
@@ -154,7 +165,9 @@ COAST_BAND_Z = 1.2816  # half-width of the central 80 % of a normal error
 COAST_SIGMA_3H_PRIOR = 0.2
 LOW_CONFIDENCE_MINUTES = 24 * 60.0  # predictions beyond 24 h are low_confidence
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
-WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit's ring
+# the live open-window state (spec §3.5): the detector on the newest rows of the ring,
+# with the emitter lag's warm-up (3 τ + the dead time) before them
+WINDOW_LIVE_ROWS = 36  # 3 h
 
 
 # the seasonal outdoor profile: (T_c or None = measured outdoor, daily amplitude K,
@@ -315,7 +328,32 @@ class ZoneModel(ThermalModel):
         self.config = config or ModelConfig()
         # the house signal q_h of the sibling zones (set_house_signal), not persisted
         self._house_signal: np.ndarray | None = None
+        # the site (latitude, longitude) of the outdoor mode ``auto`` (set_site), not
+        # persisted; memo of the sun's elevation per row and of the archive's outdoor
+        self._site: tuple[float, float] | None = None
+        self._elev_memo: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._az_memo: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._arch_out_memo: tuple[Any, np.ndarray, np.ndarray] | None = None
+        self._arch_sun_memo: tuple[Any, np.ndarray, np.ndarray] | None = None
         self.reset()
+
+    def set_site(self, latitude: float | None, longitude: float | None) -> None:
+        """The zone's site, for the sun's elevation of the outdoor mode ``auto``
+        (:mod:`rtm_core.outdoor`: night offset, sun exposure, shade cap). Not persisted
+        (no location in the stores or diagnostics): the caller sets it after every
+        construction or restore. Without it ``auto`` reads like ``sensor`` and there is
+        no solar proxy (the term ``"solar"`` is not offered to model selection)."""
+        site = (
+            None if latitude is None or longitude is None else (float(latitude), float(longitude))
+        )
+        if site != self._site:
+            if self._site is not None:
+                # the site moved: the solar check was made for another sun (a restored
+                # model starts without a site and keeps its check: see _solar_fresh)
+                self._solar_check = None
+            self._site = site
+            self._elev_memo, self._arch_out_memo = {}, None
+            self._az_memo, self._arch_sun_memo = {}, None
 
     # -- state ----------------------------------------------------------------------------
     @property
@@ -405,6 +443,10 @@ class ZoneModel(ThermalModel):
         )
         self._last_good: ZoneParams | None = None
         self._params_fit_ts: float | None = None
+        # the last fit that scored "solar" (full selection): (epoch s, its gain, the
+        # window direction it was scored with); persisted, so a restart does not re-run
+        # the costly check
+        self._solar_check: tuple[float, float | None, str | None] | None = None
         self._history: list[tuple[float, ZoneParams]] = []
         self._last_fit_ts: float | None = None
         self._data_end_at_fit: float | None = None
@@ -475,7 +517,8 @@ class ZoneModel(ThermalModel):
             self._last_sample_ts = t
         if s.indoor_c is not None and (self._last_indoor_ts is None or t > self._last_indoor_ts):
             self._last_indoor_ts = t
-        if s.outdoor_c is not None and (self._last_outdoor_ts is None or t > self._last_outdoor_ts):
+        has_out = s.outdoor_c is not None or s.weather_c is not None
+        if has_out and (self._last_outdoor_ts is None or t > self._last_outdoor_ts):
             self._last_outdoor_ts = t
 
     def add_sample(self, sample: Sample) -> None:
@@ -540,9 +583,8 @@ class ZoneModel(ThermalModel):
             return
         lag = self._lag()
         try:
-            rows = rollup(
-                ring, self._q(ring, lag), self._sun(ring), upto_ts, nan_array(ring.effort), lag
-            )
+            # the solar proxy is derived when read (from the stored cloud coverage)
+            rows = rollup(ring, self._q(ring, lag), None, upto_ts, nan_array(ring.effort), lag)
         except ValueError:  # ring start off the step grid (old stores): nothing to keep
             return
         self.archive.extend(rows)
@@ -571,15 +613,31 @@ class ZoneModel(ThermalModel):
         self.archive.trim(self.config.archive_days)
         return added
 
-    @staticmethod
-    def _flag_windows(ring: FineRing) -> None:
-        """Mark suspected (unflagged) window openings in the window column of ``ring``,
-        the fit's snapshot (:func:`rtm_core.features.window_drop_mask`); flags are only
-        ever added. The live ring, the store and the archive keep the sensor flags only:
-        the detector is relative to the ring's own falls, a heuristic of each fit."""
-        for k, hit in enumerate(window_drop_mask(ring)):
-            if hit:
-                ring.window[k] = True
+    def _flag_windows(self, ring: FineRing) -> RingPrep | None:
+        """Mark the open windows in the window column of ``ring``, the fit's snapshot
+        (:func:`rtm_core.features.window_mask` with the published parameters: the
+        sensor flags OR-ed with the unflagged openings); flags are only ever added, and
+        the windows that contain a marked row are not fitted. The live ring, the store
+        and the archive keep the sensor flags only: the detector depends on the
+        parameters of each fit (before the first, :meth:`_provisional_params`).
+        Returns the ring's :func:`prepare_ring` with the marks (the fit's windows reuse
+        it; its throttle mask saw the sensor flags only)."""
+        if not len(ring):
+            return None
+        prep = prepare_ring(ring)
+        p, mask_prep = self._params, prep
+        if p is None:
+            p = self._provisional_params(ring, prep)  # None: the detector's floor only
+            # its lag is a guess: the loss alone sets the threshold, not the heat
+            mask_prep = prep._replace(throttled=np.ones(len(ring), dtype=bool))
+        nb = nan_array(ring.neighbor) if p is not None and "neighbor" in p.terms else None
+        sun = self._sun(ring) if p is not None and "solar" in p.terms else None
+        out = self._out(ring) if p is not None else None
+        mask = window_mask(
+            ring, p, ring.window, out=out, nb=nb, sun=sun, prep=mask_prep, fast_air=self._fast_air
+        )
+        ring.window = mask.tolist()
+        return prep._replace(window=mask)
 
     def _trim(self) -> None:
         if self._last_sample_ts is None or self._ring.start_ts is None:
@@ -591,27 +649,6 @@ class ZoneModel(ThermalModel):
             self._ring.trim_before(hour)
 
     # -- input changes --------------------------------------------------------------------
-    def drop_outdoor(self, before_ts: float, keep: Callable[[float], bool]) -> int:
-        """Forget the outdoor value of ring rows and archive hours before ``before_ts``
-        where ``keep(ts)`` is False (the outdoor source changed). Returns rows cleared."""
-        ring = self._ring
-        cleared = 0
-        if ring.start_ts is not None:
-            for k in range(len(ring)):
-                ts = ring.ts(k)
-                if ts >= before_ts:
-                    break
-                if ring.outdoor[k] is not None and not keep(ts):
-                    ring.outdoor[k] = None
-                    cleared += 1
-        changed = [
-            r._replace(out_sensor=None)
-            for r in self.archive.rows()
-            if r.ts < before_ts and r.out_sensor is not None and not keep(float(r.ts))
-        ]
-        self.archive.extend(changed)  # same ts and valid_min: each replaces its row
-        return cleared + len(changed)
-
     def fill_neighbor(
         self, points: Sequence[tuple[float, float]], before_ts: float, max_gap_s: float = 7200.0
     ) -> int:
@@ -664,8 +701,14 @@ class ZoneModel(ThermalModel):
 
     def _archive_cols(self, before_ts: float | None) -> dict[str, np.ndarray]:
         """Archive columns of the hours that ended by ``before_ts`` (the ring start: the
-        ring covers the rest; an hour is never fitted twice)."""
+        ring covers the rest; an hour is never fitted twice), with ``out``: the outdoor
+        the model reads by the outdoor mode (:meth:`_archive_out`), and ``sun``: the
+        solar proxy (:meth:`_archive_sun`, with a site; derived, never stored)."""
         cols = self.archive.columns()
+        if len(cols["ts"]):
+            cols = {**cols, "out": self._archive_out(cols)}
+            if (sun := self._archive_sun(cols)) is not None:
+                cols["sun"] = sun
         if before_ts is None or not len(cols["ts"]):
             return cols
         keep = cols["ts"] + 3600 <= before_ts
@@ -719,11 +762,183 @@ class ZoneModel(ThermalModel):
     def _ring_ts(self, ring: FineRing) -> np.ndarray:
         return float(ring.start_ts or 0.0) + ring.step_s * np.arange(len(ring), dtype=float)
 
-    @staticmethod
-    def _measured_out(ring: FineRing) -> np.ndarray:
+    def _elevations(self, ts: np.ndarray, slot: str) -> np.ndarray | None:
+        """The sun's elevation at the sorted epoch seconds ``ts`` (degrees; ``None``
+        without a site). Kept per ``slot`` (``ring``, ``archive``, ``context``): only the
+        timestamps the slot did not have yet are computed (an hourly refit adds one
+        archive hour and twelve ring rows)."""
+        if self._site is None:
+            return None
+        ts = np.asarray(ts, dtype=float)
+        old = self._elev_memo.get(slot)
+        if old is not None and len(old[0]):
+            i = np.clip(np.searchsorted(old[0], ts), 0, len(old[0]) - 1)
+            hit = old[0][i] == ts
+            if hit.all():
+                elev = old[1][i]
+            else:
+                elev = np.empty(len(ts))
+                elev[hit] = old[1][i[hit]]
+                elev[~hit] = elevations_deg(ts[~hit], *self._site)
+        else:
+            elev = elevations_deg(ts, *self._site)
+        self._elev_memo[slot] = (ts, elev)
+        return elev
+
+    def _azimuths(self, ts: np.ndarray, slot: str) -> np.ndarray | None:
+        """The sun's azimuth at the sorted epoch seconds ``ts``, memoised per ``slot``
+        like :meth:`_elevations` (only with a site)."""
+        if self._site is None:
+            return None
+        ts = np.asarray(ts, dtype=float)
+        old = self._az_memo.get(slot)
+        if old is not None and len(old[0]):
+            i = np.clip(np.searchsorted(old[0], ts), 0, len(old[0]) - 1)
+            hit = old[0][i] == ts
+            az = np.empty(len(ts))
+            az[hit] = old[1][i[hit]]
+            if not hit.all():
+                az[~hit] = positions_deg(ts[~hit], *self._site)[1]
+        else:
+            az = positions_deg(ts, *self._site)[1]
+        self._az_memo[slot] = (ts, az)
+        return az
+
+    @property
+    def window_direction(self) -> str | None:
+        """The zone's main window direction (one of :data:`rtm_core.solar.DIRECTIONS`),
+        ``None`` when not set (or not one of them)."""
+        d = self.config.window_direction
+        return d if d in DIRECTIONS else None
+
+    def _solar(self, ts: np.ndarray, cloud: np.ndarray, slot: str) -> np.ndarray | None:
+        """The solar proxy ``I_sun`` (:func:`rtm_core.solar.solar_index`) at the epoch
+        seconds ``ts`` with the cloud coverage ``cloud`` (%, NaN = unknown → clear
+        sky); ``None`` without a site."""
+        elev = self._elevations(ts, slot)
+        if elev is None:
+            return None
+        direction = self.window_direction
+        az = self._azimuths(ts, slot) if direction is not None else None
+        return solar_index(elev, cloud, az, direction)
+
+    def _sun(self, ring: FineRing) -> np.ndarray | None:
+        """Per-row solar proxy of ``ring`` at mid-row (spec §3.5): clear-sky irradiance ×
+        the cloud factor of the ring's cloud column × the facade projection; ``None``
+        without a site. Derived when read, never stored: a new window direction or site
+        applies to all the data. Memoised for the fit's snapshot; a head of it (rolling
+        origin) is a slice of it."""
+        if self._site is None or ring.start_ts is None or not len(ring):
+            return None
+        fit = self._fit_ring
+        if ring is fit and "sun" in self._fit_cols:
+            return self._fit_cols["sun"]
+        if (
+            fit is not None
+            and ring is not fit
+            and ring.start_ts == fit.start_ts
+            and len(ring) <= len(fit)
+            and ring.step_s == fit.step_s
+        ):
+            full = self._sun(fit)
+            return None if full is None else full[: len(ring)]
+        ts = self._ring_ts(ring) + 0.5 * ring.step_s
+        # another ring (diagnostics, a held-out ring) has its own slot: the fit ring's
+        # positions stay memoised for the next refit
+        sun = self._solar(ts, nan_array(ring.cloud_col()), "sun" if ring is fit else "sun_other")
+        if ring is fit and sun is not None:
+            self._fit_cols["sun"] = sun
+        return sun
+
+    def _archive_sun(self, cols: dict[str, np.ndarray]) -> np.ndarray | None:
+        """The solar proxy per archive hour (the sun at mid-hour, the hour's mean cloud
+        coverage); memoised per archive state, site and window direction."""
+        if self._site is None:
+            return None
+        memo = self._arch_sun_memo
+        key = (self._site, self.window_direction)
+        if memo is not None and memo[0] == key and memo[1] is cols["ts"]:
+            return memo[2]
+        ts = np.asarray(cols["ts"], dtype=float) + 1800.0
+        sun = self._solar(ts, np.asarray(cols["cloud"], dtype=float), "archive")
+        assert sun is not None
+        self._arch_sun_memo = (key, cols["ts"], sun)
+        return sun
+
+    def _effective(
+        self, ts: np.ndarray, sensor: np.ndarray, weather: np.ndarray, elev
+    ) -> np.ndarray:
+        lon = self._site[1] if self._site is not None else 0.0
+        return effective_series(self.config.outdoor_mode, ts, sensor, weather, elev, lon)
+
+    def measured_outdoor(self, ring: FineRing) -> np.ndarray:
+        """The outdoor per row of ``ring`` (this model's or any ring of the same zone) as
+        the model reads it: by the outdoor mode, from the raw sensor and weather columns
+        (NaN where neither has a value)."""
+        return self._measured_out(ring)
+
+    def _measured_out(self, ring: FineRing) -> np.ndarray:
+        """The outdoor per ring row by the outdoor mode, from the raw sensor and weather
+        columns (:func:`rtm_core.outdoor.effective_series`); NaN where neither has a
+        value."""
+        fit_ring = ring is self._fit_ring
+        if fit_ring and "measured_out" in self._fit_cols:
+            return self._fit_cols["measured_out"]
         out = nan_array(ring.outdoor)
         wx = nan_array(ring.weather)
-        return np.where(np.isfinite(out), out, wx)
+        if self.config.outdoor_mode != "auto" or self._site is None or not len(ring):
+            return self._effective(np.zeros(0), out, wx, None)
+        fit = self._fit_ring
+        if (
+            fit is not None
+            and not fit_ring
+            and ring.start_ts == fit.start_ts
+            and len(ring) <= len(fit)
+            and ring.step_s == fit.step_s
+        ):
+            # a head of the fit's ring (rolling origin): the outdoor is an input known
+            # in advance, read with the whole ring
+            return self._measured_out(fit)[: len(ring)]
+        ts = self._ring_ts(ring)
+        elev = self._elevations(ts, "ring")
+        assert elev is not None
+        # the archive hours of the 14 days before the ring: the trailing offset and
+        # exposure windows of the ring's first days
+        cols = self.archive.columns()
+        a_ts = np.asarray(cols["ts"], dtype=float)
+        start = float(ring.start_ts or 0.0)
+        sel = (a_ts + 3600.0 <= start) & (a_ts >= start - CONTEXT_DAYS * 86400.0)
+        if not sel.any():
+            eff = self._effective(ts, out, wx, elev)
+        else:
+            c_ts = a_ts[sel] + 1800.0
+            c_el = self._elevations(c_ts, "context")
+            assert c_el is not None
+            eff = self._effective(
+                np.concatenate((c_ts, ts)),
+                np.concatenate((np.asarray(cols["out_sensor"], dtype=float)[sel], out)),
+                np.concatenate((np.asarray(cols["out_weather"], dtype=float)[sel], wx)),
+                np.concatenate((c_el, elev)),
+            )[int(sel.sum()) :]
+        if fit_ring:
+            self._fit_cols["measured_out"] = eff
+        return eff
+
+    def _archive_out(self, cols: dict[str, np.ndarray]) -> np.ndarray:
+        """The outdoor per archive hour by the outdoor mode (the sun at mid-hour);
+        memoised per archive state (the column cache is rebuilt on every change)."""
+        memo = self._arch_out_memo
+        key = (self.config.outdoor_mode, self._site)
+        # the memo holds the ts array it was computed for (no id reuse)
+        if memo is not None and memo[0] == key and memo[1] is cols["ts"]:
+            return memo[2]
+        o_s = np.asarray(cols["out_sensor"], dtype=float)
+        o_w = np.asarray(cols["out_weather"], dtype=float)
+        ts = np.asarray(cols["ts"], dtype=float) + 1800.0
+        elev = self._elevations(ts, "archive") if self.config.outdoor_mode == "auto" else None
+        out = self._effective(ts, o_s, o_w, elev)
+        self._arch_out_memo = (key, cols["ts"], out)
+        return out
 
     def _season(self, ring: FineRing | None) -> tuple[float | None, float, dict[int, float]]:
         """``(T_c, amplitude, day levels)`` for ``ring``: the running fit's own profile
@@ -763,7 +978,8 @@ class ZoneModel(ThermalModel):
         if tc is None or not len(cols.get("ts", ())):
             return cols
         ts = np.asarray(cols["ts"], dtype=float) + 1800.0
-        return {**cols, "out_sensor": np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)}
+        prof = np.asarray(self._seasonal_at(ts, tc, amp, days), dtype=float)
+        return {**cols, "out_sensor": prof, "out": prof}
 
     def _learn_seasonal(
         self, ring: FineRing, quantum: float, now_ts: float
@@ -846,12 +1062,21 @@ class ZoneModel(ThermalModel):
             days = {k: v - mean for k, v in new.items()}
         return float(tc), float(amp), days
 
-    def _pipeline(self, ring: FineRing, cols: dict[str, np.ndarray], quantum: float):
-        """Window builders of ``ring`` + archive ``cols`` per lag (memoised)."""
+    def _pipeline(
+        self,
+        ring: FineRing,
+        cols: dict[str, np.ndarray],
+        quantum: float,
+        prep: RingPrep | None = None,
+    ):
+        """Window builders of ``ring`` + archive ``cols`` per lag (memoised); ``prep``:
+        the ring's :func:`prepare_ring` when the caller has it."""
         out = self._col(ring, "out")
         nb_a = nan_array(ring.neighbor)
         nb = nb_a if np.isfinite(nb_a).any() else None
-        prep = prepare_ring(ring)
+        sun = self._sun(ring)
+        if prep is None:
+            prep = prepare_ring(ring)
         u = self._col(ring, "effort")
         step = ring.step_minutes
         has_archive = len(cols.get("ts", ())) > 0
@@ -871,14 +1096,14 @@ class ZoneModel(ThermalModel):
 
         def windows(tau: float, d: int) -> Windows:
             if (tau, d) not in memo_w:
-                ring_w = windows_from_ring(ring, q(tau, d), out, nb, None, prep=prep)
+                ring_w = windows_from_ring(ring, q(tau, d), out, nb, sun, prep=prep)
                 memo_w[tau, d] = concat_windows(arch(tau, d), ring_w) if has_archive else ring_w
             return memo_w[tau, d]
 
         def fit(tau: float, d: int) -> ZoneParams:
             return fit_zone(windows(tau, d), (), quantum=quantum, tau_h_min=tau, d_min=d)
 
-        return out, nb, prep, q, (arch if has_archive else None), windows, fit
+        return out, nb, sun, prep, q, (arch if has_archive else None), windows, fit
 
     def _better_by(
         self,
@@ -888,6 +1113,7 @@ class ZoneModel(ThermalModel):
         prep,
         new: ZoneParams,
         out_old: np.ndarray | None = None,
+        sun: np.ndarray | None = None,
     ) -> float:
         """Relative 3-h open-loop improvement of ``new`` over the published set on the
         ring (the newest data, partly unseen by the published set). ``out_old``: the
@@ -896,15 +1122,45 @@ class ZoneModel(ThermalModel):
         if old is None:
             return 1.0
         q_new, q_old = self._q(ring, (new.tau_h_min, new.d_min)), self._q(ring, self._lag())
-        data = open_loop_data(ring, out=out, nb=nb, prep=prep, qs=(q_new, q_old))
+        if "solar" not in new.terms and "solar" not in old.terms:
+            sun = None  # (unused: the scores without the term do not read it)
+        data = open_loop_data(ring, out=out, nb=nb, sun=sun, prep=prep, qs=(q_new, q_old))
         data_old = data
         if out_old is not None and out_old is not out:
-            data_old = open_loop_data(ring, out=out_old, nb=nb, prep=prep, qs=(q_new, q_old))
+            data_old = open_loop_data(
+                ring, out=out_old, nb=nb, sun=sun, prep=prep, qs=(q_new, q_old)
+            )
         s_new, n_new = open_loop_sse(new, q_new, data)
         s_old, n_old = open_loop_sse(old, q_old, data_old)
         if not n_new or not n_old or s_old <= 0:
             return 0.0
         return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
+
+    @property
+    def _solar_key(self) -> str | None:
+        """What a solar check depends on besides the site: the window direction."""
+        return self.window_direction
+
+    def _solar_fresh(self, now_ts: float) -> bool:
+        """A solar check under a day old for this window direction (the site is not
+        persisted: a restored check is taken as made for the site set after the restore;
+        a later site change drops it)."""
+        c = self._solar_check
+        return (
+            c is not None
+            and self._site is not None
+            and c[2] == self._solar_key
+            and 0.0 <= now_ts - c[0] < SOLAR_RECHECK_S
+        )
+
+    def _selection_summary(self, p: ZoneParams, skip: Sequence[str]) -> dict[str, Any]:
+        """Each tried term's relative gain (``None``: not usable); a ``"solar"`` not scored
+        between its daily checks shows the gain of the last check."""
+        sel = {t: (None if not math.isfinite(g) else round(g, 4)) for t, g in p.selection}
+        if "solar" in skip and "solar" not in sel and self._solar_check is not None:
+            g = self._solar_check[1]
+            sel["solar"] = None if g is None or not math.isfinite(g) else round(g, 4)
+        return {t: sel[t] for t in TERMS if t in sel}
 
     def allow_free_step(self) -> None:
         """Let the next fit replace the parameters without the 20 %/day limit (the input
@@ -930,9 +1186,8 @@ class ZoneModel(ThermalModel):
         self._last_fit_ts = now_ts
         ring = self._ring.snapshot()  # samples keep arriving while the executor runs
         self._fit_ring, self._fit_cols = ring, {}
-        self._flag_windows(ring)  # the fit's own copy: never the live ring or the archive
-        # the window_suspected diagnostic: a suspected opening in the newest hour
-        self._window_suspected = any(ring.window[-WINDOW_RECENT_ROWS:]) if len(ring) else None
+        # the fit's own copy: never the live ring or the archive
+        prep0 = self._flag_windows(ring)
         self._data_end_at_fit = ring.end_ts
         if ring.start_ts is None or not len(ring):
             self._summary = {"status": "insufficient_data", "rows": 0}
@@ -953,7 +1208,7 @@ class ZoneModel(ThermalModel):
             self._fit_season = (None, 0.0, {})
         self._fit_cols.pop("out", None)
         self._log_heatups(ring)
-        out, nb, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum)
+        out, nb, sun, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum, prep0)
         old = self._params
         lag = search_lag(
             ring,
@@ -974,6 +1229,15 @@ class ZoneModel(ThermalModel):
             }
             return dict(self._summary)
         tau, d = lag
+        # "solar" is decided once a day (fit budget): between two checks a rejected term
+        # is not tried and a selected one is kept without re-scoring the set without it
+        skip: tuple[str, ...] = ()
+        fixed: tuple[str, ...] = ()
+        if sun is not None and self._solar_fresh(now_ts):
+            if old is not None and "solar" in old.terms:
+                fixed = ("solar",)
+            else:
+                skip = ("solar",)
         new = select_model(
             windows(tau, d),
             ring,
@@ -983,10 +1247,16 @@ class ZoneModel(ThermalModel):
             d_min=d,
             out=out,
             nb=nb,
+            sun=sun,
             prep=prep,
             old=self._last_good,
             incumbent_terms=None if old is None else old.terms,
+            skip_terms=skip,
+            fixed_terms=fixed,
         )
+        if sun is not None and "solar" in dict(new.selection):
+            # scored this time (a full check, or a fixed solar that no longer held)
+            self._solar_check = (now_ts, dict(new.selection)["solar"], self._solar_key)
         tc, amp, sdays = self._fit_season
         if tc is not None and new.b_o > 0 and abs(new.c) < C_MAX - 1e-9:
             # the profile's level only trades with c (b·ΔT_c): the same model with c = 0;
@@ -1004,7 +1274,7 @@ class ZoneModel(ThermalModel):
             and not np.isfinite(self._measured_out(ring)).any()
         ):
             out_old = np.asarray(self._seasonal_at(self._ring_ts(ring), *old_season), dtype=float)
-        better_by = self._better_by(ring, out, nb, prep, new, out_old)
+        better_by = self._better_by(ring, out, nb, prep, new, out_old, sun)
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
@@ -1031,7 +1301,7 @@ class ZoneModel(ThermalModel):
         self._calibration = Calibration.from_log(self.log, now_ts)
         self._exposure = cooling_exposure(ring)
         self._heatups = max(len(detect_heatups(ring)), len(self.log))
-        status = self.status(now)
+        status = self._status(now)
         # the 20 %/day rule needs the readiness evidence; a zone on the seasonal profile
         # (status no_outdoor, which comes first) has it when it would be ready otherwise
         self._was_ready = status == Status.READY or (
@@ -1047,9 +1317,7 @@ class ZoneModel(ThermalModel):
             "lag": {"tau_h_min": tau, "d_min": d},
             "terms": list(new.terms),
             "dropped_inputs": list(new.dropped_inputs),
-            "selection": {
-                t: (None if not math.isfinite(g) else round(g, 4)) for t, g in new.selection
-            },
+            "selection": self._selection_summary(new, (*skip, *fixed)),
             "params": {
                 k: round(float(getattr(new, k)), 5) for k in ("a", "b_o", "k_n", "c", "s", "a1")
             },
@@ -1101,13 +1369,12 @@ class ZoneModel(ThermalModel):
         if len(cols.get("ts", ())):
             q, _, _ = archive_q(cols, *lag, error=False)
             bad = (np.asarray(cols["flags"], dtype=np.int64) & ARCHIVE_DROP_FLAGS) != 0
-            o_s = np.asarray(cols["out_sensor"], dtype=float)
             parts.append(
                 {
                     "ts": np.asarray(cols["ts"], dtype=float),
                     "t": np.where(bad, np.nan, np.asarray(cols["t_mean"], dtype=float)),
                     "nb": np.asarray(cols["nb_mean"], dtype=float),
-                    "out": np.where(np.isfinite(o_s), o_s, np.asarray(cols["out_weather"], float)),
+                    "out": np.asarray(cols["out"], dtype=float),
                     "q": q,
                     "sun": np.asarray(cols["sun"], dtype=float),
                     "valid_min": np.asarray(cols["valid_min"], dtype=float),
@@ -1124,14 +1391,13 @@ class ZoneModel(ThermalModel):
 
             t_rows = np.where(prep.point_bad | prep.window, np.nan, prep.t)
             bad = (prep.point_bad | prep.window)[sl].reshape(hours, per).any(axis=1)
-            o_s, o_w = mean(nan_array(ring.outdoor)), mean(nan_array(ring.weather))
             valid = np.isfinite(nan_array(ring.indoor)[sl].reshape(hours, per)).sum(axis=1)
             parts.append(
                 {
                     "ts": ts[sl][::per],
                     "t": np.where(bad, np.nan, mean(t_rows)),
                     "nb": mean(nan_array(ring.neighbor)),
-                    "out": np.where(np.isfinite(o_s), o_s, o_w),
+                    "out": mean(self._col(ring, "out")),
                     "q": mean(self._q(ring, lag)),
                     "sun": mean(sun)
                     if (sun := self._sun(ring)) is not None
@@ -1282,12 +1548,6 @@ class ZoneModel(ThermalModel):
         house = house._replace(duty=self._signal_duty(ring.end_ts), fit_ts=ring.end_ts)
         return house, {**scores, "windows": int(len(win.y))}
 
-    def _sun(self, ring: FineRing) -> np.ndarray | None:
-        """Per-row solar index of ``ring``: one source for the archive hours (rollup) and
-        the ring hours of the companion data. The facade records none (``None``)."""
-        del ring
-        return None
-
     def _house_summary(self) -> dict[str, Any] | None:
         h = self.house
         if h is None:
@@ -1305,7 +1565,8 @@ class ZoneModel(ThermalModel):
             q = self._q(ring_b, (tau, d))
             nb_a = nan_array(ring_b.neighbor)
             nb = nb_a if np.isfinite(nb_a).any() else None
-            win = windows_from_ring(ring_b, q, self._out(ring_b), nb, None)
+            sun = self._sun(ring_b) if "solar" in chosen.terms else None
+            win = windows_from_ring(ring_b, q, self._out(ring_b), nb, sun)
             if len(cols.get("ts", ())):
                 win = concat_windows(windows_from_archive(cols, tau_h_min=tau, d_min=d), win)
             p = fit_zone(win, chosen.terms, quantum=quantum, tau_h_min=tau, d_min=d)
@@ -1336,8 +1597,91 @@ class ZoneModel(ThermalModel):
             return float(filled[j])
 
         nb0 = ring.neighbor[k] if k < n else None
-        inp = Inputs(out_fn, nb0, None, q0, None, h or None)
+        inp = Inputs(out_fn, nb0, self._ring_sun_fn(p, ring, k), q0, None, h or None)
         return trajectory(p, None, float(t0), inp, plan, minutes, "frozen")
+
+    def _ring_sun_fn(self, p: ZoneParams, ring: FineRing, k: int) -> Callable[[Any], Any] | None:
+        """The recorded solar proxy of ``ring`` from row ``k`` (minutes → index, held
+        after the ring end), for a simulation over the ring; ``None`` when ``p`` has no
+        solar term (the simulator then reads no sun)."""
+        if room_terms(p)[1] <= 0:
+            return None
+        sun = self._sun(ring)
+        if sun is None or k >= len(sun):
+            return None
+        # a view, no copy: the index is always finite (an unknown cloud reads as clear
+        # sky) and the rolling evaluation simulates from every start of the ring
+        fwd = sun[k:]
+        step = ring.step_minutes
+
+        def fn(m: Any) -> Any:
+            j = np.minimum(len(fwd) - 1, (np.asarray(m, dtype=float) // step).astype(int))
+            return fwd[j]
+
+        return fn
+
+    def _cloud_now(self, now_ts: float) -> float | None:
+        """The newest cloud coverage (pending samples, else the ring) at most the outdoor
+        gap older than ``now_ts``; ``None`` when unknown."""
+        oldest = now_ts - self.config.outdoor_max_gap_minutes * 60.0
+        for t, s in reversed(self._pending):
+            if t < oldest:
+                break
+            if s.cloud_pct is not None:
+                return float(s.cloud_pct)
+        ring = self._ring
+        cloud = ring.cloud_col()
+        for k in range(len(cloud) - 1, -1, -1):
+            if ring.ts(k) < oldest:
+                break
+            if cloud[k] is not None:
+                return float(cloud[k])
+        return None
+
+    def _fit_cloud_share(self) -> float:
+        """Share of the fit's data carrying a cloud value: the archive hours weighted as
+        in the fit (:func:`archive_weights`), else the ring's rows."""
+        cols = self.archive.columns()
+        ts = cols.get("ts")
+        if ts is None or not len(ts):
+            cloud = self._ring.cloud_col()
+            return sum(v is not None for v in cloud) / len(cloud) if cloud else 0.0
+        w = archive_weights(ts, cols["valid_min"])
+        total = float(w.sum())
+        return float((w * np.isfinite(cols["cloud"])).sum()) / total if total > 0 else 0.0
+
+    def _sun_fn(
+        self, p: ZoneParams, now_ts: float, forecast: Sequence[ForecastPoint]
+    ) -> Callable[[Any], Any] | None:
+        """The solar proxy along the horizon (spec §3.3): the sun's position from now ×
+        the cloud factor of the forecast ``cloud_coverage`` (linear between the points,
+        the newest observed cloud anchoring now, held outside) × the facade projection.
+        Clear sky when no cloud is known, or while most of the fit's (weighted) data
+        carry none (:data:`CLOUD_FIT_SHARE`; the gain was then fitted mostly on the
+        clear-sky proxy, e.g. the archive before the cloud column existed). ``None`` when
+        ``p`` has no solar term or there is no site."""
+        if room_terms(p)[1] <= 0 or self._site is None:
+            return None
+        pts: list[tuple[float, float]] = []
+        if self._fit_cloud_share() >= CLOUD_FIT_SHARE:
+            pts = sorted(
+                (ts_of(f.ts), float(f.cloud_pct)) for f in forecast if f.cloud_pct is not None
+            )
+            now_cloud = self._cloud_now(now_ts)
+            if now_cloud is not None:
+                pts = [(now_ts, now_cloud)] + [(t, v) for t, v in pts if t > now_ts]
+        xs = np.array([t for t, _ in pts], dtype=float)
+        ys = np.array([v for _, v in pts], dtype=float)
+        half = 0.5 * STEP_MIN * 60.0  # the sun at mid-step, as at mid-row in the fit
+
+        def fn(m: Any) -> Any:
+            ts = now_ts + np.atleast_1d(np.asarray(m, dtype=float)) * 60.0 + half
+            cloud = np.interp(ts, xs, ys) if len(xs) else np.full(len(ts), np.nan)
+            v = self._solar(ts, cloud, "live")
+            assert v is not None
+            return v if np.ndim(m) else float(v[0])
+
+        return fn
 
     def _log_heatups(self, ring: FineRing) -> None:
         """New real heat-ups of the ring into the episode log, each with the prediction of
@@ -1362,7 +1706,8 @@ class ZoneModel(ThermalModel):
             o = float(out[up.k0]) if math.isfinite(out[up.k0]) else self._outdoor_ref
             if o is None:
                 return None
-            inp = Inputs(lambda _m, o=o: o, ring.neighbor[up.k0], None, q0, None, h or None)
+            sun_fn = self._ring_sun_fn(p, ring, up.k0)
+            inp = Inputs(lambda _m, o=o: o, ring.neighbor[up.k0], sun_fn, q0, None, h or None)
             m = time_to_target(
                 p, None, up.t0_c, inp, Plan(0.0), "frozen", up.target_c, SIM_HORIZON_MINUTES
             )
@@ -1387,21 +1732,91 @@ class ZoneModel(ThermalModel):
         ref = ts_of(now) if now is not None else self._last_sample_ts
         if ref is None:
             return None
-        return heat_signal_check(self._ring, self.archive.columns(), ref)
+        return heat_signal_check(
+            self._ring, self._archive_cols(None), ref, ring_out=self._out(self._ring)
+        )
 
     def window_suspected(self) -> bool | None:
-        """A suspected window opening in the newest hour at the last fit (the fit's
-        heuristic, :func:`rtm_core.features.window_drop_mask`); None before a fit."""
-        return getattr(self, "_window_suspected", None)
+        """A window open now (spec §3.5): reported by a window sensor in the newest
+        sample, OR an unflagged opening still running on the newest rows of the ring
+        (:func:`rtm_core.features.window_mask` with the published parameters), with or
+        without a sensor (another window, a contact that missed it); None without
+        data."""
+        if self._ring.end_ts is None and not self._pending:
+            return None
+        return self._window_now()
+
+    def _provisional_params(self, ring: FineRing, prep: RingPrep) -> ZoneParams | None:
+        """The first fit's parameters for its open-window mask: the base terms fitted on
+        the ring at the middle lag of the emitter's grid (one NNLS, the sensor flags
+        only). The detector's floor alone (1.5 K/h, no model) takes a leaky room's
+        normal cooling for openings (fast_radiator_room: 10 % of the rows, its heat-up
+        MAE out of bounds), and no mask at all lets the openings into the first fit.
+        None when the ring cannot tell (too few windows, no loss): the floor then."""
+        cands = lag_candidates(self.emitter)
+        tau, d = cands[len(cands) // 2]
+        out = self._out(ring)
+        w = windows_from_ring(ring, self._q(ring, (tau, d)), out, None, None, prep=prep)
+        p = fit_zone(w, (), quantum=estimate_quantum(ring), tau_h_min=tau, d_min=d)
+        if p.reason == "too_few_windows" or p.b_o <= 0:
+            return None
+        return p
+
+    @property
+    def _fast_air(self) -> bool:
+        """A convector heats the air directly: its switch-off cools fast for a while
+        (:func:`rtm_core.features.window_mask`)."""
+        return self.emitter == "convector"
+
+    def _window_now(self) -> bool:
+        """:meth:`window_suspected`: the newest sample's window sensor OR the detector
+        (:func:`rtm_core.features.window_mask` without the reported flags) on the newest
+        rows. A detected opening that starts while (or right after) the sensor reported
+        open is that opening: once the sensor says closed it does not hold the state.
+        Memoised per ring end and parameters (the status reads it on every update; the
+        ring grows by one row per 5 min)."""
+        if self._pending and self._pending[-1][1].window_open:
+            return True
+        ring, p = self._ring, self._params
+        key = (ring.start_ts, len(ring))
+        memo = getattr(self, "_window_memo", None)
+        if memo is not None and memo[0] == key and memo[1] is p:  # (holds p: no id reuse)
+            return memo[2]
+        open_now = False
+        if len(ring) > 2:
+            warm = 0
+            if p is not None:
+                warm = int(math.ceil((3.0 * p.tau_h_min + p.d_min) / ring.step_minutes))
+            tail = ring.tail(WINDOW_LIVE_ROWS + warm)
+            nb = nan_array(tail.neighbor) if p is not None and "neighbor" in p.terms else None
+            out = self._out(tail) if p is not None else None
+            # No sun: the gain only lowers the threshold, the live check stays cautious.
+            # The tail is too short for band_throttles (72 rows), so a TRV zone's band
+            # rows count as throttled here, unlike in the fit's mask: only a lower heat,
+            # a higher threshold (no false openings on the synthetic TRV rooms).
+            mask = window_mask(tail, p, None, out=out, nb=nb, fast_air=self._fast_air)
+            n = len(mask)
+            k = n - 1 if mask[-1] else n - 2 if mask[-2] else -1  # (the last row: no fall)
+            if k >= 0:
+                while k > 0 and mask[k - 1]:
+                    k -= 1  # the episode's first row
+                reported = np.flatnonzero(np.asarray(tail.window, dtype=bool))
+                open_now = not (len(reported) and k <= reported[-1] + 1)
+        self._window_memo = (key, p, open_now)
+        return open_now
 
     def status(self, now: datetime | None = None) -> Status:
         """The zone's status (spec §3.6, :func:`rtm_core.evaluate.derive_status`); ``now``
         defaults to the newest sample."""
-        return self._status(now)
+        return self._status(now, window=True)
 
-    def _status(self, now: datetime | None = None, *, outdoor_known: bool = False) -> Status:
+    def _status(
+        self, now: datetime | None = None, *, outdoor_known: bool = False, window: bool = False
+    ) -> Status:
         """:meth:`status`; ``outdoor_known`` = as if outdoor data existed (the readiness
-        evidence of a zone on the seasonal profile)."""
+        evidence of a zone on the seasonal profile); ``window``: report ``window_open``
+        (the published status; the readiness evidence and the preheat's confidence
+        ignore a window open now)."""
         ref = ts_of(now) if now is not None else self._last_sample_ts
         cfg = self.config
         # the room sensor has a value now (the newest samples carry one)
@@ -1445,6 +1860,7 @@ class ZoneModel(ThermalModel):
             has_temperature=has_temp,
             had_temperature=self._last_indoor_ts is not None,
             has_outdoor=has_out,
+            window_open=window and has_temp and self._window_now(),
             data_age_s=age,
         )
 
@@ -1610,8 +2026,7 @@ class ZoneModel(ThermalModel):
             q = (b·(T − T_out) + k_n·(T − T_nb) − c) / (a + a1·(T_ref − T_out))
 
         clipped to [0, 1] (``k_n`` / ``a1`` only when fitted; the neighbour term without
-        a neighbour value is left out). The solar term is left out: the facade's ring
-        has no solar index (its windows are built without one), and leaving out a gain
+        a neighbour value is left out). The solar term is left out: leaving out a gain
         only raises the cap, towards the reported heat. ``None`` otherwise: the reported
         heat stands. Without a recorded setpoint there is no evidence of a held setpoint.
 
@@ -1650,10 +2065,10 @@ class ZoneModel(ThermalModel):
         return min(1.0, max(0.0, loss / a_eff))
 
     def _seasonal_outdoor(self, now_ts: float) -> float | None:
-        cols = self.archive.columns()
+        cols = self._archive_cols(None)
         if not len(cols["ts"]):
             return None
-        out = np.where(np.isfinite(cols["out_sensor"]), cols["out_sensor"], cols["out_weather"])
+        out = cols["out"]
         doy = (np.asarray(cols["ts"], dtype=float) / 86400.0) % 365.25
         now_doy = (now_ts / 86400.0) % 365.25
         dist = np.abs(((doy - now_doy) + 182.625) % 365.25 - 182.625)
@@ -1696,19 +2111,23 @@ class ZoneModel(ThermalModel):
         out_fn: Callable[[float], float],
         floor_c: float | None = None,
         now: datetime | None = None,
+        forecast: Sequence[ForecastPoint] = (),
     ) -> Inputs:
         """Simulation inputs from ``now``: the emitter state and the heat in transit of
         the newest data, when it is recent (within ``STATE_MAX_AGE_S`` of ``now``); an
-        older state is not the state now: the emitter is taken as idle."""
+        older state is not the state now: the emitter is taken as idle. The sun along the
+        horizon from ``forecast``'s cloud coverage (:meth:`_sun_fn`, only with a solar
+        term)."""
         latest = self._last_sample_ts
         ref = ts_of(now) if now is not None else latest
         duty = self.sibling_duty(ref)
         duty = 1.0 if duty is None else duty  # (unknown: preheat floors at frozen)
+        sun = None if ref is None else self._sun_fn(p, ref, forecast)
         if now is not None and (latest is None or ts_of(now) - latest > STATE_MAX_AGE_S):
-            return Inputs(out_fn, self._current_neighbor(), None, 0.0, floor_c, None, duty)
+            return Inputs(out_fn, self._current_neighbor(), sun, 0.0, floor_c, None, duty)
         u = self._effort_now()
         q0, h = self._transit(p, u, len(u))
-        return Inputs(out_fn, self._current_neighbor(), None, q0, floor_c, h or None, duty)
+        return Inputs(out_fn, self._current_neighbor(), sun, q0, floor_c, h or None, duty)
 
     def sibling_duty(self, now_ts: float | None) -> float | None:
         """The siblings' duty while heating at ``now_ts``: the live one from the house
@@ -1828,7 +2247,7 @@ class ZoneModel(ThermalModel):
         if out_fn is None:
             return self._status_estimate(start_c, target_c, "no_outdoor", reason)
         cap = self.config.preheat_cap_minutes
-        inp = self._inputs(p, out_fn, now=now)
+        inp = self._inputs(p, out_fn, now=now, forecast=forecast)
         scen = self._scenarios(scenario)
 
         h = self.house
@@ -1905,7 +2324,7 @@ class ZoneModel(ThermalModel):
             reason["status"] = "unreachable" if above else "beyond_horizon"
         reason["capped"] = minutes is not None and minutes > cap
         reason["lead_cap_minutes"] = cap
-        status = self.status()
+        status = self._status()
         return PreheatEstimate(
             minutes=minutes,
             reachable=not above,
@@ -1945,7 +2364,7 @@ class ZoneModel(ThermalModel):
         floor = floor_c if floor_c is not None and floor_c < start_c else None
         scen = effective_scenario(self.house, m, self._scenarios("auto"))
         traj = trajectory(
-            p, self.house, start_c, self._inputs(p, out_fn, floor, now), None, m, scen
+            p, self.house, start_c, self._inputs(p, out_fn, floor, now, forecast), None, m, scen
         )
         return float(np.interp(m, np.arange(len(traj)) * 5.0, traj))
 
@@ -2000,7 +2419,7 @@ class ZoneModel(ThermalModel):
         total = max(0.0, (arrival - now).total_seconds() / 60.0)
         scen = effective_scenario(self.house, total, self._scenarios(scenario))
         floor = floor_c if floor_c is not None and floor_c < start_c else None
-        inp = self._inputs(p, out_fn, floor, now)
+        inp = self._inputs(p, out_fn, floor, now, forecast)
 
         def at_arrival(plan: Plan | None) -> float:
             traj = trajectory(p, self.house, start_c, inp, plan, total, scen)
@@ -2058,7 +2477,7 @@ class ZoneModel(ThermalModel):
         # must be validated for the companion node, not only the pre-heat cap
         scen = effective_scenario(self.house, max(total, 0.0), self._scenarios(scenario))
         floor = floor_c if floor_c is not None and floor_c < start_c else None
-        inp = self._inputs(p, out_fn, floor, now)
+        inp = self._inputs(p, out_fn, floor, now, forecast)
         t_max = self._max_reachable(
             p, out_fn(max(0.0, total)), max_c, scen, max(total, 0.0), inp.duty_h
         )
@@ -2124,7 +2543,18 @@ class ZoneModel(ThermalModel):
             "config": asdict(self.config),
             "ring": self._ring.to_dict(),
             "pending": [
-                [t, s.indoor_c, s.outdoor_c, s.effort, int(s.excluded), s.setpoint_c, s.neighbor_c]
+                [
+                    t,
+                    s.indoor_c,
+                    s.outdoor_c,
+                    s.effort,
+                    int(s.excluded),
+                    s.setpoint_c,
+                    s.neighbor_c,
+                    s.weather_c,
+                    s.cloud_pct,
+                    None if s.window_open is None else int(s.window_open),
+                ]
                 for t, s in self._pending
             ],
             "last_sample_ts": self._last_sample_ts,
@@ -2148,6 +2578,7 @@ class ZoneModel(ThermalModel):
             "was_ready": self._was_ready,
             "episodes": self.log.to_list(),
             "summary": self._summary,
+            "solar_check": None if self._solar_check is None else list(self._solar_check),
         }
 
     @classmethod
@@ -2172,8 +2603,14 @@ class ZoneModel(ThermalModel):
                     t, ind, out, eff, exc = row[:5]
                     sp = row[5] if len(row) > 5 else None
                     nb = row[6] if len(row) > 6 else None
+                    wx = row[7] if len(row) > 7 else None
+                    cl = row[8] if len(row) > 8 else None
+                    win = None if len(row) <= 9 or row[9] is None else bool(row[9])
                     model._pending.append(
-                        (float(t), Sample(dt_of(float(t)), ind, out, eff, bool(exc), sp, nb))
+                        (
+                            float(t),
+                            Sample(dt_of(float(t)), ind, out, eff, bool(exc), sp, nb, wx, cl, win),
+                        )
                     )
                 except (TypeError, ValueError, IndexError):
                     continue
@@ -2229,11 +2666,25 @@ class ZoneModel(ThermalModel):
         model._was_ready = bool(data.get("was_ready", False))
         model._summary = data.get("summary") or {}
         model.house = _house_from_dict(data.get("house"))
+        model._solar_check = _solar_check_from(data.get("solar_check"))
         model._calibration = Calibration.from_log(
             model.log, model._last_fit_ts or model._last_sample_ts or 0.0
         )
         model._trim()
         return model
+
+
+def _solar_check_from(raw: Any) -> tuple[float, float | None, str | None] | None:
+    """The persisted solar check (absent in older documents, or unreadable: None)."""
+    try:
+        ts, gain, key = raw
+        return (
+            float(ts),
+            None if gain is None else float(gain),
+            None if key is None else str(key),
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 __all__ = ["ZoneModel", "effective_scenario", "estimate_quantum", "lag_candidates"]

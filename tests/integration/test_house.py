@@ -170,22 +170,22 @@ async def test_reconfigure_stores_mode_and_neighbors(hass: HomeAssistant) -> Non
 
 
 @pytest.mark.parametrize(
-    ("stored_inputs", "rebuild"),
+    "stored_inputs",
     [
-        ([CLIMATE, OUTDOOR, WEATHER], True),  # outdoor mode switched to min
-        ([CLIMATE, OUTDOOR, WEATHER, "@outdoor_mode=weather"], True),
-        ([CLIMATE, OUTDOOR, WEATHER, NB1, "@outdoor_mode=min"], False),  # a neighbour changed
+        [CLIMATE, OUTDOOR, WEATHER],  # outdoor mode switched to min
+        [CLIMATE, OUTDOOR, WEATHER, "@outdoor_mode=weather"],
+        [CLIMATE, OUTDOOR, WEATHER, NB1, "@outdoor_mode=min"],  # a neighbour changed
     ],
 )
-async def test_input_change_rebuilds_older_data(
+async def test_input_change_keeps_older_data(
     hass: HomeAssistant,
     fake_model: None,
     hass_storage: dict[str, Any],
     no_history: Any,
     stored_inputs: list[str],
-    rebuild: bool,
 ) -> None:
-    """Older data is kept: daytime outdoor values cleared, neighbours from statistics."""
+    """Older data is kept whole (Task 7.1: the outdoor columns hold the raw sensor and
+    weather, the mode is applied when reading); neighbours come from statistics."""
     set_inputs(hass, full=True)
     entry = make_entry(hass, full=True)
     hass.config_entries.async_update_entry(
@@ -228,11 +228,7 @@ async def test_input_change_rebuilds_older_data(
         await setup_entry(hass, entry)
     model = entry.runtime_data.model
     assert model.history_calls == [False]  # merged, never replaced
-    if rebuild:
-        # test location San Diego: T0 = 05:00 local (night), 8 h later 13:00 (day)
-        assert calls["drop"] == (T0.timestamp(), True, False)
-    else:
-        assert "drop" not in calls
+    assert "drop" not in calls  # nothing cleared, whatever changed
     assert calls["fill"] == (points, T0.timestamp())
     assert stats.call_args.args[3] == T0
     signature = entry.runtime_data.inputs.signature

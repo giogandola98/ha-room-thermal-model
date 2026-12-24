@@ -7,7 +7,7 @@ Pure standard-library Python: never import Home Assistant here or anywhere in
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 from typing import Any
@@ -37,6 +37,13 @@ class ModelConfig:
     max_preheat_minutes: float | None = None
     # retention of the hourly archive in days (option; spec §3: 730)
     archive_days: float = 730.0
+    # how the outdoor sensor and the weather entity are combined when the model reads
+    # them (spec §3.5): "sensor", "weather", "min" or "auto" (rtm_core.outdoor)
+    outdoor_mode: str = "sensor"
+    # main window direction of the zone (spec §3.5): one of the eight compass points
+    # "n" … "nw" of rtm_core.solar.DIRECTIONS, None (or "none") = not set; the solar
+    # proxy is then multiplied by the facade projection
+    window_direction: str | None = None
 
     @classmethod
     def from_mapping(cls, data: Any) -> ModelConfig:
@@ -78,6 +85,10 @@ class Sample:
     ``neighbor_c`` is the mean temperature of the rooms next to this one (None when no
     neighbour sensor is configured or one of them has no value): the model learns how
     much heat the room exchanges with them instead of only with the outdoor air.
+    ``outdoor_c`` is the raw outdoor sensor and ``weather_c`` the raw temperature of the
+    weather entity (None when none is configured or it has no value): the ring stores
+    both side by side and the outdoor mode combines them when the model reads them
+    (:mod:`rtm_core.outdoor`), so changing the mode never rewrites the data.
     """
 
     ts: datetime
@@ -87,14 +98,22 @@ class Sample:
     excluded: bool = False
     setpoint_c: float | None = None
     neighbor_c: float | None = None
+    weather_c: float | None = None
+    # the weather entity's ``cloud_coverage`` in % (None = not reported): the cloud
+    # factor of the solar proxy (rtm_core.solar)
+    cloud_pct: float | None = None
+    # a window / door sensor of the zone reports open (None = none configured or unknown)
+    window_open: bool | None = None
 
 
 @dataclass(frozen=True)
 class ForecastPoint:
-    """Outdoor temperature forecast point."""
+    """Outdoor temperature forecast point (``cloud_pct``: the forecast ``cloud_coverage``
+    in %, None when the weather entity gives none)."""
 
     ts: datetime
     outdoor_c: float
+    cloud_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -388,10 +407,6 @@ class ThermalModel(ABC):
     @abstractmethod
     def reset(self) -> None:
         """Forget everything learnt."""
-
-    def drop_outdoor(self, before_ts: float, keep: Callable[[float], bool]) -> int:
-        """Forget old outdoor values (outdoor source changed); default: nothing stored."""
-        return 0
 
     def fill_neighbor(
         self, points: Sequence[tuple[float, float]], before_ts: float, max_gap_s: float = 7200.0

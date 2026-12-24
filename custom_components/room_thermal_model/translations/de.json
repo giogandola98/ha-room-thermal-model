@@ -64,10 +64,10 @@
         "data_description": {
           "outdoor_temperature_sensor": "Optional. Aktuelle Außentemperatur (der Verlauf wird zum Lernen verwendet).",
           "weather_entity": "Optional. Vorhersage für das Vorheizfenster (stündlich, sonst zweimal täglich, sonst täglich) und Außentemperatur, wenn kein Außensensor gesetzt ist.",
-          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen.",
+          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. Automatisch (empfohlen): die Wetter-Entität, kalibriert an den Nachtwerten des Sensors, sodass Sonne auf dem Sensor nicht stört; ohne Wetter-Entität werden die sonnigen Tageswerte des Sensors begrenzt. 'Niedrigerer der beiden' oder 'Wetter' nur verwenden, um eine ältere Einrichtung beizubehalten. Eine Änderung behält alle gespeicherten Daten: die Parameter werden neu gelernt.",
           "neighbor_temperature_sensors": "Optional. Temperatursensoren der an diese Zone angrenzenden Räume. Das Modell lernt, wie viel Wärme die Zone mit ihnen austauscht, und hält sie in Vorhersagen auf ihrer aktuellen Temperatur. Ein Sensor, der nichts mehr meldet, wird aus dem Mittelwert ausgelassen (korrigiert um seine übliche Abweichung), die übrigen halten ihn aufrecht.",
-          "window_sensors": "Optional. Fenster- oder Türkontakte des Raums (für die Erkennung offener Fenster).",
-          "window_direction": "Optional. Himmelsrichtung des Hauptfensters (für den Sonneneintrag).",
+          "window_sensors": "Optional. Fenster- oder Türkontakte des Raums. Solange einer offen meldet, ist der Status window_open, die Vorheizminuten behalten ihren letzten Wert und es wird nichts gelernt. Mit oder ohne sie werden offene Fenster auch an schnellen Temperaturabfällen erkannt.",
+          "window_direction": "Optional. Himmelsrichtung des Hauptfensters. Der Sonneneintrag wird dann danach gewichtet, wie viel Sonne auf diese Fassade fällt; ohne Angabe wird die Sonne auf einer waagerechten Fläche verwendet. Der Sonneneintrag wird nur genutzt, wenn er die Vorhersagen verbessert. Eine Änderung behält alle Daten: Die Parameter werden neu berechnet.",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Homeward): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen."
         }
       }
@@ -103,7 +103,8 @@
           "max_preheat_minutes": "Längstes Vorheizen",
           "house_scenario": "Hausszenario",
           "archive_days": "Aufbewahrung des Archivs",
-          "outdoor_mode": "Quelle der Außentemperatur"
+          "outdoor_mode": "Quelle der Außentemperatur",
+          "window_direction": "Ausrichtung des Hauptfensters"
         },
         "data_description": {
           "target_mode": "Ein festes Ziel verwenden oder der Solltemperatur des Thermostats folgen.",
@@ -119,7 +120,8 @@
           "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten. Auf dem Standard belassen (360, 720 bei Fußbodenheizung) folgt er der Art des Heizkörpers, wenn diese sich ändert; jeder andere Wert bleibt. Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon.",
           "house_scenario": "Für eine Zone, deren Nachbarzonen ihren Ankunftssensor teilen: gemeinsam = sie heizen mit vor, allein = nur diese Zone heizt, automatisch = gemeinsam, wenn eine beheizte Nachbarzone den Ankunftssensor teilt, sonst allein. Gilt erst, wenn das Modell des restlichen Hauses auf den bisherigen Daten dieser Zone besser ist als Nachbarn, die auf ihrer aktuellen Temperatur gehalten werden; bis dahin ist das Attribut scenario der Vorheizminuten frozen.",
           "archive_days": "Tage stündlicher Historie, die behalten werden (90-730). Ein kleinerer Wert löscht die älteren Stunden bei der nächsten stündlichen Aktualisierung; ein späteres Erhöhen holt sie nicht zurück („Statistiken nachladen“ importiert, was der Recorder noch hat).",
-          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen."
+          "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. Automatisch (empfohlen): die Wetter-Entität, kalibriert an den Nachtwerten des Sensors, sodass Sonne auf dem Sensor nicht stört; ohne Wetter-Entität werden die sonnigen Tageswerte des Sensors begrenzt. 'Niedrigerer der beiden' oder 'Wetter' nur verwenden, um eine ältere Einrichtung beizubehalten. Eine Änderung behält alle gespeicherten Daten: die Parameter werden neu gelernt.",
+          "window_direction": "Optional. Himmelsrichtung des Hauptfensters. Der Sonneneintrag wird dann danach gewichtet, wie viel Sonne auf diese Fassade fällt; ohne Angabe wird die Sonne auf einer waagerechten Fläche verwendet. Der Sonneneintrag wird nur genutzt, wenn er die Vorhersagen verbessert. Eine Änderung behält alle Daten: Die Parameter werden neu berechnet."
         }
       }
     }
@@ -345,6 +347,10 @@
     "heat_signal_never_on": {
       "title": "{zone}: Heizung nie eingeschaltet gesehen",
       "description": "In den letzten 14 Tagen ({days} kalte Tage unter 12 °C) war das Heizsignal der Zone {zone} nie aktiv, daher kann Heatcast nicht zuverlässig lernen, wie schnell sie aufheizt. Prüfe das Heizsignal der Zone (Thermostat, Wärmequelle, Anforderungssensor): meist meldet der Thermostat nie Heizen oder die Wärmequellen-Entität ist nie an. Hat der Raum keine eigene Heizung, stelle den Heizkörpertyp auf unbeheizt. Diese Meldung verschwindet von selbst, sobald die Heizung eingeschaltet gesehen wird. Wenn du die Heizung absichtlich ausgeschaltet hast, ignoriere diese Meldung: sie verschwindet, sobald wieder geheizt wird."
+    },
+    "outdoor_sun_exposure": {
+      "title": "{zone}: der Außensensor wird von der Sonne erwärmt",
+      "description": "An sonnigen Tagen zeigt der Außensensor der Zone {zone} tagsüber etwa {excess} K zu viel: er misst die Sonne, die auf ihn scheint, nicht die Luft, und der Raum wirkt besser gedämmt, als er ist.\n\nMit der Quelle der Außentemperatur auf **Automatisch** gleicht Heatcast das bereits aus, es ist nichts zu tun: mit einer Wetter-Entität nutzt es das an den Nachtwerten des Sensors kalibrierte Wetter, ohne sie begrenzt es die sonnigen Tageswerte des Sensors.\n\nBei einer anderen Quelle öffne die Optionen der Zone (Konfigurieren) und stelle die Quelle der Außentemperatur auf Automatisch, oder setze den Sensor dauerhaft in den Schatten. Diese Meldung verschwindet von selbst, sobald der Sonnenüberschuss 3 Tage in Folge unter 2 K geblieben ist."
     }
   }
 }

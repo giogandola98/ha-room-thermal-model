@@ -21,8 +21,8 @@ CONF_OUTDOOR_MODE: Final = "outdoor_mode"  # how the sensor and the weather are 
 OUTDOOR_MODE_SENSOR: Final = "sensor"  # the sensor, the weather only as a fallback
 OUTDOOR_MODE_WEATHER: Final = "weather"  # the weather entity's temperature
 OUTDOOR_MODE_MIN: Final = "min"  # the lower of the two (a sensor warmed by the sun)
-# spec §3.5: the weather calibrated against the sensor. Until that calibration lands
-# (Task 7.1) it reads like ``sensor``.
+# spec §3.5: the weather calibrated against the sensor's nights, the sensor capped by
+# day while the sun is on it (rtm_core.outdoor)
 OUTDOOR_MODE_AUTO: Final = "auto"
 OUTDOOR_MODES: Final = (
     OUTDOOR_MODE_AUTO,
@@ -155,6 +155,8 @@ ISSUE_STORAGE_NEWER_VERSION: Final = "storage_newer_version"
 ISSUE_INPUT_MISSING: Final = "input_missing"
 # Repairs: heat signal never on for 14 days in the heating season (Review Focus 2)
 ISSUE_HEAT_SIGNAL_NEVER_ON: Final = "heat_signal_never_on"
+# the outdoor sensor reads the sun (informational; outdoor mode auto corrects it)
+ISSUE_OUTDOOR_SUN_EXPOSURE: Final = "outdoor_sun_exposure"
 
 # Option ranges
 TARGET_TEMPERATURE_MIN: Final = 5.0
@@ -185,8 +187,6 @@ SAMPLE_INTERVAL_MINUTES: Final = 5  # live grid sample (independent of the updat
 HISTORY_CHUNK_DAYS: Final = 7  # recorder query window
 HISTORY_MIN_SPACING_S: Final = 60  # coalesce history events closer than this
 HISTORY_MAX_CARRY_MINUTES: Final = 15  # carry recorder states forward at most this long
-# outdoor source changed: older data keeps its outdoor value only below this sun elevation
-NIGHT_SUN_ELEVATION_DEG: Final = -3.0
 SAVE_DELAY_SECONDS: Final = 600  # Store delayed save
 SNAPSHOT_MIN_INTERVAL_S: Final = 3600  # at most one model.to_dict() per hour (unless fitted)
 SAMPLE_DEBOUNCE_S: Final = 60  # at most one state-change sample per entity per minute

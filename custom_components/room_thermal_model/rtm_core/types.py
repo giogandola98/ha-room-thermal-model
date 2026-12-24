@@ -34,6 +34,9 @@ class HourRow(NamedTuple):
     # archive windows recompute q from ``u_mean`` when the searched lag differs
     q_tau_min: float | None = None
     q_d_min: float | None = None
+    # mean cloud coverage of the hour in % (the weather entity's ``cloud_coverage``);
+    # None = not reported (rows written before the column existed read as None)
+    cloud: float | None = None
 
 
 class ZoneParams(NamedTuple):

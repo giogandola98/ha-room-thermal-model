@@ -3,7 +3,9 @@
 Forecast types are tried in order ``hourly`` → ``twice_daily`` → ``daily``; the first
 one that returns at least one usable point wins. For ``twice_daily`` / ``daily`` points
 the mean of ``temperature`` and ``templow`` is used when both are present (a daily high
-alone overstates the outdoor temperature of a preheat window). The result is cached for
+alone overstates the outdoor temperature of a preheat window). A point's
+``cloud_coverage`` (%) is carried for the solar proxy (None when the entity gives none).
+The result is cached for
 ``FORECAST_CACHE_MINUTES``; a failed fetch is cached too (no retry storm).
 """
 
@@ -31,6 +33,7 @@ SERVICE_GET_FORECASTS = "get_forecasts"
 ATTR_FORECAST = "forecast"
 ATTR_DATETIME = "datetime"
 ATTR_TEMPLOW = "templow"
+ATTR_CLOUD_COVERAGE = "cloud_coverage"
 
 
 @dataclass
@@ -65,7 +68,13 @@ def parse_forecast(items: Any, forecast_type: str, unit: str | None) -> list[For
             continue
         if when.tzinfo is None:
             when = when.replace(tzinfo=dt_util.get_default_time_zone())
-        points.append(ForecastPoint(ts=dt_util.as_utc(when), outdoor_c=celsius))
+        points.append(
+            ForecastPoint(
+                ts=dt_util.as_utc(when),
+                outdoor_c=celsius,
+                cloud_pct=to_float(item.get(ATTR_CLOUD_COVERAGE)),
+            )
+        )
     points.sort(key=lambda p: p.ts)
     return points
 

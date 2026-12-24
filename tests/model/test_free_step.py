@@ -39,7 +39,9 @@ def test_free_step_passes_the_daily_limit_once() -> None:
     m.allow_free_step()
     m.fit(now)
     assert m.last_fit_summary()["better_by"] < 0.10  # not free by its own merit
-    assert m.zone_params().a == pytest.approx(free_a, rel=1e-9)  # 2 % in one step (1 % allowed)
+    # 2 % in one step (1 % allowed); not to 1e-9: the open-window mask of a refit reads
+    # the published parameters, here the edited ones (Task 7.3)
+    assert m.zone_params().a == pytest.approx(free_a, rel=2e-3)
     offset(0.98)
     m.fit(now)
     assert m.zone_params().a == pytest.approx(free_a * 0.98 * 1.01, rel=1e-6)
