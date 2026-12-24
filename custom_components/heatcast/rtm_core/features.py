@@ -52,6 +52,7 @@ WINDOW_MIN_DROP_K = 0.5  # an opening's fall in all (a 0.1 K sensor's noise step
 # a heat switch-off: the start threshold + a x (the heat delivered up to POST_HEAT_MIN
 # before, faded with POST_HEAT_TAU_MIN, the time constant of the air, − the heat now)
 POST_HEAT_MIN = 30.0
+RISE_SEEN_K = 0.1  # K over 15 min: the heat reached the room (one sensor step)
 POST_HEAT_TAU_MIN = 15.0
 ARCHIVE_DROP_HOLD_H = 2  # archive hours marked after an hour with a suspected opening
 ARCHIVE_DROP_MIN_HOURS = 48  # hours needed for the room's own percentile
@@ -304,7 +305,11 @@ def window_mask(
     (:func:`modelled_rate`, with the heat ``a·q`` at the zone's emitter lag: a fall
     while the room heats counts in full), without the heat on the rows whose reported
     effort is not the heat delivered (:func:`throttle_mask`: a throttling valve), and no
-    opening starts where the rate is unknown. It is marked until the 10-minute slope is
+    opening starts where the rate is unknown. While the model says the room rises (heat
+    on) a fall counts with that rise added (the shortfall against the model), outside the
+    band near the setpoint where a valve may throttle and only where the room was seen
+    rising (``RISE_SEEN_K`` over 15 of the last 30 minutes): a window opened while heating
+    often only flattens or slightly reverses the climb. It is marked until the 10-minute slope is
     back within 2× the modelled one (``|slope − rate| ≤ max(WINDOW_END_FLOOR_KH,
     |rate|)``: a recovery faster than the model after the window closed stays marked
     too) or for ``WINDOW_MAX_MIN`` (60 min); an opening that lasts longer starts again.
@@ -320,8 +325,8 @@ def window_mask(
     an opening goes on.
     With ``p`` None (no fit yet) only the floor applies, the end is the fall back under
     the end floor, and no opening starts within ``POST_HEAT_MIN`` after the reported
-    effort dropped. An episode whose whole fall stays under ``WINDOW_MIN_DROP_K``
-    (0.5 K) is a sensor step, not an opening.
+    effort dropped. An episode whose whole fall, plus the modelled rise it missed, stays
+    under ``WINDOW_MIN_DROP_K`` (0.5 K) is a sensor step, not an opening.
 
     ``out`` / ``nb`` / ``sun``: the model's outdoor, neighbour and solar columns (default
     the ring's outdoor sensor, else its weather value; no neighbour, no sun). ``prep``:
@@ -375,7 +380,30 @@ def window_mask(
         start_thr = np.maximum(WINDOW_FLOOR_KH, WINDOW_LOSS_MULT * loss) + max(p.a, 0.0) * drop_q
         post = (drop_q > SWITCH_DQ) & fast_air
         start_thr = np.where(np.isfinite(raw), start_thr, np.inf)
-    fast = np.nan_to_num(fall, nan=-np.inf) > start_thr
+    # while the model says the room rises (heat on), a real fall is measured against the
+    # rise it should show: the shortfall is the fall plus the modelled rise
+    # (not in the band near the setpoint where a valve may throttle: the reported heat
+    # there is no promise of a rise)
+    rise = np.maximum(rate, 0.0)
+    if p is not None:
+        near = np.array(
+            [
+                r is not None and k is None
+                for r, k in zip(ring.effort, learning_effort(ring), strict=True)
+            ],
+            dtype=bool,
+        )
+        rise = np.where(near, 0.0, rise)
+        # ... and only where the heat was seen arriving: the room rose by at least
+        # RISE_SEEN_K over some 15 minutes of the last 30 (a valve that reports heat it
+        # does not deliver gives no such rise)
+        rows15 = max(1, int(round(15.0 / ring.step_minutes)))
+        climb = np.full(n, -np.inf)
+        climb[rows15:] = np.nan_to_num(t[rows15:] - t[:-rows15], nan=-np.inf)
+        seen = _sliding_max(climb, post_rows) >= RISE_SEEN_K
+        rise = np.where(seen, rise, 0.0)
+    excess = np.where(np.nan_to_num(fall) > 0.0, fall + rise, fall)
+    fast = np.nan_to_num(excess, nan=-np.inf) > start_thr
     # sustained: fast on WINDOW_SUSTAIN_ROWS rows from the start, one more after a heat
     # switch-off (the air's fast cooling dies out within its time constant)
     need = np.where(post, WINDOW_SUSTAIN_ROWS + 1, WINDOW_SUSTAIN_ROWS)
@@ -398,7 +426,9 @@ def window_mask(
         stop = min(n - 1, k + longest)
         while j < stop and np.isfinite(slope2[j]) and not back[j]:
             j += 1
-        if t[k] - np.nanmin(t[k : j + 1]) < WINDOW_MIN_DROP_K:
+        # the fall in all, plus the modelled rise the room did not show (heat on)
+        missed = float(np.sum(rise[k:j])) * step_h
+        if t[k] - np.nanmin(t[k : j + 1]) + missed < WINDOW_MIN_DROP_K:
             continue  # a sensor step, not an opening
         mask[k:j] = True
         done = j

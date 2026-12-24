@@ -66,9 +66,10 @@ KNOWN_FAILING: dict[tuple[str, int | None], str] = {
     ("sparse_reliable", 3): "folds 2, 5 and 6 of 13 unreliable",
     ("unheated", None): "no open-loop origin scored (n 0): the unheated zone has no "
     "reliable fit without heating contrast (README, Limitations)",
-    ("windows_masked", 2): "14 of 18 openings masked (< 80 %)",
     ("long_fit_time", None): "hourly fit 650-730 ms of CPU on CI > 250 ms budget",
-    ("long_winter", 3): "second-winter error 0.073 > first winter 0.068",
+    ("long_winter", 3): "second-winter error 0.072 > first winter 0.068 (n 47 / 50); the "
+    "parameters fitted before each winter are the same (a 2.17 / 2.15 K/h, b_o 0.043 / "
+    "0.042 /h): year-to-year noise of the heat-ups, not the summer",
 }
 
 
@@ -544,7 +545,7 @@ def test_recovery_heat_up_error_after_the_absence_is_at_most_25_percent(seed):
 # ----- row 12: long history -------------------------------------------------------------
 LONG_DAYS = 400
 LONG_START = datetime(2025, 11, 3, tzinfo=UTC)  # a Monday; summer in the middle
-WINTER_DAYS = (8, 36)  # scored days of each winter (the same calendar days a year apart)
+WINTER_DAYS = (8, 36)  # scored days of the first winter (the second: 364 days later)
 FIT_BUDGET_S = 0.250 if os.environ.get("CI") else 0.100  # CI runners: ~2.5× slower
 
 
@@ -596,7 +597,9 @@ def _long(seed: int) -> dict:
         times.append(time.process_time() - t)
     archive_bytes = len(json.dumps(m.archive.to_dict()))
     first = _winter_errors(run, *WINTER_DAYS)
-    second = _winter_errors(run, 365 + WINTER_DAYS[0], 365 + WINTER_DAYS[1])
+    # 364 days later: the same weekdays (the same heating schedule) and, unlike 365 days
+    # (whose window ended past the 400-day run), all of it inside the run
+    second = _winter_errors(run, 364 + WINTER_DAYS[0], 364 + WINTER_DAYS[1])
     return {
         "archive_bytes": archive_bytes,
         "archive_rows": len(m.archive),
