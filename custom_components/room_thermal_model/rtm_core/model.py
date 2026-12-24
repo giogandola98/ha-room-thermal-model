@@ -13,7 +13,9 @@ the v1 pipeline:
   rule with the last good set (:func:`~rtm_core.estimate.select_model`) → stability rule
   once ``ready`` (:func:`~rtm_core.estimate.limit_step`) → plausibility → rolling-origin
   evaluation (:func:`~rtm_core.evaluate.rolling_origin`) → calibration
-  (:class:`~rtm_core.calibrate.Calibration`).
+  (:class:`~rtm_core.calibrate.Calibration`) → with the neighbour term, the companion
+  node of the rest of the house (:func:`~rtm_core.estimate.fit_house` on 6-hour
+  windows, switched on per horizon by :func:`~rtm_core.estimate.validate_house`).
 - **predictions**: one forward simulator (:mod:`rtm_core.simulate`) for ``preheat``,
   ``coast`` and ``latest_start``; the minutes are calibrated by the logged
   ``actual / predicted`` ratios.
@@ -67,7 +69,15 @@ from .episodes import (
     detect_heatups,
     heatup_episodes,
 )
-from .estimate import C_MAX, fit_zone, limit_step, select_model
+from .estimate import (
+    C_MAX,
+    HOUSE_HORIZONS_H,
+    fit_house,
+    fit_zone,
+    limit_step,
+    select_model,
+    validate_house,
+)
 from .evaluate import (
     Status,
     cooling_exposure,
@@ -79,10 +89,16 @@ from .evaluate import (
     status_reasons,
 )
 from .features import (
+    ARCHIVE_DROP_FLAGS,
     COLD_REF_C,
+    HouseData,
+    RingPrep,
     Windows,
+    archive_q,
+    archive_weights,
     archive_window_mask,
     concat_windows,
+    house_windows,
     nan_array,
     prepare_ring,
     window_drop_mask,
@@ -103,6 +119,7 @@ RING_DAYS = 14.0  # fine ring (spec §3)
 ARCHIVE_DAYS = 730  # the default of ModelConfig.archive_days
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
+HOUSE_KEEP_MAX_S = 7 * 86400.0  # a node kept without a house signal expires after this
 PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
 PLATEAU_SLOPE_K_H = 0.3  # ... (|dT/dt| below this) receives only the heat it loses ...
 PLATEAU_SETPOINT_K = 0.4  # ... when it is this close to its setpoint (a valve holding it)
@@ -112,7 +129,6 @@ OUTDOOR_REF_HOURS = 24.0
 SEASON_DAYS = 15  # archive seasonal outdoor mean: rows within ± this many days of year
 NEIGHBOR_CURRENT_MAX_AGE_S = 3 * 3600.0
 PARAM_HISTORY = 24  # fits kept to predict a heat-up with the data before it
-HOUSE_HORIZONS_H = (3, 6, 12, 24)  # horizons the companion node is validated on
 P50, P80, P90 = 0.5, 0.8, 0.9
 # no outdoor sensor and no weather entity (spec §3.5 "Neither: seasonal constant; status
 # no_outdoor, wider band"): the outdoor temperature is a level the fit learns ...
@@ -130,6 +146,13 @@ DIURNAL_AMPS_K = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 # a prediction carries the newest day's level
 DAY_LEVEL_ITERATIONS = 3
 NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this without outdoor
+# arrival_temperature band (spec §3.3/§3.7, Task 6.3): a p10–p90 band around the coast,
+# σ(h) = σ_3h·√(h/3 h) with σ_3h the rolling-origin 3-hour RMSE, a prior before it
+COAST_BAND_Z = 1.2816  # half-width of the central 80 % of a normal error
+# K: a deliberately wide prior (√-scaled it gives ≈ 0.4 K at 12 h, the top of the
+# prototype's 12-h coast RMSE 0.25–0.37 K); calibrating the band is routed to Task 8.1
+COAST_SIGMA_3H_PRIOR = 0.2
+LOW_CONFIDENCE_MINUTES = 24 * 60.0  # predictions beyond 24 h are low_confidence
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
 WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit's ring
 
@@ -137,6 +160,7 @@ WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit'
 # the seasonal outdoor profile: (T_c or None = measured outdoor, daily amplitude K,
 # per-day level offsets)
 type Season = tuple[float | None, float, dict[int, float]]
+type HousePub = tuple[HouseParams | None, dict[str, Any]]  # node, its fit scores
 
 
 def _params_to_dict(p: ZoneParams | None) -> dict[str, Any] | None:
@@ -176,6 +200,52 @@ def _params_from_dict(d: Any) -> ZoneParams | None:
         return None
 
 
+def _house_to_dict(h: HouseParams | None) -> dict[str, Any] | None:
+    if h is None:
+        return None
+    return {
+        "a_h": h.a_h,
+        "b_h": h.b_h,
+        "k_z": h.k_z,
+        "c_h": h.c_h,
+        "enabled": bool(h.enabled),
+        "horizons_ok": [int(x) for x in h.horizons_ok],
+        "alone_rate": [[int(hz), float(r)] for hz, r in h.alone_rate],
+        "duty": None if h.duty is None else float(h.duty),
+        "fit_ts": None if h.fit_ts is None else float(h.fit_ts),
+    }
+
+
+def _house_from_dict(d: Any) -> HouseParams | None:
+    """The persisted companion node (state key ``"house"``, written from Task 6.2 on;
+    older cores ignore the key, so a downgrade drops the node, never the state)."""
+    if not isinstance(d, dict):
+        return None
+    try:
+        vals = [float(d[k]) for k in ("a_h", "b_h", "k_z", "c_h")]
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        ok = tuple(int(x) for x in d.get("horizons_ok", ()) if int(x) in HOUSE_HORIZONS_H)
+        rate = tuple(
+            (int(hz), max(1.0, float(r)))
+            for hz, r in d.get("alone_rate", ())
+            if int(hz) in ok and math.isfinite(float(r))
+        )
+        duty = d.get("duty")
+        duty = (
+            float(min(1.0, max(0.0, duty)))
+            if isinstance(duty, (int, float)) and math.isfinite(duty)
+            else None
+        )
+        fit_ts = d.get("fit_ts")
+        fit_ts = (
+            float(fit_ts) if isinstance(fit_ts, (int, float)) and math.isfinite(fit_ts) else None
+        )
+        return HouseParams(*vals, bool(d.get("enabled", False)), ok, rate, duty, fit_ts)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _curve(
     now_ts: float, outdoor_c: float | None, forecast: Sequence[ForecastPoint]
 ) -> list[tuple[float, float]]:
@@ -207,6 +277,17 @@ def estimate_quantum(ring: FineRing) -> float:
     return float(min(0.5, max(0.01, round(float(d.min()), 2))))
 
 
+def _alone_factor(house: HouseParams, minutes: float) -> float:
+    """The held-out `alone` rate factor (≥ 1) for a heat-up of ``minutes``: that of the
+    longest horizon with one not beyond the heat-up, else of the shortest; 1 without."""
+    pairs = sorted(house.alone_rate)
+    if not pairs:
+        return 1.0
+    hours = max(0.0, float(minutes)) / 60.0
+    below = [r for hz, r in pairs if hz <= hours + 1e-9]
+    return below[-1] if below else pairs[0][1]
+
+
 def effective_scenario(house: HouseParams | None, minutes: float, scenario: Scenario) -> Scenario:
     """The scenario the simulator may use for a prediction ``minutes`` ahead: the
     companion node only where it beat frozen neighbours (``house.horizons_ok``, spec
@@ -221,13 +302,19 @@ def effective_scenario(house: HouseParams | None, minutes: float, scenario: Scen
     return scenario
 
 
+DUTY_WINDOW_S = 14 * 86400.0  # the siblings' recent duty: over the last 14 days
+DUTY_HEATING_REL = 0.5  # heating hours: q_h ≥ this share of the window's 95th percentile
+DUTY_Q_MIN = 0.05  # ... and above this
+
+
 class ZoneModel(ThermalModel):
     """Per-zone v1 model: fine ring + hourly archive, integral-balance estimator,
     forward simulator, episode-log calibration and status (module docstring)."""
 
     def __init__(self, config: ModelConfig | None = None) -> None:
         self.config = config or ModelConfig()
-        self.house: HouseParams | None = None  # companion node (fitted from Task 6.2 on)
+        # the house signal q_h of the sibling zones (set_house_signal), not persisted
+        self._house_signal: np.ndarray | None = None
         self.reset()
 
     # -- state ----------------------------------------------------------------------------
@@ -262,7 +349,26 @@ class ZoneModel(ThermalModel):
     @_params.setter
     def _params(self, value: ZoneParams | None) -> None:
         # tests and parameter-only edits: the profile stays (one assignment)
-        self._published = (value, self._published[1])
+        self._published = (value, self._published[1], self._house_pub)
+
+    @property
+    def _house_pub(self) -> HousePub:
+        pub = self._published
+        return pub[2] if len(pub) > 2 else (None, {})  # type: ignore[misc]
+
+    @property
+    def house(self) -> HouseParams | None:
+        """The published companion node of the rest of the house (``None``: none)."""
+        return self._house_pub[0]
+
+    @house.setter
+    def house(self, value: HouseParams | None) -> None:
+        # tests and node-only edits: parameters and profile stay (one assignment)
+        self._published = (self._published[0], self._published[1], (value, self._house_pub[1]))
+
+    @property
+    def _house_scores(self) -> dict[str, Any]:
+        return self._house_pub[1]
 
     @property
     def _seasonal_c(self) -> float | None:
@@ -291,7 +397,12 @@ class ZoneModel(ThermalModel):
         # the published parameters and the seasonal outdoor profile ``(T_c, amplitude,
         # day offsets)`` they were fitted with: one tuple, replaced by one assignment, so
         # a reader never pairs new parameters with the old profile
-        self._published: tuple[ZoneParams | None, Season] = (None, (None, 0.0, {}))
+        # and the companion node with its scores, published with them (Task 6.2 review M5)
+        self._published: tuple[ZoneParams | None, Season, HousePub] = (
+            None,
+            (None, 0.0, {}),
+            (None, {}),
+        )
         self._last_good: ZoneParams | None = None
         self._params_fit_ts: float | None = None
         self._history: list[tuple[float, ZoneParams]] = []
@@ -309,6 +420,29 @@ class ZoneModel(ThermalModel):
         # the profile the running fit works with (published with its parameters)
         self._fit_season: tuple[float | None, float, dict[int, float]] | None = None
         self._calibration = Calibration.from_log(self.log, 0.0)
+
+    def set_house_signal(self, q_h: np.ndarray | None) -> None:
+        """The house signal ``q_h`` of the companion node (spec §3.1): the lagged mean heat
+        signal of the zone's *heated* sibling zones (other zones whose room sensor is
+        among this zone's neighbours; unheated siblings, whose signal is always 0, are left
+        out of the mean so that ``together`` — the siblings heat with this zone — is
+        ``q_h = q``), as ``(n, 2)`` rows ``(UTC epoch s of the hour start, hour mean
+        0..1)``: the siblings' *actual* hourly heat, their archive ``q_mean`` as it is
+        (Task 6.3 passes it unscaled: the duty ``together`` uses is derived here, see
+        :meth:`sibling_duty`; the signal is not persisted, so it is set again after a
+        restart; until then ``together`` uses the duty fitted with the node). An
+        empty array (0 rows): there is no heated sibling, ``q_h = 0``. ``None`` (the
+        default, never set): unknown, the companion node is not fitted (it stays off).
+        An hour missing from a non-empty signal is unknown. Used by the next fits; not
+        persisted (the caller sets it before each fit). The only coupling between
+        zones."""
+        if q_h is None:
+            self._house_signal = None
+            return
+        arr = np.asarray(q_h, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError("set_house_signal: expected (n, 2) rows of (ts, q_h)")
+        self._house_signal = arr[np.argsort(arr[:, 0], kind="stable")].copy()
 
     # -- data ingestion -------------------------------------------------------------------
     def load_history(self, samples: Iterable[Sample], replace: bool = False) -> None:
@@ -406,7 +540,9 @@ class ZoneModel(ThermalModel):
             return
         lag = self._lag()
         try:
-            rows = rollup(ring, self._q(ring, lag), None, upto_ts, nan_array(ring.effort), lag)
+            rows = rollup(
+                ring, self._q(ring, lag), self._sun(ring), upto_ts, nan_array(ring.effort), lag
+            )
         except ValueError:  # ring start off the step grid (old stores): nothing to keep
             return
         self.archive.extend(rows)
@@ -776,13 +912,17 @@ class ZoneModel(ThermalModel):
         data, the episode log and the maturity counters stay."""
         self._free_step = True
 
-    def fit(self, now: datetime) -> dict[str, Any]:
+    def fit(self, now: datetime, *, keep_house: bool = True) -> dict[str, Any]:
+        """Refit (CPU-bound). ``keep_house``: with the house signal unset (a restart, the
+        siblings not loaded yet) the published companion node and its duty stay as they
+        are, while the zone parameters refit (within ``limit_step``); False drops it, as
+        an unset signal means "unknown" (review 6.3 I1)."""
         try:
-            return self._fit(now)
+            return self._fit(now, keep_house)
         finally:
             self._fit_ring, self._fit_cols, self._fit_season = None, {}, None
 
-    def _fit(self, now: datetime) -> dict[str, Any]:
+    def _fit(self, now: datetime, keep_house: bool = True) -> dict[str, Any]:
         t_start = time.perf_counter()
         # consumed by this fit whatever it does (an early return included)
         free, self._free_step = getattr(self, "_free_step", False), False
@@ -868,7 +1008,14 @@ class ZoneModel(ThermalModel):
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
-        self._published = (new, self._fit_season)
+        if keep_house and self._house_signal is None and self.house is not None:
+            # no signal yet (a restart): keep the node fitted with one, and its duty,
+            # under the same guards as a fit (review M4) and for at most
+            # HOUSE_KEEP_MAX_S (N1: then dropped, frozen neighbours)
+            house, house_scores = self._kept_house(new, nb, now_ts)
+        else:
+            house, house_scores = self._fit_house(ring, cols, new, nb, prep)
+        self._published = (new, self._fit_season, (house, house_scores))
         self._params_fit_ts = now_ts
         if new.reliable:
             self._last_good = new
@@ -929,9 +1076,223 @@ class ZoneModel(ThermalModel):
             "model_status": str(status),
             "ring_rows": len(ring),
             "archive_rows": len(cols["ts"]) if "ts" in cols else 0,
+            "house": self._house_summary(),
             "fit_seconds": round(time.perf_counter() - t_start, 3),
         }
         return dict(self._summary)
+
+    # -- companion node -------------------------------------------------------------------
+    def _house_data(
+        self,
+        ring: FineRing,
+        cols: dict[str, np.ndarray],
+        p: ZoneParams,
+        prep: RingPrep | None = None,
+    ) -> HouseData | None:
+        """The zone's hours for the companion node: the archive hours before the ring and
+        the ring's complete hours (hour means of the change-point-interpolated room, the
+        neighbour and outdoor readings and ``q`` at the lag of ``p``; an hour with an
+        excluded, glitch or window row has no room value), on one consecutive-hour grid,
+        with the house signal aligned to it. ``None`` without measured outdoor (a zone on
+        the seasonal profile has no companion node). ``prep``: the fit's
+        :func:`~rtm_core.features.prepare_ring` of ``ring``."""
+        lag = (p.tau_h_min, p.d_min)
+        parts: list[dict[str, np.ndarray]] = []
+        if len(cols.get("ts", ())):
+            q, _, _ = archive_q(cols, *lag, error=False)
+            bad = (np.asarray(cols["flags"], dtype=np.int64) & ARCHIVE_DROP_FLAGS) != 0
+            o_s = np.asarray(cols["out_sensor"], dtype=float)
+            parts.append(
+                {
+                    "ts": np.asarray(cols["ts"], dtype=float),
+                    "t": np.where(bad, np.nan, np.asarray(cols["t_mean"], dtype=float)),
+                    "nb": np.asarray(cols["nb_mean"], dtype=float),
+                    "out": np.where(np.isfinite(o_s), o_s, np.asarray(cols["out_weather"], float)),
+                    "q": q,
+                    "sun": np.asarray(cols["sun"], dtype=float),
+                    "valid_min": np.asarray(cols["valid_min"], dtype=float),
+                }
+            )
+        hgrid = self._ring_hour_grid(ring)
+        if hgrid is not None:
+            prep = prep or prepare_ring(ring)
+            ts = self._ring_ts(ring)
+            sl, hours, per = hgrid
+
+            def mean(x: np.ndarray, g: tuple[slice, int, int] = hgrid) -> np.ndarray:
+                return self._ring_hour_means(x, g)
+
+            t_rows = np.where(prep.point_bad | prep.window, np.nan, prep.t)
+            bad = (prep.point_bad | prep.window)[sl].reshape(hours, per).any(axis=1)
+            o_s, o_w = mean(nan_array(ring.outdoor)), mean(nan_array(ring.weather))
+            valid = np.isfinite(nan_array(ring.indoor)[sl].reshape(hours, per)).sum(axis=1)
+            parts.append(
+                {
+                    "ts": ts[sl][::per],
+                    "t": np.where(bad, np.nan, mean(t_rows)),
+                    "nb": mean(nan_array(ring.neighbor)),
+                    "out": np.where(np.isfinite(o_s), o_s, o_w),
+                    "q": mean(self._q(ring, lag)),
+                    "sun": mean(sun)
+                    if (sun := self._sun(ring)) is not None
+                    else np.full(hours, np.nan),
+                    "valid_min": valid * ring.step_minutes,
+                }
+            )
+        if not parts:
+            return None
+        cat = {k: np.concatenate([d[k] for d in parts]) for k in parts[0]}
+        if not np.isfinite(cat["out"]).any():
+            return None
+        t0 = float(cat["ts"].min())
+        pos = np.round((cat["ts"] - t0) / 3600.0).astype(np.int64)
+        n = int(pos.max()) + 1
+        grid = {k: np.full(n, np.nan) for k in cat if k != "ts"}
+        for k, v in grid.items():
+            v[pos] = cat[k]
+        w = np.zeros(n)
+        w[pos] = archive_weights(cat["ts"], cat["valid_min"])
+        if self._house_signal is None or not len(self._house_signal):
+            q_h = np.zeros(n)  # (unset never gets here: _fit_house)
+        else:
+            sig = self._house_signal
+            q_h = np.full(n, np.nan)
+            hp = np.round((sig[:, 0] - t0) / 3600.0).astype(np.int64)
+            on = (hp >= 0) & (hp < n) & (np.abs(sig[:, 0] - (t0 + hp * 3600.0)) < 1.0)
+            q_h[hp[on]] = sig[on, 1]
+        return HouseData(
+            ts=t0 + np.arange(n) * 3600.0,
+            t=grid["t"],
+            nb=grid["nb"],
+            out=grid["out"],
+            q=grid["q"],
+            q_h=q_h,
+            sun=grid["sun"],  # NaN = unknown
+            w=w,
+        )
+
+    @staticmethod
+    def _ring_hour_grid(ring: FineRing) -> tuple[slice, int, int] | None:
+        """``(rows, hours, rows per hour)`` of the ring's complete UTC hours; ``None``
+        when it has none (or its step does not divide an hour)."""
+        per = int(round(60.0 / ring.step_minutes))
+        if ring.start_ts is None or len(ring) < per or 60.0 % ring.step_minutes != 0:
+            return None
+        k0 = int((-ring.start_ts % 3600.0) // ring.step_s)  # first row of a full hour
+        hours = (len(ring) - k0) // per
+        if hours <= 0:
+            return None
+        return slice(k0, k0 + hours * per), hours, per
+
+    @staticmethod
+    def _ring_hour_means(x: Any, grid: tuple[slice, int, int]) -> np.ndarray:
+        """Hour means of the ring column ``x`` on ``grid`` (:meth:`_ring_hour_grid`):
+        the mean of the finite rows, NaN for an hour without one. Shared by the
+        companion data (:meth:`_house_data`) and :meth:`heat_hours`."""
+        sl, hours, per = grid
+        v = np.asarray(x, dtype=float)[sl].reshape(hours, per)
+        cnt = np.isfinite(v).sum(axis=1)
+        with np.errstate(invalid="ignore"):
+            return np.where(cnt > 0, np.nansum(v, axis=1) / np.maximum(cnt, 1), np.nan)
+
+    def heat_hours(self) -> np.ndarray:
+        """This zone's hourly emitter state, for the house signal of the zones that have it
+        as a sibling (Task 6.3, :meth:`set_house_signal`): ``(n, 2)`` rows ``(UTC epoch s
+        of the hour start, hour mean of q)``, the archive hours before the ring and the
+        ring's complete hours, exactly the ``q`` the zone fits itself with
+        (:meth:`_house_data`: at the emitter lag of the published parameters; without
+        parameters the stored ``q_mean`` and the raw effort). An hour without data is
+        NaN. Unscaled: the receiving zone derives the siblings' duty itself."""
+        p = self._params
+        lag = None if p is None else (p.tau_h_min, p.d_min)
+        ring = self._ring
+        ts_parts: list[np.ndarray] = []
+        q_parts: list[np.ndarray] = []
+        cols = self._archive_cols(ring.start_ts)
+        if len(cols.get("ts", ())):
+            if lag is None:
+                q = np.asarray(cols["q_mean"], dtype=float)
+            else:
+                q, _, _ = archive_q(cols, *lag, error=False)
+            ts_parts.append(np.asarray(cols["ts"], dtype=float))
+            q_parts.append(np.asarray(q, dtype=float))
+        grid = self._ring_hour_grid(ring)
+        if grid is not None:
+            sl, _, per = grid
+            ts_parts.append(self._ring_ts(ring)[sl][::per])
+            q_parts.append(self._ring_hour_means(self._q(ring, lag), grid))
+        if not ts_parts:
+            return np.empty((0, 2))
+        out = np.column_stack([np.concatenate(ts_parts), np.concatenate(q_parts)])
+        return out[np.argsort(out[:, 0], kind="stable")]
+
+    def _house_blocked(self, p: ZoneParams, nb: np.ndarray | None) -> str | None:
+        """Why the parameters ``p`` can have no companion node (``None``: they can): no
+        neighbour data or term, unreliable parameters, or the seasonal outdoor profile."""
+        if nb is None or not p.reliable or room_terms(p)[0] <= 0:
+            return "no_neighbor_term"
+        if self._fit_season is not None and self._fit_season[0] is not None:
+            return "no_outdoor"
+        return None
+
+    def _kept_house(
+        self, p: ZoneParams, nb: np.ndarray | None, now_ts: float
+    ) -> tuple[HouseParams | None, dict[str, Any]]:
+        """The published node kept by a fit without a house signal: dropped when ``p``
+        can have none (:meth:`_house_blocked`) or after ``HOUSE_KEEP_MAX_S`` since it
+        was fitted with a signal (an older node without a fit time starts its clock
+        now)."""
+        h = self.house
+        assert h is not None
+        blocked = self._house_blocked(p, nb)
+        if blocked is not None:
+            return None, {"reason": blocked}
+        if h.fit_ts is None:
+            h = h._replace(fit_ts=now_ts)
+        elif now_ts - h.fit_ts > HOUSE_KEEP_MAX_S:
+            return None, {"reason": "no_house_signal", "expired": True}
+        return h, {**self._house_scores, "kept": True}
+
+    def _fit_house(
+        self,
+        ring: FineRing,
+        cols: dict[str, np.ndarray],
+        p: ZoneParams,
+        nb: np.ndarray | None,
+        prep: RingPrep | None = None,
+    ) -> tuple[HouseParams | None, dict[str, Any]]:
+        """The companion node for the parameters ``p`` about to be published: ``None``
+        when there is nothing to choose (no neighbour term or sensor, ``p`` not reliable,
+        no measured outdoor), else the fitted node, switched on per horizon by the
+        held-out comparison."""
+        blocked = self._house_blocked(p, nb)
+        if blocked == "no_neighbor_term":
+            return None, {}
+        if self._house_signal is None:
+            return None, {"reason": "no_house_signal"}  # unset: unknown, not "no sibling"
+        if blocked is not None:
+            return None, {"reason": blocked}  # the archive carries the seasonal profile
+        data = self._house_data(ring, cols, p, prep)
+        if data is None:
+            return None, {"reason": "no_outdoor"}
+        win = house_windows(data)
+        house = fit_house(win)
+        house, scores = validate_house(p, data, win, house)
+        # the siblings' duty at the end of the data, kept with the node (review round 3)
+        house = house._replace(duty=self._signal_duty(ring.end_ts), fit_ts=ring.end_ts)
+        return house, {**scores, "windows": int(len(win.y))}
+
+    def _sun(self, ring: FineRing) -> np.ndarray | None:
+        """Per-row solar index of ``ring``: one source for the archive hours (rollup) and
+        the ring hours of the companion data. The facade records none (``None``)."""
+        del ring
+        return None
+
+    def _house_summary(self) -> dict[str, Any] | None:
+        h = self.house
+        if h is None:
+            return None
+        return {**_house_to_dict(h), **self._house_scores, "signal": self._house_signal is not None}
 
     def _rolling_fit(self, chosen: ZoneParams, quantum: float):
         """``fit(cols, ring_before)`` of :func:`rolling_origin`: the selected structure
@@ -1340,14 +1701,67 @@ class ZoneModel(ThermalModel):
         the newest data, when it is recent (within ``STATE_MAX_AGE_S`` of ``now``); an
         older state is not the state now: the emitter is taken as idle."""
         latest = self._last_sample_ts
+        ref = ts_of(now) if now is not None else latest
+        duty = self.sibling_duty(ref)
+        duty = 1.0 if duty is None else duty  # (unknown: preheat floors at frozen)
         if now is not None and (latest is None or ts_of(now) - latest > STATE_MAX_AGE_S):
-            return Inputs(out_fn, self._current_neighbor(), None, 0.0, floor_c, None)
+            return Inputs(out_fn, self._current_neighbor(), None, 0.0, floor_c, None, duty)
         u = self._effort_now()
         q0, h = self._transit(p, u, len(u))
-        return Inputs(out_fn, self._current_neighbor(), None, q0, floor_c, h or None)
+        return Inputs(out_fn, self._current_neighbor(), None, q0, floor_c, h or None, duty)
 
-    def _max_reachable(self, p: ZoneParams, out_c: float, max_c: float | None) -> float | None:
-        """Steady state at full heat with the outdoor ``out_c`` and the neighbours now."""
+    def sibling_duty(self, now_ts: float | None) -> float | None:
+        """The siblings' duty while heating at ``now_ts``: the live one from the house
+        signal when it is set (:meth:`_signal_duty`), else the one fitted with the node
+        (``HouseParams.duty``, review round 3: after a restart), else ``None`` (unknown:
+        ``together`` is then floored at frozen)."""
+        if self._house_signal is not None:
+            return self._signal_duty(now_ts)  # set: what it shows, also "nobody heated"
+        h = self.house
+        return None if h is None else h.duty
+
+    def _signal_duty(self, now_ts: float | None) -> float | None:
+        """The siblings' recent duty while heating (review round 2): the mean of the house
+        signal over its heating hours (``q_h`` at least ``DUTY_HEATING_REL`` of the
+        window's 95th percentile and above ``DUTY_Q_MIN``) of the ``DUTY_WINDOW_S``
+        before ``now_ts``, clipped to [0, 1]; ``None`` without a signal or without such
+        hours (an empty signal, siblings switched off: nobody heated, so ``together``
+        is floored at frozen; Phase 6 review I1). ``together`` simulates the siblings
+        at ``q·duty``: the caller passes the siblings' hourly ``q`` itself, the duty is
+        derived here."""
+        sig = self._house_signal
+        if sig is None or now_ts is None:
+            return None
+        if not len(sig):
+            return None
+        sel = (sig[:, 0] < now_ts) & (sig[:, 0] >= now_ts - DUTY_WINDOW_S)
+        q = sig[sel, 1]
+        q = q[np.isfinite(q)]
+        if not len(q):
+            return None
+        ref = float(np.percentile(q, 95))
+        on = q[(q >= DUTY_HEATING_REL * ref) & (q > DUTY_Q_MIN)]
+        if not len(on):
+            return None
+        return float(min(1.0, max(0.0, on.mean())))
+
+    def _max_reachable(
+        self,
+        p: ZoneParams,
+        out_c: float,
+        max_c: float | None,
+        scenario: Scenario = "frozen",
+        minutes: float | None = None,
+        duty: float = 1.0,
+    ) -> float | None:
+        """Steady state at full heat with the outdoor ``out_c``: with the neighbours now
+        (``scenario`` ``"frozen"``, or without an enabled companion node), else with the
+        rest of the house at its own steady state under the scenario (``together``: the
+        siblings heat too, ``q_h = 1``; ``alone``: ``q_h = 0``). The coupled steady state
+        only when the node is validated over ``minutes`` (the time to the target, review
+        M4; ``None``: not known, frozen)."""
+        if minutes is None or effective_scenario(self.house, minutes, scenario) != scenario:
+            scenario = "frozen"
         k_n, s, a1 = room_terms(p)
         del s
         nb = self._current_neighbor()
@@ -1358,12 +1772,23 @@ class ZoneModel(ThermalModel):
             return None
         a_eff = p.a + a1 * (COLD_REF_C - out_c)
         t_inf = (a_eff + p.b_o * out_c + k_n * (nb or 0.0) + p.c) / loss
+        h = self.house
+        if scenario != "frozen" and h is not None and h.enabled and k_n > 0:
+            # 0 = M·x + g with x = (T, T_nb): the coupled steady state
+            m11, m12, m21, m22 = -loss, k_n, h.k_z, -(h.b_h + h.k_z)
+            g1 = a_eff + p.b_o * out_c + p.c
+            g2 = h.a_h * (duty if scenario == "together" else 0.0) + h.c_h + h.b_h * out_c
+            det = m11 * m22 - m12 * m21
+            if det > 1e-12:  # a stable house (else: the neighbours now)
+                t_inf = (-g1 * m22 + m12 * g2) / det
         return min(t_inf, max_c) if max_c is not None else t_inf
 
     def _scenarios(self, scenario: str) -> Scenario:
-        if scenario in ("together", "alone"):
+        if self.house is None or not self.house.enabled:
+            return "frozen"  # nothing to choose without an enabled companion node
+        if scenario in ("together", "alone", "frozen"):
             return scenario  # type: ignore[return-value]
-        return "together" if self.house is not None and self.house.enabled else "frozen"
+        return "together"
 
     def _status_estimate(
         self, start_c: float | None, target_c: float, status: str, reason: dict[str, Any]
@@ -1406,20 +1831,58 @@ class ZoneModel(ThermalModel):
         inp = self._inputs(p, out_fn, now=now)
         scen = self._scenarios(scenario)
 
-        def raw(s: Scenario) -> float | None:
-            sc = effective_scenario(self.house, cap, s)
-            return time_to_target(
-                p, self.house, start_c, inp, Plan(0.0), sc, target_c, SIM_HORIZON_MINUTES
-            )
+        h = self.house
+        node_on = h is not None and h.enabled and bool(h.horizons_ok)
 
-        full = raw(scen)
+        def ttt(sc: Scenario, goal: float) -> float | None:
+            return time_to_target(p, h, start_c, inp, Plan(0.0), sc, goal, SIM_HORIZON_MINUTES)
+
+        frozen_min = ttt("frozen", target_c)
+
+        def raw(s: Scenario) -> tuple[float | None, Scenario]:
+            """Minutes under ``s`` and the scenario simulated: the companion node only
+            where it was validated over the horizon the heat-up covers (the time to the
+            target), else frozen neighbours, never shorter than a validated horizon the
+            node did not reach the target in (review M3). `alone`: times the node's
+            held-out `alone` rate (``HouseParams.alone_rate``)."""
+            if s == "frozen" or not node_on:
+                return frozen_min, "frozen"
+            assert h is not None
+            m = ttt(s, target_c)
+            if m is not None and s == "alone":
+                m = m * _alone_factor(h, m)
+            if m is not None and effective_scenario(h, m, s) == s:
+                return m, s
+            # the node says: not there within these validated horizons
+            reached = [hz * 60.0 for hz in h.horizons_ok if m is None or hz * 60.0 < m]
+            if frozen_min is None or not reached:
+                return frozen_min, "frozen"
+            return max(frozen_min, max(reached)), "frozen"
+
         alone = together = None
-        if self.house is not None and self.house.enabled:
-            alone, together = raw("alone"), raw("together")
+        if node_on:
+            (alone, a_used), (together, t_used) = raw("alone"), raw("together")
+        if node_on and scen == "alone":
+            full, used = alone, a_used
+        elif node_on and scen == "together":
+            # the siblings at their duty (Inputs.duty_h): no frozen floor, unless the duty
+            # is unknown (an old node, no signal: review round 3)
+            full, used = together, t_used
+        else:
+            full, used = raw(scen)
+        cautious = together  # the cautious quantiles never below `together`
+        if node_on and self.sibling_duty(ts_of(now)) is None and frozen_min is not None:
+            if together is not None:
+                together = cautious = max(together, frozen_min)
+            if scen == "together" and full is not None:
+                full = max(full, frozen_min)
         out_used = out_fn(0.0)
-        t_max = self._max_reachable(p, out_used, max_c)
-        if full is not None and t_max is not None and target_c > t_max + 1e-9 and full > 0:
-            full = None  # the cap (max setpoint) holds the room below the target
+        t_max = self._max_reachable(p, out_used, max_c, used, full, inp.duty_h)
+        # a target the simulation reaches is reachable (review round 2, M4): only the cap
+        # (max setpoint) holds it below; the steady state decides only when it does not
+        capped_below = max_c is not None and target_c > max_c + 1e-9
+        if full is not None and full > 0 and capped_below:
+            full = None
         wide = source == "seasonal_constant"
         reason["calibration"] = self._calibration_dict()
         if wide:
@@ -1427,15 +1890,15 @@ class ZoneModel(ThermalModel):
         p50 = p80 = p90 = minutes = None
         if full is not None:
             p50, p80, p90 = (full * self._mult(q, wide) for q in (P50, P80, P90))
-            if together is not None:  # the cautious quantiles never below `together`
-                p80, p90 = max(p80, together), max(p90, together)
+            if cautious is not None:  # the cautious quantiles never below `together`
+                p80, p90 = max(p80, cautious), max(p90, cautious)
             minutes = full * self._mult(quantile, wide) if quantile is not None else p50
-            if together is not None and quantile is not None and quantile >= P80:
-                minutes = max(minutes, together)
+            if cautious is not None and quantile is not None and quantile >= P80:
+                minutes = max(minutes, cautious)
         # "unreachable" only above the maximum reachable temperature; a target the room
         # reaches only after the 48-hour simulation is "beyond_horizon"; minutes above
         # the lead cap are published with "capped" (the start is limited, not them)
-        above = t_max is not None and target_c > t_max + 1e-9
+        above = capped_below or (full is None and t_max is not None and target_c > t_max + 1e-9)
         if minutes is not None:
             reason["status"] = "ok"
         else:
@@ -1457,7 +1920,9 @@ class ZoneModel(ThermalModel):
             minutes_p90=p90,
             minutes_alone=alone,
             minutes_together=together,
-            scenario=scen,
+            # the scenario simulated: frozen without an enabled node or beyond the
+            # validated horizons (Task 6.2 concern 7), else the request
+            scenario=used,
             confidence="low" if wide else CONFIDENCE.get(status, "low"),
         )
 
@@ -1483,6 +1948,68 @@ class ZoneModel(ThermalModel):
             p, self.house, start_c, self._inputs(p, out_fn, floor, now), None, m, scen
         )
         return float(np.interp(m, np.arange(len(traj)) * 5.0, traj))
+
+    def coast_band(
+        self,
+        now: datetime,
+        minutes: float,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+    ) -> float | None:
+        """Half-width (K) of the p10–p90 band of the coast ``minutes`` ahead (spec §3.3:
+        a horizon-dependent band; Task 6.3): ``COAST_BAND_Z · σ_3h · √(minutes / 180)``,
+        ``σ_3h`` the rolling-origin 3-hour RMSE (``COAST_SIGMA_3H_PRIOR`` before there is
+        one), × ``NO_OUTDOOR_BAND`` on the seasonal outdoor profile. ``None`` when
+        :meth:`coast` has no value."""
+        p = self._params
+        if p is None or not p.reliable:
+            return None
+        _, source = self._outdoor_fn(now, outdoor_c, forecast)
+        sigma = self._rolling.get("rmse_3h")
+        if not isinstance(sigma, (int, float)) or not math.isfinite(sigma):
+            sigma = COAST_SIGMA_3H_PRIOR
+        half = COAST_BAND_Z * float(sigma) * math.sqrt(max(0.0, float(minutes)) / 180.0)
+        return half * (NO_OUTDOOR_BAND if source == "seasonal_constant" else 1.0)
+
+    def arrival_with_preheat(
+        self,
+        now: datetime,
+        start_c: float,
+        target_c: float,
+        arrival: datetime,
+        start_min: float,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+        max_c: float | None = None,
+        scenario: str = "auto",
+        *,
+        floor_c: float | None = None,
+    ) -> float | None:
+        """Room temperature at ``arrival`` when full heating starts ``start_min`` minutes
+        from now (the pre-heat start; ≤ 0: now) and the thermostat then holds the target
+        (Task 6.3, spec §3.7 ``with_preheat_c``): the simulated heat-up, not above the
+        target (``max_c`` caps it too), never below the coast (a room that coasts above
+        the target is not cooled). Same scenario rule as :meth:`latest_start`. ``None``
+        without usable parameters or outdoor data."""
+        p = self._params
+        if p is None or not p.reliable:
+            return None
+        out_fn, _ = self._outdoor_fn(now, outdoor_c, forecast)
+        if out_fn is None:
+            return None
+        total = max(0.0, (arrival - now).total_seconds() / 60.0)
+        scen = effective_scenario(self.house, total, self._scenarios(scenario))
+        floor = floor_c if floor_c is not None and floor_c < start_c else None
+        inp = self._inputs(p, out_fn, floor, now)
+
+        def at_arrival(plan: Plan | None) -> float:
+            traj = trajectory(p, self.house, start_c, inp, plan, total, scen)
+            return float(np.interp(total, np.arange(len(traj)) * 5.0, traj))
+
+        t_cool = at_arrival(None)
+        t_heat = at_arrival(Plan(max(0.0, float(start_min))))
+        hold = target_c if max_c is None else min(target_c, max_c)
+        return max(t_cool, min(t_heat, hold))
 
     def latest_start(
         self,
@@ -1527,30 +2054,53 @@ class ZoneModel(ThermalModel):
         total = (arrival - now).total_seconds() / 60.0
         cap = self.config.preheat_cap_minutes
         goal = target_c
-        t_max = self._max_reachable(p, out_fn(max(0.0, total)), max_c)
-        if t_max is not None and goal > t_max:
-            goal = t_max - margin_k
-        floor = floor_c if floor_c is not None and floor_c < start_c else None
-        inp = self._inputs(p, out_fn, floor, now)
         # the simulation runs from now to the arrival (coast, then heat-up): that horizon
         # must be validated for the companion node, not only the pre-heat cap
         scen = effective_scenario(self.house, max(total, 0.0), self._scenarios(scenario))
+        floor = floor_c if floor_c is not None and floor_c < start_c else None
+        inp = self._inputs(p, out_fn, floor, now)
+        t_max = self._max_reachable(
+            p, out_fn(max(0.0, total)), max_c, scen, max(total, 0.0), inp.duty_h
+        )
+        if t_max is not None and goal > t_max:
+            # the steady state decides only when heating from now does not reach the goal
+            # in the simulation (review round 2, M4), or above the cap (max setpoint)
+            capped_below = max_c is not None and goal > max_c + 1e-9
+            if capped_below or (
+                time_to_target(
+                    p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
+                )
+                is None
+            ):
+                goal = t_max - margin_k
         mult = self._mult(quantile if quantile is not None else P50, source == "seasonal_constant")
-        start = sim_latest_start(p, self.house, start_c, inp, scen, total, goal, cap)
-        if start is None:
-            # more heat-up than the lead cap (also an unreachable target already near the
-            # maximum, or a heat-up beyond the 48-hour simulation): the lead is the cap,
+
+        def heat_up(sc: Scenario) -> float | None:
+            """The uncalibrated heat-up before the arrival under ``sc`` (from now when
+            it should already have started); ``None``: more than the lead cap (also an
+            unreachable target already near the maximum, or beyond the 48-hour
+            simulation)."""
+            start = sim_latest_start(p, self.house, start_c, inp, sc, total, goal, cap)
+            if start is None:
+                return None
+            if start <= 0.0 or total <= 0.0:
+                return time_to_target(
+                    p, self.house, start_c, inp, Plan(0.0), sc, goal, SIM_HORIZON_MINUTES
+                )
+            return max(0.0, total) - start
+
+        lead = heat_up(scen)
+        h = self.house
+        if lead is not None and scen == "alone" and h is not None:
+            lead *= _alone_factor(h, lead)  # as the pre-heat minutes (Phase 6 review I2)
+        if scen == "together" and self.sibling_duty(ts_of(now)) is None:
+            # the siblings' duty unknown: never shorter than frozen (as the pre-heat)
+            frozen = heat_up("frozen")
+            lead = None if lead is None or frozen is None else max(lead, frozen)
+        if lead is None:
             # start at arrival − cap (beyond_horizon), never "now" for a far arrival
             return total - cap
-        if start <= 0.0 or total <= 0.0:
-            now_min = time_to_target(
-                p, self.house, start_c, inp, Plan(0.0), scen, goal, SIM_HORIZON_MINUTES
-            )
-            if now_min is None:
-                return total - cap
-            return total - min(now_min * mult, cap)
-        lead = min((max(0.0, total) - start) * mult, cap)
-        return total - lead
+        return total - min(lead * mult, cap)
 
     def hold_cost(self, target_c: float, outdoor_c: float | None) -> tuple[float, float] | None:
         p = self._params
@@ -1582,6 +2132,7 @@ class ZoneModel(ThermalModel):
             "last_outdoor_ts": self._last_outdoor_ts,
             "archive": self.archive.to_dict(),
             "params": _params_to_dict(self._params),
+            "house": _house_to_dict(self.house),
             "last_good": _params_to_dict(self._last_good),
             "params_fit_ts": self._params_fit_ts,
             "history": [[end, _params_to_dict(p)] for end, p in self._history],
@@ -1677,6 +2228,7 @@ class ZoneModel(ThermalModel):
         model._heatups = int(data.get("heatups") or 0)
         model._was_ready = bool(data.get("was_ready", False))
         model._summary = data.get("summary") or {}
+        model.house = _house_from_dict(data.get("house"))
         model._calibration = Calibration.from_log(
             model.log, model._last_fit_ts or model._last_sample_ts or 0.0
         )

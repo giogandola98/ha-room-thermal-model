@@ -4,6 +4,35 @@ All notable changes to Heatcast (formerly Room Thermal Model) are listed here. R
 before 0.6.0 are described on the
 [GitHub releases page](https://github.com/giogandola98/ha-heatcast/releases).
 
+## Unreleased
+
+### Added
+
+- **House scenarios.** Zones whose room sensors are each other's neighbours find each
+  other (siblings), and a zone learns a small model of the rest of the house from its
+  heated siblings' hourly heating. It is used only for the horizons (3, 6, 12, 24 h)
+  where it beats holding the neighbours at their current temperature on the zone's past
+  data. The *house scenario* option now applies: `together` (the siblings pre-heat too),
+  `alone`, or `auto` (`together` when a heated sibling shares the arrival sensor).
+- `sensor.<zone>_arrival_temperature` attributes `low_c` / `high_c` (an 80 % band that
+  widens with the time to the arrival), `with_preheat_c` (the temperature the planned
+  preheat gives at the arrival) and `low_confidence` (arrival more than 24 h ahead).
+
+### Changed
+
+- The `scenario` attribute of `sensor.<zone>_preheat_minutes` is the scenario actually
+  simulated: `together` or `alone` once the house model is validated, `frozen`
+  otherwise (it was always `frozen` before). Without a validated house model the
+  heat-up minutes, leads and coasts are those of 0.6.0b0, with one exception: a target
+  the simulation reaches within 48 h is no longer reported `unreachable` because the
+  steady state at full heat (`max_reachable_temperature`) lies just below it. With the
+  house model on, `max_reachable_temperature` is the steady state of the coupled house
+  under the scenario.
+- `together` assumes the siblings heat at their share of heating over the last 14 days;
+  when they did not heat at all (heating off, summer) that share is unknown and the
+  heat-up is never shorter than with frozen neighbours. A sibling whose heating is
+  switched off does not count for `auto`.
+
 ## 0.6.0b0 (beta)
 
 A new model and a new storage format. The upgrade from 0.5 is automatic and keeps a

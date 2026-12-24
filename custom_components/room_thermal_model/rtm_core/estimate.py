@@ -1,18 +1,20 @@
-"""Integral-balance estimator (numpy only): small NNLS and the per-zone fit."""
+"""Integral-balance estimator (numpy only): small NNLS, the per-zone fit and the
+companion node of the rest of the house."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
 from itertools import combinations
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 
-from .emitter import OpenLoopData, open_loop_data, open_loop_sse
-from .features import RingPrep, Windows
+from .emitter import OpenLoopData, open_loop_data, open_loop_sse, room_terms
+from .features import HouseData, RingPrep, Windows
 from .ring import FineRing
-from .types import ZoneParams
+from .simulate import hourly_rollouts
+from .types import HouseParams, ZoneParams
 
 MAX_COLUMNS = 7
 
@@ -707,3 +709,241 @@ def limit_step(
     if not plausible(p)[0]:
         return p._replace(reliable=False, reason="implausible")
     return p
+
+
+# ----- companion node of the rest of the house (Task 6.2) ------------------------------
+HOUSE_HORIZONS_H = (3, 6, 12, 24)  # horizons the companion node is validated on
+HOUSE_ORIGIN_STRIDE_H = 3  # one held-out run every 3 hours
+ALONE_Q_MIN = 0.3  # an `alone`-like run: the zone's mean q over its first 3 h at least this
+ALONE_QH_MAX = 0.3  # ... and the siblings' mean q over the horizon at most this
+ALONE_RISE_MIN_K = 0.5  # ... and for the heat-up rate, a true rise of at least this
+ALONE_RATE_MAX = 1.5  # the published `alone` minutes are lengthened by at most this
+ALONE_MIN_RUNS = 8  # held-out rising `alone`-like runs needed for a horizon's rate
+HOUSE_MIN_ORIGINS = 20  # held-out runs needed at a horizon before it can be switched on
+_HOUSE_NAMES = ["a_h", "b_h", "k_z", "c"]  # "c": the free, clipped constant of _estimate
+
+
+def _house_design(windows_nb: Windows) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """``(X, y, w, usable)`` of the companion equation's windows (:func:`house_windows`)."""
+    X = (
+        np.column_stack(
+            [
+                np.asarray(windows_nb.Iq, dtype=float),
+                -np.asarray(windows_nb.Iout, dtype=float),
+                -np.asarray(windows_nb.Inb, dtype=float),
+                np.asarray(windows_nb.hours, dtype=float),
+            ]
+        )
+        if len(windows_nb.y)
+        else np.empty((0, 4))
+    )
+    y = np.asarray(windows_nb.y, dtype=float)
+    w = np.asarray(windows_nb.w, dtype=float)
+    usable = np.isfinite(X).all(axis=1) & np.isfinite(y) & np.isfinite(w) & (w > 0)
+    return X, y, w, usable
+
+
+def _house_params(theta: np.ndarray) -> HouseParams:
+    a_h, b_h, k_z, c_h = (float(v) for v in theta)
+    return HouseParams(a_h, b_h, k_z, c_h, False, ())
+
+
+def fit_house(windows_nb: Windows) -> HouseParams:
+    """Weighted NNLS of the companion equation over its 6-hour windows
+    (:func:`rtm_core.features.house_windows`, spec §3.1)::
+
+        dT_nb/dt = a_h·q_h − b_h·(T_nb − T_out) − k_z·(T_nb − T) + c_h
+
+    ``a_h, b_h, k_z ≥ 0``; ``c_h`` free, clipped to ±0.5 K/h with the others refitted
+    (the room fit's rule). A house signal that is 0 everywhere (no heated sibling) leaves
+    ``a_h`` at 0. Fewer than 48 usable windows: the zero node. The result is never
+    ``enabled``: :func:`validate_house` decides that against frozen neighbours.
+    """
+    X, y, w, ok = _house_design(windows_nb)
+    if int(ok.sum()) < MIN_WINDOWS:
+        return HouseParams(0.0, 0.0, 0.0, 0.0, False, ())
+    return _house_params(_estimate(_Gram.of(X[ok], y[ok], w[ok]), list(_HOUSE_NAMES)))
+
+
+def _alone_time_ratio(
+    t: np.ndarray, ks: np.ndarray, traj: np.ndarray, hz: int
+) -> tuple[float | None, int]:
+    """Held-out `alone`-like runs from origins ``ks`` with simulated hourly trajectories
+    ``traj`` (runs × hours, hour ``j + 1`` in column ``j``): Σ true / Σ simulated hours to
+    half the true rise at ``hz`` hours (linear between the hours), over the runs that
+    rise by more than ``ALONE_RISE_MIN_K`` and whose simulation gets there within ``hz``;
+    ``(None, 0)`` without such runs. > 1: the simulation heats too fast."""
+
+    if not len(ks):
+        return None, 0
+    true = t[ks[:, None] + np.arange(hz + 1)[None, :]]
+    sim = np.column_stack([true[:, 0], traj[:, :hz]])
+    rise = true[:, -1] - true[:, 0]
+    ok = np.isfinite(true).all(axis=1) & np.isfinite(sim).all(axis=1) & (rise > ALONE_RISE_MIN_K)
+    level = true[:, 0] + 0.5 * rise
+
+    def cross(path: np.ndarray) -> np.ndarray:
+        """Hours to ``level`` per run (linear between the hours), NaN when not reached."""
+        hit = path >= level[:, None]
+        k = np.argmax(hit, axis=1)
+        got = hit.any(axis=1)
+        r = np.arange(len(path))
+        lo = path[r, np.maximum(k - 1, 0)]
+        hi = path[r, k]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            frac = np.where(hi > lo, (level - lo) / (hi - lo), 1.0)
+        out = np.where(k == 0, 0.0, k - 1 + frac)
+        return np.where(got, out, np.nan)
+
+    a, b = cross(true), cross(sim)
+    ok &= np.isfinite(a) & np.isfinite(b) & (b > 0)
+    n = int(ok.sum())
+    if not n or b[ok].sum() <= 0:
+        return None, n
+    return float(a[ok].sum() / b[ok].sum()), n
+
+
+def house_held(
+    wts: np.ndarray, wend: np.ndarray, block_lo: np.ndarray, day_s: float, reach_s: float
+) -> np.ndarray:
+    """Windows ``[wts, wend)`` held out of a fold: those that overlap a held-out block
+    ``[lo, lo + day_s)`` or the ``reach_s`` after it (a held-out run that starts near a
+    block's end runs up to the longest horizon into the next block; review M1).
+    ``block_lo`` sorted."""
+    lo = np.asarray(block_lo, dtype=float)
+    if not len(lo):
+        return np.zeros(len(wts), dtype=bool)
+    hi = lo + day_s + reach_s
+    a = np.minimum(np.searchsorted(hi, wts, side="right"), len(lo) - 1)
+    return (wts < hi[a]) & (wend > lo[a])
+
+
+def validate_house(
+    p: ZoneParams,
+    data: HouseData,
+    windows_nb: Windows,
+    house: HouseParams,
+    *,
+    horizons: Sequence[int] = HOUSE_HORIZONS_H,
+    block_days: float = CV_BLOCK_DAYS,
+    folds: int = CV_FOLDS,
+) -> tuple[HouseParams, dict[str, Any]]:
+    """Blocked-CV comparison of the companion node with frozen neighbours per horizon
+    (spec §3.3 "Honest limit": the node is used only where its held-out error beats
+    frozen neighbours for that zone and horizon).
+
+    Held-out runs start every 3 hours on the hourly ``data`` (an hour with the room and
+    neighbour means and every input up to the longest horizon). Time is cut into 3-day
+    blocks dealt round-robin to 5 folds; for each fold the node is refitted on the
+    windows that neither start nor end in the fold's blocks (Gram updates, as
+    :func:`open_loop_cv`), and each run of the fold is simulated hour by hour
+    (:func:`rtm_core.simulate.hourly_rollouts`, the inputs of a step = the mean of the
+    two hour means it spans) with the zone's parameters ``p`` and the recorded heat,
+    outdoor, sun and house signal: once with the neighbours frozen at the start, once
+    with the node. The room's error at each horizon gives one RMSE per horizon and arm.
+
+    ``p`` is fitted on all the data (the same for both arms: the comparison is of the
+    neighbour treatment). ``horizons_ok`` = the horizons with ≥ 20 runs where the node's
+    RMSE is not above the frozen one; ``enabled`` = one of them improves by ≥ 3 % (the
+    rule of every candidate term, spec §3.1). A zone without the neighbour term (``k_n``
+    not used) has nothing to choose: not enabled. Returns the node (``house``, with
+    ``enabled`` / ``horizons_ok`` set; ``()`` when not enabled) and the scores.
+    """
+    off = house._replace(enabled=False, horizons_ok=())
+    k_n, s, _ = room_terms(p)
+    if k_n <= 0 or not p.reliable:
+        return off, {"reason": "no_neighbor_term"}
+    ts = np.asarray(data.ts, dtype=float)
+    n = len(ts)
+    H = int(max(horizons))
+    t, nb, out, q, qh = (
+        np.asarray(x, dtype=float) for x in (data.t, data.nb, data.out, data.q, data.q_h)
+    )
+    # the solar index only where the zone uses it; then an hour without it is unknown input
+    sun = np.asarray(data.sun, dtype=float) if s > 0 else np.zeros(n)
+    inputs_ok = np.isfinite(out) & np.isfinite(q) & np.isfinite(qh) & np.isfinite(sun)
+    c_bad = np.concatenate(([0], np.cumsum(~inputs_ok)))
+    ks = np.arange(0, max(0, n - H), HOUSE_ORIGIN_STRIDE_H)
+    ks = ks[(c_bad[ks + H + 1] - c_bad[ks] == 0) & np.isfinite(t[ks]) & np.isfinite(nb[ks])]
+    X, y, w, ok = _house_design(windows_nb)
+    scores: dict[str, Any] = {"origins": int(len(ks))}
+    if len(ks) < HOUSE_MIN_ORIGINS or int(ok.sum()) < MIN_WINDOWS:
+        return off, {**scores, "reason": "too_few_runs"}
+    # step j of a run from k: the mean of the hour means k + j and k + j + 1
+    idx = ks[:, None] + np.arange(H)[None, :]
+
+    def mid(x: np.ndarray) -> np.ndarray:
+        return 0.5 * (x[idx] + x[idx + 1])
+
+    q_s, qh_s, out_s, sun_s = mid(q), mid(qh), mid(out), mid(sun)
+    truth = t[ks[:, None] + np.asarray(horizons)[None, :]]  # (runs, horizons)
+    hcol = np.asarray(horizons) - 1
+    frozen = hourly_rollouts(p, None, t[ks], nb[ks], q_s, qh_s, out_s, sun_s)[:, hcol]
+    node = np.full_like(frozen, np.nan)
+    traj = np.full((len(ks), H), np.nan)  # the held-out node runs, hour by hour
+    wts = np.asarray(windows_nb.ts, dtype=float)
+    origin = min(float(ts[ks].min()), float(wts.min()) if len(wts) else math.inf)
+    day = block_days * 86400.0
+    rblock = ((ts[ks] - origin) // day).astype(np.int64)
+    rfold = rblock % folds
+    wend = wts + np.asarray(windows_nb.hours, dtype=float) * 3600.0
+    total = _Gram.of(X[ok], y[ok], w[ok])
+    scored = 0
+    for f in range(folds):
+        sel = rfold == f
+        if not sel.any():
+            continue
+        blocks = np.unique(rblock[sel])
+        held = ok & house_held(wts, wend, origin + blocks * day, day, H * 3600.0)
+        if int(ok.sum()) - int(held.sum()) < MIN_WINDOWS:
+            continue
+        g = total - _Gram.of(X[held], y[held], w[held])
+        hf = _house_params(_estimate(g, list(_HOUSE_NAMES)))
+        traj[sel] = hourly_rollouts(
+            p, hf, t[ks[sel]], nb[ks[sel]], q_s[sel], qh_s[sel], out_s[sel], sun_s[sel]
+        )
+        node[sel] = traj[sel][:, hcol]
+        scored += 1
+    rmse: dict[str, dict[str, Any]] = {}
+    good: list[int] = []
+    best_gain = -math.inf
+    for i, hz in enumerate(horizons):
+        use = np.isfinite(truth[:, i]) & np.isfinite(node[:, i])
+        cnt = int(use.sum())
+        if cnt == 0:
+            rmse[str(hz)] = {"companion": None, "frozen": None, "n": 0}
+            continue
+        e_c = math.sqrt(float(np.mean((node[use, i] - truth[use, i]) ** 2)))
+        e_f = math.sqrt(float(np.mean((frozen[use, i] - truth[use, i]) ** 2)))
+        rmse[str(hz)] = {"companion": round(e_c, 4), "frozen": round(e_f, 4), "n": cnt}
+        if scored >= 2 and cnt >= HOUSE_MIN_ORIGINS and e_c <= e_f:
+            good.append(int(hz))
+            if e_f > 0:
+                best_gain = max(best_gain, 1.0 - e_c / e_f)
+    # held-out runs like an `alone` pre-heat: the zone heats from the start, the siblings
+    # stay off over the horizon; the node's signed error there (K, + = too warm) and, on
+    # the runs that rise, simulated / true rise (> 1: the node heats too fast)
+    alone_bias: dict[str, dict[str, Any]] = {}
+    heat0 = q_s[:, : min(3, H)].mean(axis=1) >= ALONE_Q_MIN
+    for i, hz in enumerate(horizons):
+        like = heat0 & (qh_s[:, :hz].mean(axis=1) <= ALONE_QH_MAX)
+        use = like & np.isfinite(truth[:, i]) & np.isfinite(node[:, i])
+        cnt = int(use.sum())
+        b = float(np.mean(node[use, i] - truth[use, i])) if cnt else None
+        # time domain: true / simulated hours to half the true rise of the horizon
+        ratio, n_up = _alone_time_ratio(t, ks[use], traj[use], hz)
+        alone_bias[str(hz)] = {
+            "bias": None if b is None else round(b, 4),
+            "time_ratio": None if ratio is None else round(ratio, 4),
+            "n": cnt,
+            "n_rise": n_up,
+        }
+    scores.update({"rmse": rmse, "folds": scored, "alone_bias": alone_bias})
+    if not good or best_gain < TERM_KEEP_REL:
+        return off, {**scores, "reason": "not_better_than_frozen"}
+    rate = tuple(
+        (int(hz), min(ALONE_RATE_MAX, max(1.0, float(v["time_ratio"]))))
+        for hz, v in ((int(k), alone_bias[k]) for k in alone_bias)
+        if hz in good and v["n_rise"] >= ALONE_MIN_RUNS and v["time_ratio"] is not None
+    )
+    return house._replace(enabled=True, horizons_ok=tuple(good), alone_rate=rate), scores

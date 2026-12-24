@@ -43,6 +43,7 @@ from .const import (
 )
 from .coordinator import RTMConfigEntry, RTMCoordinator
 from .diagnostics import async_get_config_entry_diagnostics
+from .registry import async_get_registry
 from .repairs import async_delete_zone_issues
 from .storage import RTMStorage
 
@@ -216,7 +217,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
     coordinator = RTMCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        async_get_registry(hass).unregister(entry.entry_id)
+        raise
+    async_get_registry(hass).register(coordinator)
     return True
 
 
@@ -224,6 +230,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool
     """Unload a zone and persist its model."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
+        async_get_registry(hass).unregister(entry.entry_id)
         await entry.runtime_data.async_unload()
     return unloaded
 

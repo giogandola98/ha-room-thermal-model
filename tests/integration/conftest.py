@@ -195,6 +195,7 @@ class FakeModel(ThermalModel):
         forecast: Sequence[ForecastPoint] = (),
         max_c: float | None = None,
         quantile: float | None = None,
+        scenario: str = "auto",
     ) -> PreheatEstimate:
         self.preheat_calls.append(
             {
@@ -205,6 +206,7 @@ class FakeModel(ThermalModel):
                 "forecast": forecast,
                 "max_c": max_c,
                 "quantile": quantile,
+                "scenario": scenario,
             }
         )
         assert self.params is not None

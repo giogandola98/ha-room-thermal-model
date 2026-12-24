@@ -39,6 +39,9 @@ async def async_get_config_entry_diagnostics(
             "missing_inputs": list(data.missing_inputs),
             "heat_signal": data.heat_signal,
             "window_suspected": data.window_suspected,
+            "scenario_requested": data.scenario_requested,
+            "coast_band_c": [data.coast_low_c, data.coast_high_c],
+            "with_preheat_c": data.with_preheat_c,
         }
     return {
         "entry": {

@@ -85,11 +85,22 @@ class HouseParams(NamedTuple):
 
         dT_nb/dt = a_h·q_h − b_h·(T_nb − T_out) − k_z·(T_nb − T) + c_h
 
-    ``T_nb`` = the zone's neighbour mean, ``q_h`` = the lagged heat signal of the sibling
-    zones (:mod:`rtm_core.simulate`: this zone's ``q`` under the ``together`` scenario, 0
-    under ``alone``). ``enabled`` = the node beats frozen neighbours on held-out data;
-    ``horizons_ok`` = horizons (h) where it does. Fitted from Task 6.2 on; the simulator
-    already takes it.
+    ``T_nb`` = the zone's neighbour mean, ``q_h`` = the lagged mean heat signal of the
+    heated sibling zones (fitted with the recorded one,
+    :meth:`rtm_core.model.ZoneModel.set_house_signal`; simulated as this zone's ``q``
+    under the ``together`` scenario, 0 under ``alone``). Fitted on 6-hour windows by
+    :func:`rtm_core.estimate.fit_house`; ``enabled`` / ``horizons_ok`` (h) set by
+    :func:`rtm_core.estimate.validate_house`: the horizons where its held-out error is
+    not above frozen neighbours, enabled when one of them is ≥ 3 % better.
+    ``alone_rate``: ``(horizon h, factor ≥ 1)`` pairs, the held-out ratio of simulated
+    to true temperature rise on `alone`-like runs (the zone heats, the siblings do not);
+    the published `alone` minutes are the simulated ones times this factor, so a node
+    that heats too fast there does not publish short heat-ups (Task 6.2 review I1).
+    ``duty``: the siblings' duty while heating at the fit
+    (:meth:`rtm_core.model.ZoneModel.sibling_duty`), used under ``together`` when no
+    house signal is set (after a restart); ``None``: not known (an older state).
+    ``fit_ts``: end of the data the node was fitted on with a house signal (a node kept
+    by fits without one expires ``HOUSE_KEEP_MAX_S`` after it); ``None``: not known.
     """
 
     a_h: float
@@ -98,6 +109,9 @@ class HouseParams(NamedTuple):
     c_h: float
     enabled: bool
     horizons_ok: tuple[int, ...] = ()
+    alone_rate: tuple[tuple[int, float], ...] = ()
+    duty: float | None = None
+    fit_ts: float | None = None
 
 
 class Plan(NamedTuple):

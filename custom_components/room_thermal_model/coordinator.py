@@ -17,11 +17,14 @@ Concurrency rules:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import reduce
 from typing import Any
 
+import numpy as np
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import (
@@ -89,9 +92,12 @@ from .const import (
     ISSUE_STORAGE_NEWER_VERSION,
     NIGHT_SUN_ELEVATION_DEG,
     PREHEAT_HOLD_MINUTES,
+    REASON_SIBLING_UNAVAILABLE,
     SAMPLE_DEBOUNCE_S,
     SAMPLE_INTERVAL_MINUTES,
     SAVE_DELAY_SECONDS,
+    SIBLING_FIT_DELAY_S,
+    SIBLING_UNAVAILABLE_S,
     SNAPSHOT_MIN_INTERVAL_S,
     STATUS_AT_TARGET,
     STATUS_BEYOND_HORIZON,
@@ -127,6 +133,7 @@ from .inputs import (
     sensor_celsius,
     weather_temperature,
 )
+from .registry import async_get_registry, same_arrival
 from .repairs import async_update_heat_signal_issue, async_update_input_issues
 from .rtm_core import ZoneModel, create_model
 from .rtm_core.archive import HourlyArchive
@@ -141,6 +148,7 @@ from .rtm_core.base import (
     ThermalParameters,
 )
 from .rtm_core.evaluate import Status
+from .rtm_core.model import LOW_CONFIDENCE_MINUTES
 from .rtm_core.sun import elevation_deg
 from .storage import (
     ARCHIVE_SCHEMA,
@@ -157,6 +165,38 @@ type RTMConfigEntry = ConfigEntry[RTMCoordinator]
 MODEL_ERRORS = (ArithmeticError, KeyError, TypeError, ValueError)
 # heat_signal_never_on check (see RTMCoordinator._heat_check_mode)
 HEAT_CHECK_RUN, HEAT_CHECK_HOLD, HEAT_CHECK_SKIP = "run", "hold", "skip"
+# the house signal could not be built (a heated sibling not loaded, no common hour): the
+# model's signal is left as it is (never set: unset, the companion node is not fitted)
+KEEP_SIGNAL = object()
+_GATHER = object()  # _async_fit_if_due: gather the house signal itself
+
+
+def signal_hash(signal: np.ndarray | None) -> str | None:
+    """A digest of a house signal (``None``: unset), to tell an unchanged one."""
+    if signal is None:
+        return None
+    arr = np.ascontiguousarray(signal, dtype=float)
+    return hashlib.sha1(repr(arr.shape).encode() + arr.tobytes()).hexdigest()
+
+
+def combine_house_signal(parts: list[np.ndarray]) -> np.ndarray | None:
+    """The house signal of the heated siblings (Task 6.2 contract): the mean of their
+    raw hourly ``q`` (``(n, 2)`` rows ``(hour start, q)``, unscaled) over the hours every
+    one of them has (an hour one of them lacks is unknown, never 0). ``None`` when no
+    hour is common."""
+    clean: list[np.ndarray] = []
+    for part in parts:
+        arr = np.asarray(part, dtype=float).reshape(-1, 2)
+        arr = arr[np.isfinite(arr[:, 0]) & np.isfinite(arr[:, 1])]
+        _, first = np.unique(arr[:, 0], return_index=True)
+        clean.append(arr[first])
+    if not clean:
+        return None
+    common = reduce(np.intersect1d, [c[:, 0] for c in clean])
+    if not len(common):
+        return None
+    q = np.mean([c[np.searchsorted(c[:, 0], common), 1] for c in clean], axis=0)
+    return np.column_stack([common, q])
 
 
 @dataclass
@@ -196,6 +236,14 @@ class ZoneData:
     outdoor_sensor_c: float | None = None
     outdoor_weather_c: float | None = None
     window_suspected: bool | None = None
+    # v1 (Task 6.3, spec §3.3/§3.7): the p10–p90 band of the arrival temperature, the
+    # arrival temperature with the planned pre-heat, an arrival beyond 24 h, and the
+    # house scenario requested from the model (the option, ``auto`` resolved)
+    coast_low_c: float | None = None
+    coast_high_c: float | None = None
+    with_preheat_c: float | None = None
+    low_confidence: bool | None = None
+    scenario_requested: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -392,6 +440,12 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._unsub_stop: CALLBACK_TYPE | None = None
         self._unsub_timers: list[CALLBACK_TYPE] = []
         self._unloading = False
+        # house scenarios: the debounced refit after a sibling registered, and since when
+        # a configured heated sibling is not loaded (status reason sibling_unavailable)
+        self._sibling_fit_unsub: CALLBACK_TYPE | None = None
+        self._sibling_missing_since: datetime | None = None
+        self._sibling_missing_logged = False
+        self._signal_hash: str | None = None  # of the house signal last set in the model
 
     # ------------------------------------------------------------------ helpers
 
@@ -538,6 +592,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             self.last_fit = None
             self.history_merged = 0
             self._dirty = True
+        # the companion node's house signal, once the model is restored (Task 6.2
+        # contract: set at setup, then before every fit)
+        signal = await self._async_house_signal()
+        if signal is not KEEP_SIGNAL:
+            await self._async_model_job(self._set_signal, signal)
         self._async_subscribe()
         # a bootstrap or a history merge reads the offsets itself first: only one read
         retrain_scheduled = not self.bootstrapped or self.history_merged < HISTORY_MERGE_VERSION
@@ -678,6 +737,9 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         for unsub in self._deferred.values():
             unsub()
         self._deferred.clear()
+        if self._sibling_fit_unsub is not None:
+            self._sibling_fit_unsub()
+            self._sibling_fit_unsub = None
         self._cancel_timers()
         if self._unsub_stop:
             self._unsub_stop()
@@ -958,13 +1020,192 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             _LOGGER.warning("Forecast of %s failed", self.inputs.weather, exc_info=True)
             return []
 
-    async def _async_fit_if_due(self, now: datetime, force: bool = False) -> bool:
-        """Refit in the executor when due. Returns True when a fit succeeded."""
+    # ------------------------------------------------------------------ house
+
+    def scenario_request(self) -> str:
+        """The house scenario asked of the model (spec §3.3): the ``house_scenario``
+        option; ``auto`` = ``together`` when a heated sibling (a loaded zone whose room
+        sensor is one of this zone's neighbours) shares this zone's arrival sensor, else
+        ``alone``. (An unheated sibling never pre-heats, so it does not count.) The model
+        reports the scenario it actually simulated: ``frozen`` while it has no enabled
+        companion node."""
+        option = self.house_scenario
+        if option in ("together", "alone"):
+            return option
+        for sibling in async_get_registry(self.hass).siblings_of(self):
+            if (
+                not sibling.inputs.unheated
+                and not sibling.heating_switched_off()
+                and same_arrival(self, sibling)
+            ):
+                return "together"
+        return "alone"
+
+    def heating_switched_off(self) -> bool:
+        """The user switched this zone's heating off (its climate ``off`` and not an
+        automatic stop, :meth:`_heat_check_mode`): it pre-heats with nobody (Phase 6
+        review I1)."""
+        state = self._climate_state()
+        return (
+            state is not None
+            and state.state == "off"
+            and self._heat_check_mode(state) == HEAT_CHECK_SKIP
+        )
+
+    def _siblings_not_loaded(self) -> list[str]:
+        """Titles of the configured, enabled, heated zones whose room sensor is one of
+        this zone's neighbours but that are not loaded (yet): their heat is unknown."""
+        neighbours = set(self.inputs.neighbor_sensors)
+        if not neighbours:
+            return []
+        me = self.config_entry.entry_id
+        loaded = {c.config_entry.entry_id for c in async_get_registry(self.hass).siblings_of(self)}
+        missing = []
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if entry.entry_id == me or entry.entry_id in loaded or entry.disabled_by:
+                continue
+            other = ZoneInputs.from_data(entry.data)
+            if other.indoor_entity in neighbours and not other.unheated:
+                missing.append(entry.title)
+        return missing
+
+    @callback
+    def async_sibling_registered(self) -> None:
+        """A sibling zone was registered (it loaded): refresh now (``auto`` may become
+        ``together``, review 6.3 M7) and, ``SIBLING_FIT_DELAY_S`` after the last such
+        call, re-gather the house signal and refit once (zones that load together give
+        one fit each; the first fit after a restart may have run without the signal)."""
+        if self._unloading:
+            return
+        self.config_entry.async_create_background_task(
+            self.hass, self.async_request_refresh(), f"{DOMAIN}_sibling_refresh"
+        )
+        if self._sibling_fit_unsub is not None:
+            self._sibling_fit_unsub()
+
+        @callback
+        def _fire(_now: datetime) -> None:
+            self._sibling_fit_unsub = None
+            if not self._unloading:
+                self.config_entry.async_create_background_task(
+                    self.hass, self._async_sibling_fit(), f"{DOMAIN}_sibling_fit"
+                )
+
+        self._sibling_fit_unsub = async_call_later(self.hass, SIBLING_FIT_DELAY_S, _fire)
+
+    async def _async_sibling_fit(self) -> None:
+        """The refit after a sibling registered (after a running bootstrap or merge),
+        only when the re-gathered house signal differs from the one the model has
+        (Phase 6 review M5)."""
+        async with self._retrain_lock:
+            if self._unloading:
+                return
+            signal = await self._async_house_signal()
+            if signal is KEEP_SIGNAL or signal_hash(signal) == self._signal_hash:
+                return
+            fitted = await self._async_fit_if_due(dt_util.utcnow(), force=True, signal=signal)
+            if fitted:
+                await self._async_snapshot(force=True)
+        if fitted and not self._unloading:
+            await self.async_request_refresh()
+
+    @callback
+    def _sibling_reason(self, now: datetime) -> bool:
+        """True when a configured heated sibling has not been loaded for more than
+        ``SIBLING_UNAVAILABLE_S`` (logged at debug once per such period)."""
+        missing = self._siblings_not_loaded()
+        if not missing:
+            self._sibling_missing_since = None
+            self._sibling_missing_logged = False
+            return False
+        if self._sibling_missing_since is None:
+            self._sibling_missing_since = now
+        if (now - self._sibling_missing_since).total_seconds() <= SIBLING_UNAVAILABLE_S:
+            return False
+        if not self._sibling_missing_logged:
+            self._sibling_missing_logged = True
+            _LOGGER.debug(
+                "%s: sibling zone(s) %s not loaded for over an hour; the house signal "
+                "keeps its last value",
+                self.zone_name,
+                ", ".join(missing),
+            )
+        return True
+
+    async def async_heat_hours(self) -> np.ndarray | None:
+        """This zone's hourly heat for its siblings' house signal, read under this
+        zone's own lock (``None``: the model keeps none)."""
+        return await self._async_model_job(self.model.heat_hours)
+
+    async def _async_house_signal(self) -> Any:
+        """The house signal of the companion node (Task 6.2 contract): the raw hourly
+        ``q`` of the heated siblings (:func:`combine_house_signal`), unscaled; an empty
+        array when there is no heated sibling (only unheated ones, neighbours that are
+        no zone, no neighbours); :data:`KEEP_SIGNAL` when it is unknown: a configured
+        heated sibling not loaded (siblings load in any order) or unloading, or one
+        that has no hourly heat yet.
+
+        Never called with this zone's lock held: each sibling's hours are read under
+        that sibling's own lock (:meth:`async_heat_hours`), so two zones gathering each
+        other's hours at once cannot deadlock."""
+        if not isinstance(self.model, ZoneModel):
+            return KEEP_SIGNAL
+        siblings = async_get_registry(self.hass).siblings_of(self)  # (registered or not)
+        if self._siblings_not_loaded():
+            return KEEP_SIGNAL  # a heated sibling not loaded (yet): unknown
+        parts: list[np.ndarray] = []
+        for sibling in siblings:
+            if sibling.inputs.unheated:
+                continue  # its q is 0 by design: not in the mean (Task 6.2)
+            if sibling._unloading:
+                return KEEP_SIGNAL
+            try:
+                hours = await sibling.async_heat_hours()
+            except MODEL_ERRORS:
+                _LOGGER.warning(
+                    "House signal of %s: no hours from %s",
+                    self.zone_name,
+                    sibling.zone_name,
+                    exc_info=True,
+                )
+                return KEEP_SIGNAL
+            if hours is None:
+                return KEEP_SIGNAL
+            parts.append(hours)
+        if not parts:
+            return np.empty((0, 2))
+        signal = await self.hass.async_add_executor_job(combine_house_signal, parts)
+        return KEEP_SIGNAL if signal is None else signal
+
+    def _set_signal(self, signal: np.ndarray) -> None:
+        """Set the house signal in the model (executor, under the lock) and its hash."""
+        self.model.set_house_signal(signal)  # type: ignore[attr-defined]
+        self._signal_hash = signal_hash(signal)
+
+    def _fit_with_signal(self, now: datetime, signal: Any) -> Any:
+        """One executor job: set the house signal (unless ``KEEP_SIGNAL``), then fit."""
+        if signal is not KEEP_SIGNAL:
+            self._set_signal(signal)
+        return self.model.fit(now)
+
+    async def _async_fit_if_due(
+        self, now: datetime, force: bool = False, signal: Any = _GATHER
+    ) -> bool:
+        """Refit in the executor when due. Returns True when a fit succeeded.
+
+        The house signal is gathered first, with no lock of this zone held (the
+        siblings' locks only), then set right before the fit under this zone's lock."""
+        if not force:
+            async with self._lock:
+                if not self.model.fit_due(now):
+                    return False
+        if signal is _GATHER:
+            signal = await self._async_house_signal()
         async with self._lock:
             if not force and not self.model.fit_due(now):
                 return False
             try:
-                summary = await self._async_locked_job(self.model.fit, now)
+                summary = await self._async_locked_job(self._fit_with_signal, now, signal)
             except MODEL_ERRORS:
                 _LOGGER.warning("Fit of %s failed", self.zone_name, exc_info=True)
                 return False
@@ -1011,6 +1252,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         )
         lead_quantile = self.lead_quantile
         unheated = self.inputs.unheated
+        scenario = self.scenario_request()
         hour = int(now.timestamp() // 3600)
         # never for an unheated zone (no heat signal by design), nor while it cannot
         # tell anything (heating switched off on purpose, an inferred effort)
@@ -1035,15 +1277,21 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             estimate: PreheatEstimate | None = None
             coast_c: float | None = None
             lead: float | None = None
+            band: float | None = None
+            with_preheat: float | None = None
             if indoor is not None and parameters is not None:
                 # an unheated zone (no heat source) only coasts: never a preheat
                 if not unheated:
-                    estimate = self.model.preheat(now, indoor, target_c, outdoor, forecast, max_c)
+                    estimate = self.model.preheat(
+                        now, indoor, target_c, outdoor, forecast, max_c, scenario=scenario
+                    )
                 if arrival is not None:
                     minutes = (arrival - now).total_seconds() / 60.0
                     coast_c = self.model.coast(
                         now, indoor, minutes, outdoor, forecast, floor_c=floor_c
                     )
+                    if coast_c is not None:
+                        band = self.model.coast_band(now, minutes, outdoor, forecast)
                 if arrival is not None and not unheated:
                     start = self.model.latest_start(
                         now,
@@ -1054,13 +1302,28 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                         forecast,
                         max_c,
                         quantile=lead_quantile,
+                        scenario=scenario,
                         floor_c=floor_c,
                         margin_k=UNREACHABLE_MARGIN_K,
                     )
                     # lead = the heat-up time before the arrival (v0.5 semantics: a
                     # start already past gives the full heat-up from now)
                     lead = None if start is None else minutes - start
-            return parameters, quality, hold_cost, estimate, coast_c, lead, status_info
+                    if start is not None:
+                        with_preheat = self.model.arrival_with_preheat(
+                            now,
+                            indoor,
+                            target_c,
+                            arrival,
+                            start,
+                            outdoor,
+                            forecast,
+                            max_c,
+                            scenario,
+                            floor_c=floor_c,
+                        )
+            extra = (band, with_preheat)
+            return parameters, quality, hold_cost, estimate, coast_c, lead, status_info, extra
 
         try:
             (
@@ -1071,6 +1334,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 coast_c,
                 lead,
                 status_info,
+                (band, with_preheat),
             ) = await self._async_model_job(predict)
         except MODEL_ERRORS as err:
             raise UpdateFailed(
@@ -1091,6 +1355,8 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._async_update_input_issues()
         if self.missing_inputs:
             reasons = (*reasons, ISSUE_INPUT_MISSING)
+        if self._sibling_reason(now):
+            reasons = (*reasons, REASON_SIBLING_UNAVAILABLE)
         if indoor is None:
             status = STATUS_NO_TEMPERATURE
         elif unheated:
@@ -1149,6 +1415,16 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if (self.latch.to_dict() if self.latch else None) != latch_before:
             self._schedule_save(now, force=True)
         latch = self.latch
+        coast_low = coast_high = None
+        if coast_c is not None and band is not None:
+            coast_low, coast_high = coast_c - band, coast_c + band
+            if floor_c is not None and coast_low < floor_c <= coast_c:
+                coast_low = floor_c  # the thermostat holds the setback
+        low_confidence = (
+            None
+            if coast_c is None or arrival is None
+            else (arrival - now).total_seconds() / 60.0 > LOW_CONFIDENCE_MINUTES
+        )
         forecast_used = estimate is not None and estimate.reason.get("outdoor_source") == "forecast"
         data = ZoneData(
             updated_at=now,
@@ -1181,6 +1457,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             outdoor_sensor_c=self._outdoor_sensor_c(),
             outdoor_weather_c=self._outdoor_weather_c(),
             window_suspected=window_suspected,
+            coast_low_c=coast_low,
+            coast_high_c=coast_high,
+            with_preheat_c=with_preheat,
+            low_confidence=low_confidence,
+            scenario_requested=None if unheated else scenario,
         )
         self._schedule_timers(data, now)
         self._update_setpoint_issue(status, now)
