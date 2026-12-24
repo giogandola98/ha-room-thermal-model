@@ -310,11 +310,12 @@ def window_mask(
     band near the setpoint where a valve may throttle and only where the room was seen
     rising (``RISE_SEEN_K`` over 15 of the last 30 minutes), and at most at the fastest
     such climb, while the reported heat is on and did not drop in the last 30 minutes (after
-    a switch-off the room tops out and falls while the lagged model still rises): a window opened while heating
-    often only flattens or slightly reverses the climb. It is marked until the 10-minute slope is
-    back within 2× the modelled one (``|slope − rate| ≤ max(WINDOW_END_FLOOR_KH,
-    |rate|)``: a recovery faster than the model after the window closed stays marked
-    too) or for ``WINDOW_MAX_MIN`` (60 min); an opening that lasts longer starts again.
+    a switch-off the room tops out and falls while the lagged model still rises): a window
+    opened while heating often only flattens or slightly reverses the climb. It is marked
+    until the 10-minute slope is back within 2× the modelled one (``|slope − rate| ≤
+    max(WINDOW_END_FLOOR_KH, |rate|)``: a recovery faster than the model after the window
+    closed stays marked too) or for ``WINDOW_MAX_MIN`` (60 min); an opening that lasts
+    longer starts again.
 
     A heating switch-off is not an opening: right after the heat stops, a room whose air
     was warmer than its walls falls fast for a while, at up to its heating rate. The
