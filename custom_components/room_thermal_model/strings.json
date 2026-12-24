@@ -347,8 +347,8 @@
       "description": "In the last 14 days ({days} cold days below 12 °C) the heat signal of the zone {zone} was never on, so Heatcast cannot learn reliably how fast it heats up. Check the heating signal of the zone (thermostat, heat source, demand sensor): a thermostat that never reports heating, or a heat source entity that is never on, is the usual cause. If the room has no heating of its own, set its emitter type to unheated. This message goes away by itself once the heating is seen on. If you switched the heating off on purpose, ignore this: it clears once heating resumes."
     },
     "outdoor_sun_exposure": {
-      "title": "{zone}: the outdoor sensor is in the sun",
-      "description": "On sunny days the outdoor sensor of the zone {zone} reads up to {excess} K above the weather entity (or, without one, above its own sunrise-to-sunset trend): it measures the sun, not the air. With the outdoor temperature source set to Automatic, Heatcast corrects this by itself and no action is needed. With another source, switch it to Automatic in the zone settings, or move the sensor into the shade. This message goes away by itself when the sensor no longer reads high."
+      "title": "{zone}: the outdoor sensor is heated by the sun",
+      "description": "On sunny days the outdoor sensor of the zone {zone} reads about {excess} K too warm by day: it measures the sun shining on it, not the air, and the room looks better insulated than it is.\n\nWith the outdoor temperature source set to **Automatic**, Heatcast already corrects for this and nothing needs doing: with a weather entity it uses the weather calibrated on the sensor's night readings, without one it caps the sensor's sunny daytime readings.\n\nWith another source, open the zone's options (Configure) and set the outdoor temperature source to Automatic, or move the sensor into permanent shade. This message goes away by itself once the sun excess has stayed below 2 K for 3 days in a row."
     }
   }
 }

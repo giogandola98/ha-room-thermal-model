@@ -752,6 +752,12 @@ class ZoneModel(ThermalModel):
         lon = self._site[1] if self._site is not None else 0.0
         return effective_series(self.config.outdoor_mode, ts, sensor, weather, elev, lon)
 
+    def measured_outdoor(self, ring: FineRing) -> np.ndarray:
+        """The outdoor per row of ``ring`` (this model's or any ring of the same zone) as
+        the model reads it: by the outdoor mode, from the raw sensor and weather columns
+        (NaN where neither has a value)."""
+        return self._measured_out(ring)
+
     def _measured_out(self, ring: FineRing) -> np.ndarray:
         """The outdoor per ring row by the outdoor mode, from the raw sensor and weather
         columns (:func:`rtm_core.outdoor.effective_series`); NaN where neither has a

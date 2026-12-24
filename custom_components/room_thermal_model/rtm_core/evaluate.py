@@ -134,15 +134,28 @@ def _predict_with(
     return predict_heatups(model, ring, ups)
 
 
+def ring_outdoor(model: ThermalModel | None, ring: Grid) -> list[float | None]:
+    """The outdoor per row of ``ring`` as ``model`` reads it (its outdoor mode applied to
+    the raw sensor and weather columns, ``ZoneModel.measured_outdoor``); a model without
+    one gets the sensor, else the weather."""
+    measured = getattr(model, "measured_outdoor", None)
+    if measured is not None:
+        vals = np.asarray(measured(ring), dtype=float)
+        return [float(v) if math.isfinite(v) else None for v in vals]
+    return [s if s is not None else w for s, w in zip(ring.outdoor, ring.weather, strict=True)]
+
+
 def predict_heatups(model: ThermalModel, ring: Grid, ups: Sequence[HeatUp]) -> list[float | None]:
-    """Central preheat minutes of ``model`` at each heat-up's first row (None = no estimate)."""
+    """Central preheat minutes of ``model`` at each heat-up's first row (None = no estimate),
+    with the outdoor of that row as the model reads it (:func:`ring_outdoor`)."""
     out: list[float | None] = []
+    outdoor = ring_outdoor(model, ring) if ups else []
     for u in ups:
         t0 = ring.indoor[u.k0]
         if t0 is None:
             out.append(None)
             continue
-        est = model.preheat(dt_of(ring.ts(u.k0)), t0, u.target_c, ring.outdoor[u.k0])
+        est = model.preheat(dt_of(ring.ts(u.k0)), t0, u.target_c, outdoor[u.k0])
         out.append(est.minutes if est.reachable else None)
     return out
 
@@ -204,6 +217,7 @@ def evaluate_open_loop(
         model.fit(dt_of(lo))
         feed = [(t, s) for t, s in stamped if lo <= t < hi]
         fed = 0
+        outdoor = ring_outdoor(model, ring)  # by the model's outdoor mode
         steps = horizon_h * per_h
         for k in range(k_lo - k_lo % per_h, k_hi, per_h):
             if k < k_lo:
@@ -220,9 +234,9 @@ def evaluate_open_loop(
             fc = [
                 ForecastPoint(dt_of(ring.ts(j)), v)
                 for j in range(k, min(len(ring), then_k + 1), per_h)
-                if (v := ring.outdoor[j]) is not None
+                if (v := outdoor[j]) is not None
             ]
-            p = model.coast(dt_of(ring.ts(k)), t0, steps * ring.step_minutes, ring.outdoor[k], fc)
+            p = model.coast(dt_of(ring.ts(k)), t0, steps * ring.step_minutes, outdoor[k], fc)
             if p is None:
                 continue
             errs.append(p - t1)

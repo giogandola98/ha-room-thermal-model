@@ -65,6 +65,7 @@ async def async_get_config_entry_diagnostics(
             "offset_k": coordinator.outdoor_cal.offset,
             "sun_excess_k": coordinator.outdoor_cal.sun_excess_k,
             "exposed": coordinator.outdoor_cal.exposed,
+            "sun_issue": coordinator.outdoor_cal.sun_issue,
         },
         "bootstrapped": coordinator.bootstrapped,
         "bootstrapping": coordinator.bootstrapping,

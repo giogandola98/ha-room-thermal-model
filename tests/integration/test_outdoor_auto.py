@@ -52,17 +52,24 @@ def noon(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> datetime:
     return now
 
 
-def _calibration(hass: HomeAssistant, sun_k: float, days: int = DAYS) -> OutdoorCalibration:
-    """Hand days at the test location: weather 6 °C, the sensor 1 K above it at night and
-    ``sun_k`` more while the sun is 10° up."""
+def _feed_days(
+    hass: HomeAssistant, cal: OutdoorCalibration, first: int, days: int, sun_k: float
+) -> OutdoorCalibration:
+    """Hand days ``first`` … at the test location: weather 6 °C, the sensor 1 K above it
+    at night and ``sun_k`` more while the sun is 10° up (every 15 min)."""
     lat, lon = hass.config.latitude, hass.config.longitude
-    cal = OutdoorCalibration(lon)
-    start = _midnight(hass, DAY0 + DAYS - days)
+    start = _midnight(hass, first)
     for i in range(days * 96):
         ts = start + i * 900.0
         elev = elevation_deg(ts, lat, lon)
         cal.update(ts, 7.0 + (sun_k if elev > 10.0 else 0.0), 6.0, elev)
     return cal
+
+
+def _calibration(hass: HomeAssistant, sun_k: float, days: int = DAYS) -> OutdoorCalibration:
+    """``days`` hand days ending at :data:`DAY0` + :data:`DAYS` (:func:`_feed_days`)."""
+    cal = OutdoorCalibration(hass.config.longitude)
+    return _feed_days(hass, cal, DAY0 + DAYS - days, days, sun_k)
 
 
 @pytest.mark.parametrize("mode", ["sensor", "weather", "min", "auto"])
@@ -139,7 +146,7 @@ async def test_auto_uses_the_calibrated_weather_and_reports_the_sun(
     assert issue.severity == ir.IssueSeverity.WARNING
     assert not issue.is_fixable
     assert issue.translation_placeholders == {"zone": entry.title, "excess": "10.0"}
-    # a shaded sensor again: the issue goes
+    # a shaded sensor (no exposure episode): the issue goes
     coordinator.outdoor_cal = _calibration(hass, 0.0)
     await coordinator.async_refresh()
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"{ISSUE}_{entry.entry_id}") is None
@@ -212,3 +219,44 @@ async def test_a_new_calibration_learns_from_the_imported_history(
     # night at the test location (its daily cycle is on UTC)
     assert cal.offset == pytest.approx(1.0, abs=0.5)
     assert not cal.exposed  # a shaded synthetic sensor
+
+
+async def test_an_ignored_sun_issue_stays_ignored_in_its_episode(
+    hass: HomeAssistant, fake_model: None, freezer: FrozenDateTimeFactory
+) -> None:
+    """Hysteresis (raised above 3 K, cleared after 3 days below 2 K): while the episode
+    lasts the issue is updated, never deleted and recreated, so an ignored one stays
+    ignored."""
+
+    def noon_of(day: int) -> None:
+        freezer.move_to(dt_util.utc_from_timestamp(_midnight(hass, day) + 12 * 3600.0))
+
+    noon_of(DAY0 - 41)
+    set_inputs(hass, full=True)
+    register_weather(hass)
+    entry = make_entry(hass, full=True)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_OUTDOOR_MODE: "auto"})
+    await setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    issue_id = f"{ISSUE}_{entry.entry_id}"
+    cal = _feed_days(hass, OutdoorCalibration(hass.config.longitude), DAY0 - 40, 3, 10.0)
+    coordinator.outdoor_cal = cal
+    noon_of(DAY0 - 37)
+    await coordinator.async_refresh()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+    ir.async_ignore_issue(hass, DOMAIN, issue_id, True)
+    # 2.5 K days: not exposed any more (once the sunny ones left the window), still above
+    # the release level: the episode, and the ignored issue, stay
+    _feed_days(hass, cal, DAY0 - 36, 17, 2.5)
+    assert not cal.exposed and cal.sun_issue
+    noon_of(DAY0 - 19)
+    await coordinator.async_refresh()
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None and issue.dismissed_version is not None
+    assert issue.translation_placeholders["excess"] == "10.0"  # the episode's largest
+    # 3 days in a row below 2 K (once the 2.5 K days left the window): cleared
+    _feed_days(hass, cal, DAY0 - 18, 18, 0.0)
+    assert not cal.sun_issue
+    noon_of(DAY0)
+    await coordinator.async_refresh()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None

@@ -97,11 +97,14 @@ def async_update_heat_signal_issue(
 def async_update_sun_exposure_issue(
     hass: HomeAssistant, entry_id: str, zone: str, cal: OutdoorCalibration | None
 ) -> None:
-    """Raise ``outdoor_sun_exposure`` (with the measured excess) while the outdoor sensor
-    is exposed, delete it otherwise (``cal`` None: no outdoor sensor)."""
+    """Raise ``outdoor_sun_exposure`` (with the episode's largest sun excess) while the
+    calibration's exposure episode lasts (:attr:`OutdoorCalibration.sun_issue`: raised
+    with the exposure, cleared after 3 days in a row below the release level), delete it
+    otherwise (``cal`` None: no outdoor sensor). Within an episode the issue is only
+    updated, never deleted and recreated, so one the user ignored stays ignored."""
     issue_id = sun_exposure_issue_id(entry_id)
-    excess = cal.sun_excess_k if cal is not None else None
-    if cal is None or not cal.exposed or excess is None:
+    excess = cal.issue_excess_k if cal is not None else None
+    if cal is None or not cal.sun_issue or excess is None:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
         return
     ir.async_create_issue(

@@ -96,7 +96,7 @@ def run(path: str, horizons: list[int]) -> None:
 
     # the outdoor by the zone's outdoor mode (the ring stores the raw sensor and weather;
     # a dump has no site, so ``auto`` reads like ``sensor`` here)
-    out = [None if v != v else float(v) for v in model._measured_out(ring)]
+    out = [None if v != v else float(v) for v in model.measured_outdoor(ring)]
 
     def coast(k: int, steps: int) -> float | None:
         t0 = ring.indoor[k]

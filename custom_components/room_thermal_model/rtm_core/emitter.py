@@ -107,13 +107,18 @@ def open_loop_data(
     A start is kept only when every ``q`` in ``qs`` is known over its 3 hours and, for each
     input named in ``require`` (``"neighbor"`` → ``nb``, ``"solar"`` → ``sun``), that input
     too: scores of different lags or term sets then compare the same starts.
-    ``out`` / ``nb`` default to the ring's outdoor / neighbour columns; ``prep`` to
+    ``out`` / ``nb`` default to the ring's outdoor (sensor, else weather) / neighbour
+    columns; ``prep`` to
     :func:`rtm_core.features.prepare_ring`.
     """
     n = len(ring)
     step = ring.step_minutes
     h_rows = int(round(OPEN_LOOP_H * 60.0 / step))
-    out_a = nan_array(ring.outdoor) if out is None else np.asarray(out, dtype=float)
+    if out is None:  # the raw sensor, else the weather (callers pass the mode's outdoor)
+        s_a, w_a = nan_array(ring.outdoor), nan_array(ring.weather)
+        out_a = np.where(np.isfinite(s_a), s_a, w_a)
+    else:
+        out_a = np.asarray(out, dtype=float)
     nb_a = nan_array(ring.neighbor) if nb is None else np.asarray(nb, dtype=float)
     sun_a = None if sun is None else np.asarray(sun, dtype=float)
     if prep is None:
