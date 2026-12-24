@@ -57,7 +57,19 @@ PR_SEEDS = (1, 2, 3)
 
 # Rows the current model does not meet: (row, seed) -> measured numbers. Seed None = the
 # whole row. Filled from the measured values (task report: per-row table, what it takes).
-KNOWN_FAILING: dict[tuple[str, int | None], str] = {}
+KNOWN_FAILING: dict[tuple[str, int | None], str] = {
+    ("floor_mae", 1): "rel_mae 0.228 (n 31) > 0.20",
+    ("floor_mae", 2): "rel_mae 0.299 (n 26) > 0.20",
+    ("sparse_mae", 1): "rel_mae 0.237 (n 45) > 0.20",
+    ("sparse_mae", 3): "rel_mae 0.234 (n 36) > 0.20",
+    ("sparse_reliable", 1): "first rolling fold unreliable (then provisional, ready)",
+    ("sparse_reliable", 3): "folds 2, 5 and 6 of 13 unreliable",
+    ("unheated", None): "no open-loop origin scored (n 0): the unheated zone has no "
+    "reliable fit without heating contrast (README, Limitations)",
+    ("windows_masked", 2): "14 of 18 openings masked (< 80 %)",
+    ("long_fit_time", None): "hourly fit 650-730 ms of CPU on CI > 250 ms budget",
+    ("long_winter", 3): "second-winter error 0.073 > first winter 0.068",
+}
 
 
 def seeds(row: str, only: tuple[int, ...] = SEEDS) -> list:
