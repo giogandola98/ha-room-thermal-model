@@ -37,6 +37,19 @@ before 0.6.0 are described on the
   for 3 days in a row; an ignored issue stays ignored until then. It shows the measured
   excess. In `auto` nothing needs doing; in another mode it suggests `auto`.
 - `sensor.<zone>_outdoor_used` attributes `offset_k`, `sun_excess_k` and `sun_exposed`.
+- **Solar gain term.** A sun index (clear-sky irradiance from the sun's height × a cloud
+  factor from the weather entity's `cloud_coverage`, × the facade share when the main
+  window direction is set) is offered to model selection as the term `solar` and kept
+  only when it lowers the cross-validated 3-hour forecast error by 3 %. When kept, the
+  pre-heat, coast and preheat start use the forecast's cloud coverage. A rejected term
+  is tried again once a day, so it costs almost nothing per refit. On a synthetic sunny
+  room the 6-hour daytime forecast error falls by ~85–90 %.
+- The main window direction (already asked in the surroundings step) is now used, and
+  is also an option.
+- The fine record and the hourly archive keep the weather entity's cloud coverage
+  (new columns, written only when there is a value). A new zone also takes it from the
+  recorder history of the weather entity; existing zones collect it from now on (no
+  re-import).
 
 ### Changed
 
@@ -75,6 +88,11 @@ before 0.6.0 are described on the
   steady state at full heat (`max_reachable_temperature`) lies just below it. With the
   house model on, `max_reachable_temperature` is the steady state of the coupled house
   under the scenario.
+- Zones whose `solar` term is not selected publish the same values as before; the fit
+  diagnostics list the term's gain under `selection`. Where it is selected, the
+  parameters (`c` most), heat-up minutes and coasts change by day.
+- A downgrade to 0.6.0b0 drops the cloud columns at its next save (it ignores them, and
+  the `solar` term) and fits as before.
 - `together` assumes the siblings heat at their share of heating over the last 14 days;
   when they did not heat at all (heating off, summer) that share is unknown and the
   heat-up is never shorter than with frozen neighbours. A sibling whose heating is

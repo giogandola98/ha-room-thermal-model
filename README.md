@@ -146,7 +146,8 @@ available.
 | Weather entity | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
 | Outdoor temperature source | `auto` (default for new zones), `sensor` (the sensor, the weather as fallback; zones set up before 0.6 keep it), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high by day (never too low), which makes the room look far better insulated than it is. `auto` is immune to it: with a weather entity it uses the weather plus the sensor's mean difference to it at night (last 7 days, sun below −3°), the forecast included; without one it caps the sensor's daytime readings at its shade line (from its sunrise to its sunset reading; before sunset along the mean slope of the last sunny days) + 1 K, but only once the sensor is found in the sun: on 3 of the last 14 days the excess over that line peaked near solar noon and was large already before noon for the sun's height. A shaded sensor's own afternoon warming does not count, so it is left alone. A repair says when the sensor is in the sun. The stored data holds the raw sensor and weather side by side, so a change keeps all data and only refits |
 | Neighbouring room sensors | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). The form lists the room sensors of your other zones. See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
-| Window sensors, main window direction | stored for the open-window detection and the sun gain (used from a later release) |
+| Window sensors | stored for the open-window detection (used from a later release) |
+| Main window direction | optional, one of eight compass points (also an option). The sun gain is then weighted by how much sun reaches that facade; without it the sun on a horizontal surface is used. See *Sun* under [How it works](#how-it-works) |
 | Arrival sensor | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward), offered when present); enables preheat start / preheat now |
 
 Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
@@ -156,7 +157,8 @@ sensor, preheat quantile (0.8), house scenario (`auto`, `together`, `alone`; see
 follows the emitter type: 360 min, 720 for floor heating), archive retention (730 days,
 90–730), data half-life (21 days), history window (30 days), update interval (5 min),
 hold after the arrival time (30 min), maximum sensor age (360 min), outdoor temperature
-source (also in reconfigure). Options the form does not show are kept. Lowering the
+source and main window direction (both also in reconfigure). Options the form does not
+show are kept. Lowering the
 archive retention deletes the older hours.
 
 **Heat signal of existing data.** At the upgrade the recorder history (10 days by
@@ -360,7 +362,7 @@ and by its exchanges with outdoors and with the rooms next to it:
 
 ```
 dq/dt = (u(t − d) − q) / τ_h                                emitter
-dT/dt = a·q − b_o·(T − T_out) − k_n·(T − T_nb) + c          room
+dT/dt = a·q − b_o·(T − T_out) − k_n·(T − T_nb) + c + s·I_sun          room
 ```
 
 | Symbol | Meaning |
@@ -371,9 +373,21 @@ dT/dt = a·q − b_o·(T − T_out) − k_n·(T − T_nb) + c          room
 | `b_o` (1/h) | heat loss to outdoors |
 | `k_n` (1/h) | exchange with the neighbouring rooms (`T_nb` = their mean; only with neighbour sensors) |
 | `c` (K/h) | constant gains (people, appliances, warm flats next door), limited to ±0.5 K/h |
+| `s` (K/h) | solar gain per unit of the sun index `I_sun` (optional, below) |
 
 An optional term for an output that grows as it gets colder (weather-compensated boiler,
 heat pump) is added only when it improves the forecasts (below).
+
+**Sun.** `I_sun` is the clear-sky irradiance from the sun's height at your home's
+location (Haurwitz, / 1000 W/m²) × `0.35 + 0.65·(1 − cloud)` when the weather entity
+reports `cloud_coverage` (otherwise clear sky) × the share of the sun that reaches the
+main window's facade when its direction is set. The fine record keeps the cloud
+coverage, so the index is always computed from the raw data and a new window direction
+applies to all of it. The term `s·I_sun` (`s ≥ 0`) is offered to the model selection
+like the other optional terms and kept only when it lowers the cross-validated forecast
+error by 3 %; when kept, predictions use the forecast's cloud coverage along the way.
+When rejected it is tried again once a day, and nothing else changes. It is not yet
+validated on real data (built in December).
 
 **Data.** Two tiers, both kept in the zone's store:
 
@@ -466,8 +480,12 @@ selection follows Bacher & Madsen (2011).
 - **Rest of the house.** Neighbouring rooms are held at their current temperature in
   predictions; they usually heat and cool with the zone, so long predictions while the
   whole house cools are somewhat optimistic.
-- **Sun and windows.** There is no solar term yet: strong solar gains are captured only on
-  average through `c`. Open windows are detected from the temperature drop only.
+- **Sun and windows.** The solar term uses a clear-sky model and the weather entity's
+  cloud coverage, not a measured irradiance: shading by buildings, trees or blinds is
+  not known, and a zone without `cloud_coverage` history learns on the clear-sky index
+  (it then also predicts with clear sky). The main window direction is a single facade;
+  a corner room with two is best left unset. Open windows are detected from the
+  temperature drop only.
 - The heating effort from `hvac_action` is on/off; a real valve-opening sensor gives more
   precise results.
 - Without an outdoor source, preheat estimates fall back to a seasonal profile and cannot
