@@ -121,3 +121,30 @@ def test_the_published_scenario_is_the_one_simulated():
     m.house = m.house._replace(enabled=False)
     assert m.preheat(now, *args, scenario="together").scenario == "frozen"
     assert math.isfinite(m.preheat(now, *args, scenario="alone").minutes_full_power)
+
+
+# ----- fix round 1, I1: a fit without a signal keeps the node -------------------------
+def test_a_fit_with_the_signal_unset_keeps_the_node_and_its_duty():
+    """After a restart the siblings load in any order: the first fit runs before the
+    house signal is set again. It refits the zone, but keeps the persisted node and its
+    duty (review 6.3 I1)."""
+    m = _trained(1)
+    node = m.house
+    assert node is not None and node.duty is not None and m._house_signal is None
+    later = syn.DEFAULT_START + timedelta(days=TRAIN_DAYS, hours=2)
+    m.fit(later)
+    assert m.house == node
+    assert m.sibling_duty(later.timestamp()) == node.duty
+
+
+def test_keep_house_false_drops_the_node_without_a_signal():
+    m = _trained(1)
+    m.fit(syn.DEFAULT_START + timedelta(days=TRAIN_DAYS, hours=2), keep_house=False)
+    assert m.house is None
+
+
+def test_a_fit_with_a_signal_refits_the_node():
+    m = _trained(1)
+    m.set_house_signal(np.empty((0, 2)))  # no heated sibling: refitted without heat
+    m.fit(syn.DEFAULT_START + timedelta(days=TRAIN_DAYS, hours=2))
+    assert m.house is not None and m.house.a_h == 0.0

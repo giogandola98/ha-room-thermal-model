@@ -148,7 +148,9 @@ NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this with
 # arrival_temperature band (spec §3.3/§3.7, Task 6.3): a p10–p90 band around the coast,
 # σ(h) = σ_3h·√(h/3 h) with σ_3h the rolling-origin 3-hour RMSE, a prior before it
 COAST_BAND_Z = 1.2816  # half-width of the central 80 % of a normal error
-COAST_SIGMA_3H_PRIOR = 0.2  # K (prototype coast RMSE 0.25–0.37 K at 12 h → ≈ 0.15 at 3 h)
+# K: a deliberately wide prior (√-scaled it gives ≈ 0.4 K at 12 h, the top of the
+# prototype's 12-h coast RMSE 0.25–0.37 K); calibrating the band is routed to Task 8.1
+COAST_SIGMA_3H_PRIOR = 0.2
 LOW_CONFIDENCE_MINUTES = 24 * 60.0  # predictions beyond 24 h are low_confidence
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
 WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit's ring
@@ -904,13 +906,17 @@ class ZoneModel(ThermalModel):
         data, the episode log and the maturity counters stay."""
         self._free_step = True
 
-    def fit(self, now: datetime) -> dict[str, Any]:
+    def fit(self, now: datetime, *, keep_house: bool = True) -> dict[str, Any]:
+        """Refit (CPU-bound). ``keep_house``: with the house signal unset (a restart, the
+        siblings not loaded yet) the published companion node and its duty stay as they
+        are, while the zone parameters refit (within ``limit_step``); False drops it, as
+        an unset signal means "unknown" (review 6.3 I1)."""
         try:
-            return self._fit(now)
+            return self._fit(now, keep_house)
         finally:
             self._fit_ring, self._fit_cols, self._fit_season = None, {}, None
 
-    def _fit(self, now: datetime) -> dict[str, Any]:
+    def _fit(self, now: datetime, keep_house: bool = True) -> dict[str, Any]:
         t_start = time.perf_counter()
         # consumed by this fit whatever it does (an early return included)
         free, self._free_step = getattr(self, "_free_step", False), False
@@ -996,7 +1002,11 @@ class ZoneModel(ThermalModel):
         days = 0.0 if self._params_fit_ts is None else (now_ts - self._params_fit_ts) / 86400.0
         if self._was_ready and not free:  # the 20 %/day rule applies once the zone is ready
             new = limit_step(new, old, days, better_by)
-        house, house_scores = self._fit_house(ring, cols, new, nb, prep)
+        if keep_house and self._house_signal is None and self.house is not None:
+            # no signal yet (a restart): keep the node fitted with one, and its duty
+            house, house_scores = self.house, {**self._house_scores, "kept": True}
+        else:
+            house, house_scores = self._fit_house(ring, cols, new, nb, prep)
         self._published = (new, self._fit_season, (house, house_scores))
         self._params_fit_ts = now_ts
         if new.reliable:
@@ -1095,38 +1105,32 @@ class ZoneModel(ThermalModel):
                     "valid_min": np.asarray(cols["valid_min"], dtype=float),
                 }
             )
-        per = int(round(60.0 / ring.step_minutes))
-        if ring.start_ts is not None and len(ring) >= per and 60.0 % ring.step_minutes == 0:
+        hgrid = self._ring_hour_grid(ring)
+        if hgrid is not None:
             prep = prep or prepare_ring(ring)
             ts = self._ring_ts(ring)
-            k0 = int((-ring.start_ts % 3600.0) // ring.step_s)  # first row of a full hour
-            hours = (len(ring) - k0) // per
-            if hours > 0:
-                sl = slice(k0, k0 + hours * per)
+            sl, hours, per = hgrid
 
-                def mean(x: np.ndarray) -> np.ndarray:
-                    x = np.asarray(x, dtype=float)[sl].reshape(hours, per)
-                    cnt = np.isfinite(x).sum(axis=1)
-                    with np.errstate(invalid="ignore"):
-                        return np.where(cnt > 0, np.nansum(x, axis=1) / np.maximum(cnt, 1), np.nan)
+            def mean(x: np.ndarray, g: tuple[slice, int, int] = hgrid) -> np.ndarray:
+                return self._ring_hour_means(x, g)
 
-                t_rows = np.where(prep.point_bad | prep.window, np.nan, prep.t)
-                bad = (prep.point_bad | prep.window)[sl].reshape(hours, per).any(axis=1)
-                o_s, o_w = mean(nan_array(ring.outdoor)), mean(nan_array(ring.weather))
-                valid = np.isfinite(nan_array(ring.indoor)[sl].reshape(hours, per)).sum(axis=1)
-                parts.append(
-                    {
-                        "ts": ts[sl][::per],
-                        "t": np.where(bad, np.nan, mean(t_rows)),
-                        "nb": mean(nan_array(ring.neighbor)),
-                        "out": np.where(np.isfinite(o_s), o_s, o_w),
-                        "q": mean(self._q(ring, lag)),
-                        "sun": mean(sun)
-                        if (sun := self._sun(ring)) is not None
-                        else np.full(hours, np.nan),
-                        "valid_min": valid * ring.step_minutes,
-                    }
-                )
+            t_rows = np.where(prep.point_bad | prep.window, np.nan, prep.t)
+            bad = (prep.point_bad | prep.window)[sl].reshape(hours, per).any(axis=1)
+            o_s, o_w = mean(nan_array(ring.outdoor)), mean(nan_array(ring.weather))
+            valid = np.isfinite(nan_array(ring.indoor)[sl].reshape(hours, per)).sum(axis=1)
+            parts.append(
+                {
+                    "ts": ts[sl][::per],
+                    "t": np.where(bad, np.nan, mean(t_rows)),
+                    "nb": mean(nan_array(ring.neighbor)),
+                    "out": np.where(np.isfinite(o_s), o_s, o_w),
+                    "q": mean(self._q(ring, lag)),
+                    "sun": mean(sun)
+                    if (sun := self._sun(ring)) is not None
+                    else np.full(hours, np.nan),
+                    "valid_min": valid * ring.step_minutes,
+                }
+            )
         if not parts:
             return None
         cat = {k: np.concatenate([d[k] for d in parts]) for k in parts[0]}
@@ -1159,6 +1163,30 @@ class ZoneModel(ThermalModel):
             w=w,
         )
 
+    @staticmethod
+    def _ring_hour_grid(ring: FineRing) -> tuple[slice, int, int] | None:
+        """``(rows, hours, rows per hour)`` of the ring's complete UTC hours; ``None``
+        when it has none (or its step does not divide an hour)."""
+        per = int(round(60.0 / ring.step_minutes))
+        if ring.start_ts is None or len(ring) < per or 60.0 % ring.step_minutes != 0:
+            return None
+        k0 = int((-ring.start_ts % 3600.0) // ring.step_s)  # first row of a full hour
+        hours = (len(ring) - k0) // per
+        if hours <= 0:
+            return None
+        return slice(k0, k0 + hours * per), hours, per
+
+    @staticmethod
+    def _ring_hour_means(x: Any, grid: tuple[slice, int, int]) -> np.ndarray:
+        """Hour means of the ring column ``x`` on ``grid`` (:meth:`_ring_hour_grid`):
+        the mean of the finite rows, NaN for an hour without one. Shared by the
+        companion data (:meth:`_house_data`) and :meth:`heat_hours`."""
+        sl, hours, per = grid
+        v = np.asarray(x, dtype=float)[sl].reshape(hours, per)
+        cnt = np.isfinite(v).sum(axis=1)
+        with np.errstate(invalid="ignore"):
+            return np.where(cnt > 0, np.nansum(v, axis=1) / np.maximum(cnt, 1), np.nan)
+
     def heat_hours(self) -> np.ndarray:
         """This zone's hourly emitter state, for the house signal of the zones that have it
         as a sibling (Task 6.3, :meth:`set_house_signal`): ``(n, 2)`` rows ``(UTC epoch s
@@ -1180,18 +1208,11 @@ class ZoneModel(ThermalModel):
                 q, _, _ = archive_q(cols, *lag, error=False)
             ts_parts.append(np.asarray(cols["ts"], dtype=float))
             q_parts.append(np.asarray(q, dtype=float))
-        per = int(round(60.0 / ring.step_minutes))
-        if ring.start_ts is not None and len(ring) >= per and 60.0 % ring.step_minutes == 0:
-            k0 = int((-ring.start_ts % 3600.0) // ring.step_s)  # first row of a full hour
-            hours = (len(ring) - k0) // per
-            if hours > 0:
-                sl = slice(k0, k0 + hours * per)
-                x = np.asarray(self._q(ring, lag), dtype=float)[sl].reshape(hours, per)
-                cnt = np.isfinite(x).sum(axis=1)
-                with np.errstate(invalid="ignore"):
-                    hq = np.where(cnt > 0, np.nansum(x, axis=1) / np.maximum(cnt, 1), np.nan)
-                ts_parts.append(self._ring_ts(ring)[sl][::per])
-                q_parts.append(hq)
+        grid = self._ring_hour_grid(ring)
+        if grid is not None:
+            sl, _, per = grid
+            ts_parts.append(self._ring_ts(ring)[sl][::per])
+            q_parts.append(self._ring_hour_means(self._q(ring, lag), grid))
         if not ts_parts:
             return np.empty((0, 2))
         out = np.column_stack([np.concatenate(ts_parts), np.concatenate(q_parts)])
