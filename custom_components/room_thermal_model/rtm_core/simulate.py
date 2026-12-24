@@ -66,6 +66,8 @@ class Inputs(NamedTuple):
     5-minute step, oldest first), still on their way (:func:`rtm_core.lag.transit_state`);
     then ``q0`` is the lag state before them. ``None`` (or a length other than the dead
     time in steps): the input in transit is taken as the steady input of state ``q0``.
+    ``duty_h``: the siblings' recent duty while heating (0..1); under ``together`` the
+    house signal is ``q_h = q·duty_h`` (:meth:`rtm_core.model.ZoneModel.sibling_duty`).
     """
 
     out: Callable[[float], float]
@@ -74,6 +76,7 @@ class Inputs(NamedTuple):
     q0: float
     floor_c: float | None
     u_transit: tuple[float, ...] | None = None
+    duty_h: float = 1.0
 
 
 def _rows(minutes: float) -> int:
@@ -253,7 +256,7 @@ def trajectory(
         return np.array([float(t0_c)])
     if _coupled_used(p, house, scenario):
         assert house is not None
-        q_h = q if scenario == "together" else np.zeros(n)
+        q_h = q * inp.duty_h if scenario == "together" else np.zeros(n)
         T = _coupled(p, house, t0_c, nb0, q, q_h, out, sun, inp.floor_c)
     else:
         nb = np.full(n, float(nb0))
