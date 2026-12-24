@@ -672,6 +672,39 @@ async def test_a_real_1_1_store_merges_the_recorder_history_exactly_once(
     assert no_history.call_count == 1
 
 
+async def test_the_upgrade_fits_once_after_the_history_merge(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    no_history: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 4 review M6 (Task 8.1): the first refresh of an upgraded zone does not fit
+    the stored data while the history merge is pending; the merge fits once its data is
+    in (before: two full fits in a row, seconds of model lock on a Pi)."""
+    from custom_components.room_thermal_model.rtm_core.model import ZoneModel
+
+    calls: list[float] = []
+    real = ZoneModel.fit
+
+    def fit(model: ZoneModel, now: Any, **kwargs: Any) -> Any:
+        calls.append(now.timestamp())
+        return real(model, now, **kwargs)
+
+    monkeypatch.setattr(ZoneModel, "fit", fit)
+    freezer.move_to(NOW)
+    set_states(hass)
+    entry = fixture_entry(hass, hass_storage, 1, 1)
+    assert await _setup(hass, entry)
+    assert entry.runtime_data.history_merged == 3
+    assert len(calls) == 1, calls
+    # afterwards the hourly fits run as before
+    freezer.tick(timedelta(hours=1, minutes=1))
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(calls) == 2
+
+
 def _fresh_v05_main(doc: dict[str, Any], days: int = 2) -> dict[str, Any]:
     """What v0.5 writes after re-bootstrapping a zone from a short recorder history: the
     fixture's model with only its grid's last ``days`` days."""

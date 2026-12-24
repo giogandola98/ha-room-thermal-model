@@ -30,14 +30,18 @@ def _ring(samples) -> FineRing:
 
 
 @cache
-def _windowed(seed: int) -> syn.SyntheticRun:
+def _windowed(seed: int, days: int = DAYS) -> syn.SyntheticRun:
     """The scenario row of spec §4.2: openings twice a week, unflagged, 1–3 K drops."""
-    return syn.generate(syn.radiator_room(seed=seed, windows_per_week=2.0), DAYS)
+    return syn.generate(syn.radiator_room(seed=seed, windows_per_week=2.0), days)
 
 
 @cache
-def _fitted(seed: int, windows: bool = True) -> ZoneModel:
-    run = _windowed(seed) if windows else syn.generate(syn.radiator_room(seed=seed), DAYS, False)
+def _fitted(seed: int, windows: bool = True, days: int = DAYS) -> ZoneModel:
+    run = (
+        _windowed(seed, days)
+        if windows
+        else syn.generate(syn.radiator_room(seed=seed), days, False)
+    )
     model = ZoneModel(ModelConfig())
     model.load_history(run.samples, replace=True)
     model.fit(run.samples[-1].ts)
