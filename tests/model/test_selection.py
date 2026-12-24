@@ -388,6 +388,32 @@ def test_a_solar_term_fitted_at_zero_is_not_scored():
     assert dict(p.selection)["solar"] == 0.0 and p.terms == ()
 
 
+def test_fixed_terms_start_the_selection_and_are_not_scored_alone():
+    # a term kept by the caller (solar between its daily checks) is part of the base:
+    # only the other candidates are tried on top of it, and the set without it is never
+    # scored
+    scored: list[tuple[str, ...]] = []
+    errors = {
+        ("solar",): 1.0,
+        ("solar", "cold_gain"): 0.9,
+        ("neighbor", "solar"): 0.99,
+        ("neighbor", "solar", "cold_gain"): 0.89,  # 1 % over the kept set: rejected
+    }
+
+    def score(p):
+        scored.append(p.terms)
+        return errors[tuple(t for t in TERMS if t in p.terms)]
+
+    p = select_terms(_params, score, fixed_terms=("solar",))
+    assert all("solar" in t for t in scored)
+    assert p.terms == ("solar", "cold_gain")
+    assert "solar" not in dict(p.selection)
+    # a fixed term whose fit is unusable (here s = 0) does not hold: full selection
+    scored.clear()
+    p = select_terms(lambda t: _params(t, s=0.0), lambda m: 1.0, fixed_terms=("solar",))
+    assert p.terms == () and dict(p.selection)["solar"] == 0.0
+
+
 def test_select_terms_forward_with_the_three_percent_rule():
     errors = {
         (): 1.00,

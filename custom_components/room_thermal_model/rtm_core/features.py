@@ -383,8 +383,10 @@ def prepare_ring(ring: FineRing) -> RingPrep:
 
 
 def nan_array(values: list[float | None] | np.ndarray) -> np.ndarray:
-    """Float array of a ring column, ``None`` → NaN (the one helper for that)."""
-    return np.array([np.nan if v is None else v for v in values], dtype=float)
+    """Float array of a ring column, ``None`` → NaN (the one helper for that): numpy's
+    float conversion maps ``None`` to NaN, with no Python pass per value (the fit calls
+    it on ring columns and on arrays already numeric, e.g. the solar proxy)."""
+    return np.array(values, dtype=float)
 
 
 def _as_float(col: list[float | None] | np.ndarray | None, n: int) -> np.ndarray:

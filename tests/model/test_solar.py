@@ -248,6 +248,35 @@ def _daytime_rmse(m: ZoneModel, ring: FineRing) -> float:
     return math.sqrt(sse / cnt)
 
 
+def _hourly_fit_seconds(site: bool) -> tuple[float, ZoneModel]:
+    """Median CPU time of three ordinary hourly refits after the first fit."""
+    run = _run(1, 1.5)
+    cut = run.start + timedelta(days=FIT_DAYS)
+    m = _model(run, site)
+    times = []
+    for h in range(3):
+        a, b = cut + timedelta(hours=h), cut + timedelta(hours=h + 1)
+        for s in run.samples:
+            if a <= s.ts < b:
+                m.add_sample(s)
+        m.roll_up()
+        t0 = time.process_time()
+        m.fit(b)
+        times.append(time.process_time() - t0)
+    return sorted(times)[1], m
+
+
+def test_an_hourly_refit_with_the_solar_term_selected_costs_about_the_same():
+    # fit budget (review I2): with the term selected, an hourly refit between the daily
+    # checks keeps it without re-scoring the set without it; measured offline on two
+    # years of archive: +7 ms (median, paired) for ~1.8 s. Generous bound against CI noise
+    with_sun, m = _hourly_fit_seconds(True)
+    without, _ = _hourly_fit_seconds(False)
+    assert "solar" in m.zone_params().terms
+    print(f"\nhourly refit: {with_sun * 1000:.0f} ms with solar, {without * 1000:.0f} without")
+    assert with_sun <= 1.3 * without + 0.03
+
+
 def test_the_proxy_follows_the_synthetic_solar_index():
     run = _run(1, 1.5)
     m = ZoneModel()
@@ -334,7 +363,7 @@ def test_a_rejected_solar_term_is_scored_again_only_a_day_later(monkeypatch):
     m.set_site(*syn.SUN_SITE)
     cut = run.start + timedelta(days=FIT_DAYS)
     m.load_history([s for s in run.samples if s.ts < cut], replace=True)
-    m._solar_check = (cut.timestamp() - 3600.0, -0.01)  # rejected an hour ago
+    m._solar_check = (cut.timestamp() - 3600.0, -0.01, m._solar_key)  # rejected 1 h ago
     tried: list[tuple[str, ...]] = []
     orig = est.open_loop_cv
 
@@ -351,4 +380,120 @@ def test_a_rejected_solar_term_is_scored_again_only_a_day_later(monkeypatch):
     m.fit(cut + timedelta(days=1, hours=1))  # a day later: tried again, and kept
     assert any("solar" in t for t in tried)
     assert "solar" in m.zone_params().terms
-    assert m._solar_check is None
+    assert (
+        m._solar_check is not None
+        and m._solar_check[0] == (cut + timedelta(days=1, hours=1)).timestamp()
+    )
+
+
+def _spy(monkeypatch):
+    import rtm_core.estimate as est
+
+    tried: list[tuple[str, ...]] = []
+    orig = est.open_loop_cv
+
+    def spy(windows, terms, **kw):
+        tried.append(tuple(terms))
+        return orig(windows, terms, **kw)
+
+    monkeypatch.setattr(est, "open_loop_cv", spy)
+    return tried
+
+
+def test_a_kept_solar_term_is_not_rescored_within_a_day(monkeypatch):
+    # fit budget (review I2): a zone with solar selected scores the set without it once a
+    # day, not at every hourly refit
+    run = _run(1, 1.5)
+    cut = run.start + timedelta(days=FIT_DAYS)
+    m = _model(run, True)
+    assert "solar" in m.zone_params().terms
+    gain = m.last_fit_summary()["selection"]["solar"]
+    assert gain is not None and gain > 0.03
+    tried = _spy(monkeypatch)
+    m.fit(cut + timedelta(hours=1))
+    assert tried and all("solar" in t for t in tried)
+    assert "solar" in m.zone_params().terms
+    assert m.last_fit_summary()["selection"]["solar"] == gain
+    tried.clear()
+    m.fit(cut + timedelta(days=1, hours=2))
+    assert any("solar" not in t for t in tried)  # the daily check: full selection
+
+
+def test_the_solar_check_survives_a_restart_for_the_same_site_and_window():
+    run = _run(1, 1.5)
+    m = _model(run, True, "s")
+    check = m._solar_check
+    assert check is not None
+    d = m.to_dict()
+    back = ZoneModel.from_dict(d, ModelConfig(window_direction="s"))
+    back.set_site(*syn.SUN_SITE)
+    assert back._solar_check == check and back._solar_fresh(check[0] + 3600.0)
+    other = ZoneModel.from_dict(d, ModelConfig(window_direction="e"))
+    other.set_site(*syn.SUN_SITE)
+    assert not other._solar_fresh(check[0] + 3600.0)  # another facade: checked again
+    back.set_site(10.0, 20.0)  # the site moved after the restore: checked again
+    assert not back._solar_fresh(check[0] + 3600.0)
+    # a document without the key (older core) loads with no check
+    d.pop("solar_check")
+    assert ZoneModel.from_dict(d, ModelConfig())._solar_check is None
+
+
+# -- fix round 1: minors -------------------------------------------------------------------
+def test_forecast_cloud_needs_a_fit_mostly_on_cloud_data():
+    # review M1: right after the upgrade the archive is mostly clear-sky (no cloud column):
+    # s was fitted on the clear-sky proxy, so the prediction stays clear sky until most of
+    # the weighted archive carries cloud
+    run = _run(1, 1.5)
+    m = _model(run, True)
+    p = m.zone_params()
+    now = run.start + timedelta(days=FIT_DAYS, hours=8)
+    fc = [ForecastPoint(now + timedelta(hours=h), 5.0, cloud_pct=100.0) for h in range(13)]
+    assert m._fit_cloud_share() > 0.9
+    m_ts = np.arange(0, 600, 30.0)
+    cloudy = m._sun_fn(p, now.timestamp(), fc)(m_ts)
+    rows = m.archive.rows()
+    m.archive = HourlyArchive()
+    m.archive.extend(r._replace(cloud=None) for r in rows[: len(rows) * 2 // 3])
+    m.archive.extend(rows[len(rows) * 2 // 3 :])
+    assert m._fit_cloud_share() < 0.5
+    clear = m._sun_fn(p, now.timestamp(), fc)(m_ts)
+    assert clear.max() > 0 and (clear >= cloudy).all() and (clear > cloudy).any()
+
+
+def test_the_cloud_now_is_at_most_the_outdoor_gap_old_relative_to_now():
+    # review M2: the age is measured against now, for the pending samples and the ring
+    run = _run(1, 1.5)
+    m = _model(run, True)
+    end = m.ring.end_ts
+    assert m._cloud_now(end) is not None
+    gap = m.config.outdoor_max_gap_minutes * 60.0
+    assert m._cloud_now(end + gap + 600.0) is None
+
+
+def test_the_fit_ring_sun_memo_survives_another_ring():
+    # review M6: evaluating another ring does not evict the fit ring's sun positions
+    run = _run(1, 1.5)
+    m = _model(run, True)
+    before = dict(m._elev_memo)
+    m._sun(_test_ring(run))
+    assert "sun" in m._elev_memo and m._elev_memo["sun"][0] is before["sun"][0]
+
+
+def test_a_document_without_the_new_keys_loads_and_unknown_keys_are_ignored():
+    # review M4: the additive store (an older core writes no cloud / solar check; a newer
+    # one may write keys this core does not know)
+    run = _run(1, 1.5)
+    m = _model(run, True)
+    d = m.to_dict()
+    old = {**d, "ring": {k: v for k, v in d["ring"].items() if k != "cloud_e1"}}
+    old["archive"] = {k: v for k, v in d["archive"].items() if k != "cloud"}
+    old["pending"] = [row[:8] for row in d["pending"]]
+    old.pop("solar_check")
+    back = ZoneModel.from_dict(old, ModelConfig())
+    assert all(v is None for v in back.ring.cloud) and back._solar_check is None
+    assert all(r.cloud is None for r in back.archive.rows())
+    again = back.to_dict()
+    assert "cloud_e1" not in again["ring"] and "cloud" not in again["archive"]
+    newer = {**d, "future_key": 1, "ring": {**d["ring"], "future_col": [1]}}
+    newer["archive"] = {**d["archive"], "future_col": [1]}
+    assert ZoneModel.from_dict(newer, ModelConfig()).ring.cloud == m.ring.cloud

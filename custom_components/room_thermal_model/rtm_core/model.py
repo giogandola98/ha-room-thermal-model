@@ -127,6 +127,9 @@ REFIT_SECONDS = 3600.0
 # a rejected solar term (spec §3.5) is tried again by the first fit a day after: its
 # held-out score is the costly part of selection, and a day adds one day of sun
 SOLAR_RECHECK_S = 86400.0
+# the forecast cloud attenuates the predicted sun only when at least this share of the
+# fit's weighted data carried cloud (else s was fitted mostly on the clear-sky proxy)
+CLOUD_FIT_SHARE = 0.5
 HOUSE_KEEP_MAX_S = 7 * 86400.0  # a node kept without a house signal expires after this
 PLATEAU_ROWS = 6  # 30 min: a room that holds its temperature while it reports heat ...
 PLATEAU_SLOPE_K_H = 0.3  # ... (|dT/dt| below this) receives only the heat it loses ...
@@ -342,10 +345,13 @@ class ZoneModel(ThermalModel):
             None if latitude is None or longitude is None else (float(latitude), float(longitude))
         )
         if site != self._site:
+            if self._site is not None:
+                # the site moved: the solar check was made for another sun (a restored
+                # model starts without a site and keeps its check: see _solar_fresh)
+                self._solar_check = None
             self._site = site
             self._elev_memo, self._arch_out_memo = {}, None
             self._az_memo, self._arch_sun_memo = {}, None
-            self._solar_check = None
 
     # -- state ----------------------------------------------------------------------------
     @property
@@ -435,9 +441,10 @@ class ZoneModel(ThermalModel):
         )
         self._last_good: ZoneParams | None = None
         self._params_fit_ts: float | None = None
-        # the last fit that tried "solar" and rejected it: (epoch s, its gain); not
-        # persisted (a restart tries it again)
-        self._solar_check: tuple[float, float | None] | None = None
+        # the last fit that scored "solar" (full selection): (epoch s, its gain, the
+        # window direction it was scored with); persisted, so a restart does not re-run
+        # the costly check
+        self._solar_check: tuple[float, float | None, str | None] | None = None
         self._history: list[tuple[float, ZoneParams]] = []
         self._last_fit_ts: float | None = None
         self._data_end_at_fit: float | None = None
@@ -818,7 +825,9 @@ class ZoneModel(ThermalModel):
             full = self._sun(fit)
             return None if full is None else full[: len(ring)]
         ts = self._ring_ts(ring) + 0.5 * ring.step_s
-        sun = self._solar(ts, nan_array(ring.cloud_col()), "sun")
+        # another ring (diagnostics, a held-out ring) has its own slot: the fit ring's
+        # positions stay memoised for the next refit
+        sun = self._solar(ts, nan_array(ring.cloud_col()), "sun" if ring is fit else "sun_other")
         if ring is fit and sun is not None:
             self._fit_cols["sun"] = sun
         return sun
@@ -1101,11 +1110,28 @@ class ZoneModel(ThermalModel):
             return 0.0
         return 1.0 - math.sqrt(s_new / n_new) / math.sqrt(s_old / n_old)
 
+    @property
+    def _solar_key(self) -> str | None:
+        """What a solar check depends on besides the site: the window direction."""
+        return self.window_direction
+
+    def _solar_fresh(self, now_ts: float) -> bool:
+        """A solar check under a day old for this window direction (the site is not
+        persisted: a restored check is taken as made for the site set after the restore;
+        a later site change drops it)."""
+        c = self._solar_check
+        return (
+            c is not None
+            and self._site is not None
+            and c[2] == self._solar_key
+            and 0.0 <= now_ts - c[0] < SOLAR_RECHECK_S
+        )
+
     def _selection_summary(self, p: ZoneParams, skip: Sequence[str]) -> dict[str, Any]:
-        """Each tried term's relative gain (``None``: not usable); a ``"solar"`` skipped
-        by the daily re-check shows the gain of the fit that rejected it."""
+        """Each tried term's relative gain (``None``: not usable); a ``"solar"`` not scored
+        between its daily checks shows the gain of the last check."""
         sel = {t: (None if not math.isfinite(g) else round(g, 4)) for t, g in p.selection}
-        if "solar" in skip and self._solar_check is not None:
+        if "solar" in skip and "solar" not in sel and self._solar_check is not None:
             g = self._solar_check[1]
             sel["solar"] = None if g is None or not math.isfinite(g) else round(g, 4)
         return {t: sel[t] for t in TERMS if t in sel}
@@ -1178,15 +1204,15 @@ class ZoneModel(ThermalModel):
             }
             return dict(self._summary)
         tau, d = lag
-        check = self._solar_check
-        skip = (
-            ("solar",)
-            if sun is not None
-            and check is not None
-            and 0.0 <= now_ts - check[0] < SOLAR_RECHECK_S
-            and (old is None or "solar" not in old.terms)
-            else ()
-        )
+        # "solar" is decided once a day (fit budget): between two checks a rejected term
+        # is not tried and a selected one is kept without re-scoring the set without it
+        skip: tuple[str, ...] = ()
+        fixed: tuple[str, ...] = ()
+        if sun is not None and self._solar_fresh(now_ts):
+            if old is not None and "solar" in old.terms:
+                fixed = ("solar",)
+            else:
+                skip = ("solar",)
         new = select_model(
             windows(tau, d),
             ring,
@@ -1201,10 +1227,11 @@ class ZoneModel(ThermalModel):
             old=self._last_good,
             incumbent_terms=None if old is None else old.terms,
             skip_terms=skip,
+            fixed_terms=fixed,
         )
-        if sun is not None and not skip:
-            gain = dict(new.selection).get("solar")
-            self._solar_check = None if "solar" in new.terms else (now_ts, gain)
+        if sun is not None and "solar" in dict(new.selection):
+            # scored this time (a full check, or a fixed solar that no longer held)
+            self._solar_check = (now_ts, dict(new.selection)["solar"], self._solar_key)
         tc, amp, sdays = self._fit_season
         if tc is not None and new.b_o > 0 and abs(new.c) < C_MAX - 1e-9:
             # the profile's level only trades with c (b·ΔT_c): the same model with c = 0;
@@ -1265,7 +1292,7 @@ class ZoneModel(ThermalModel):
             "lag": {"tau_h_min": tau, "d_min": d},
             "terms": list(new.terms),
             "dropped_inputs": list(new.dropped_inputs),
-            "selection": self._selection_summary(new, skip),
+            "selection": self._selection_summary(new, (*skip, *fixed)),
             "params": {
                 k: round(float(getattr(new, k)), 5) for k in ("a", "b_o", "k_n", "c", "s", "a1")
             },
@@ -1557,7 +1584,9 @@ class ZoneModel(ThermalModel):
         sun = self._sun(ring)
         if sun is None or k >= len(sun):
             return None
-        fwd = np.nan_to_num(np.asarray(sun[k:], dtype=float))
+        # a view, no copy: the index is always finite (an unknown cloud reads as clear
+        # sky) and the rolling evaluation simulates from every start of the ring
+        fwd = sun[k:]
         step = ring.step_minutes
 
         def fn(m: Any) -> Any:
@@ -1566,21 +1595,35 @@ class ZoneModel(ThermalModel):
 
         return fn
 
-    def _cloud_now(self) -> float | None:
-        """The newest cloud coverage (pending samples, else the ring), at most the
-        outdoor gap old; ``None`` when unknown."""
-        latest = self._last_sample_ts
-        max_age = self.config.outdoor_max_gap_minutes * 60.0
+    def _cloud_now(self, now_ts: float) -> float | None:
+        """The newest cloud coverage (pending samples, else the ring) at most the outdoor
+        gap older than ``now_ts``; ``None`` when unknown."""
+        oldest = now_ts - self.config.outdoor_max_gap_minutes * 60.0
         for t, s in reversed(self._pending):
-            if s.cloud_pct is not None:
-                if latest is None or latest - t <= max_age:
-                    return float(s.cloud_pct)
+            if t < oldest:
                 break
-        n = int(max_age / self._step_s)
-        for v in reversed(self._ring.cloud_col()[-n:]):
-            if v is not None:
-                return float(v)
+            if s.cloud_pct is not None:
+                return float(s.cloud_pct)
+        ring = self._ring
+        cloud = ring.cloud_col()
+        for k in range(len(cloud) - 1, -1, -1):
+            if ring.ts(k) < oldest:
+                break
+            if cloud[k] is not None:
+                return float(cloud[k])
         return None
+
+    def _fit_cloud_share(self) -> float:
+        """Share of the fit's data carrying a cloud value: the archive hours weighted as
+        in the fit (:func:`archive_weights`), else the ring's rows."""
+        cols = self.archive.columns()
+        ts = cols.get("ts")
+        if ts is None or not len(ts):
+            cloud = self._ring.cloud_col()
+            return sum(v is not None for v in cloud) / len(cloud) if cloud else 0.0
+        w = archive_weights(ts, cols["valid_min"])
+        total = float(w.sum())
+        return float((w * np.isfinite(cols["cloud"])).sum()) / total if total > 0 else 0.0
 
     def _sun_fn(
         self, p: ZoneParams, now_ts: float, forecast: Sequence[ForecastPoint]
@@ -1588,17 +1631,18 @@ class ZoneModel(ThermalModel):
         """The solar proxy along the horizon (spec §3.3): the sun's position from now ×
         the cloud factor of the forecast ``cloud_coverage`` (linear between the points,
         the newest observed cloud anchoring now, held outside) × the facade projection.
-        Clear sky when no cloud is known, or when the zone's data carry none (the gain
-        was then fitted on the clear-sky proxy). ``None`` when ``p`` has no solar term
-        or there is no site."""
+        Clear sky when no cloud is known, or while most of the fit's (weighted) data
+        carry none (:data:`CLOUD_FIT_SHARE`; the gain was then fitted mostly on the
+        clear-sky proxy, e.g. the archive before the cloud column existed). ``None`` when
+        ``p`` has no solar term or there is no site."""
         if room_terms(p)[1] <= 0 or self._site is None:
             return None
         pts: list[tuple[float, float]] = []
-        if any(v is not None for v in self._ring.cloud_col()):
+        if self._fit_cloud_share() >= CLOUD_FIT_SHARE:
             pts = sorted(
                 (ts_of(f.ts), float(f.cloud_pct)) for f in forecast if f.cloud_pct is not None
             )
-            now_cloud = self._cloud_now()
+            now_cloud = self._cloud_now(now_ts)
             if now_cloud is not None:
                 pts = [(now_ts, now_cloud)] + [(t, v) for t, v in pts if t > now_ts]
         xs = np.array([t for t, _ in pts], dtype=float)
@@ -2439,6 +2483,7 @@ class ZoneModel(ThermalModel):
             "was_ready": self._was_ready,
             "episodes": self.log.to_list(),
             "summary": self._summary,
+            "solar_check": None if self._solar_check is None else list(self._solar_check),
         }
 
     @classmethod
@@ -2525,11 +2570,25 @@ class ZoneModel(ThermalModel):
         model._was_ready = bool(data.get("was_ready", False))
         model._summary = data.get("summary") or {}
         model.house = _house_from_dict(data.get("house"))
+        model._solar_check = _solar_check_from(data.get("solar_check"))
         model._calibration = Calibration.from_log(
             model.log, model._last_fit_ts or model._last_sample_ts or 0.0
         )
         model._trim()
         return model
+
+
+def _solar_check_from(raw: Any) -> tuple[float, float | None, str | None] | None:
+    """The persisted solar check (absent in older documents, or unreadable: None)."""
+    try:
+        ts, gain, key = raw
+        return (
+            float(ts),
+            None if gain is None else float(gain),
+            None if key is None else str(key),
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 __all__ = ["ZoneModel", "effective_scenario", "estimate_quantum", "lag_candidates"]
