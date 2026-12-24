@@ -22,8 +22,16 @@ before 0.6.0 are described on the
 
 - The `scenario` attribute of `sensor.<zone>_preheat_minutes` is the scenario actually
   simulated: `together` or `alone` once the house model is validated, `frozen`
-  otherwise (it was always `frozen` before). Without a validated house model every
-  value is unchanged.
+  otherwise (it was always `frozen` before). Without a validated house model the
+  heat-up minutes, leads and coasts are those of 0.6.0b0, with one exception: a target
+  the simulation reaches within 48 h is no longer reported `unreachable` because the
+  steady state at full heat (`max_reachable_temperature`) lies just below it. With the
+  house model on, `max_reachable_temperature` is the steady state of the coupled house
+  under the scenario.
+- `together` assumes the siblings heat at their share of heating over the last 14 days;
+  when they did not heat at all (heating off, summer) that share is unknown and the
+  heat-up is never shorter than with frozen neighbours. A sibling whose heating is
+  switched off does not count for `auto`.
 
 ## 0.6.0b0 (beta)
 

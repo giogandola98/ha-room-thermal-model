@@ -245,14 +245,24 @@ The option *house scenario* says what the siblings do during a preheat:
 `sensor.<zone>_preheat_minutes` reports in `scenario` the scenario actually simulated.
 It is `frozen` (neighbours held at their current temperature, as in earlier releases)
 while the zone has no such model or the heat-up is longer than the hours it was
-validated for, so its value changes once the model is learnt. With `frozen` every
-value is the same as without siblings.
+validated for, so its value changes once the model is learnt. With `frozen` the
+heat-up minutes, leads and coasts are the same as without siblings. Compared with
+0.6.0b0, a target the simulation reaches within 48 h is no longer `unreachable` only
+because the steady state at full heat lies just below it, and with the house model on
+`max_reachable_temperature` is the steady state of the whole house under the scenario.
+`together` uses the siblings' share of heating over the last 14 days; when they did not
+heat at all it is unknown and the heat-up is never shorter than with frozen
+neighbours. A sibling whose heating is switched off (HVAC mode off) does not count for
+`auto`. The lead of preheat start uses the same scenario and corrections as the preheat
+minutes.
 
 Zones start in any order. After a restart a zone keeps its learnt house model (and the
 siblings' share of heating stored with it) until its siblings are loaded again: a fit
-that runs before them refits the zone but not the house model. When a sibling loads,
+that runs before them refits the zone but not the house model. A house model kept like
+this for more than 7 days without its siblings is dropped (frozen neighbours), and so
+is one whose zone loses its neighbour coupling. When a sibling loads,
 `auto` follows at once and the zones next to it refit with its signal about 30 s later
-(once, however many zones load together). A heated sibling that stays unloaded for more
+(once, however many zones load together, and only when the signal changed). A heated sibling that stays unloaded for more
 than an hour adds the reason `sibling_unavailable` to `sensor.<zone>_model_status`.
 A neighbouring sensor that belongs to no Heatcast zone counts as a room that does not
 heat with this zone (its share of heating is 0); the house model is still used only
