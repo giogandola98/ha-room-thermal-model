@@ -4,7 +4,7 @@ All notable changes to Heatcast (formerly Room Thermal Model) are listed here. R
 before 0.6.0 are described on the
 [GitHub releases page](https://github.com/giogandola98/ha-heatcast/releases).
 
-## Unreleased
+## 1.0.0
 
 ### Added
 
@@ -88,6 +88,14 @@ before 0.6.0 are described on the
   size. Both versions are trained only on the data before each scored heat-up.
 
 ### Changed
+
+- **The integration domain is now `heatcast`** (was `room_thermal_model`). At the first
+  start every zone of the old integration is imported: same title, inputs, options,
+  entity ids, device and learnt data (main store, hourly archive, 0.5 backup); the old
+  entries and their store files are removed. An interrupted import resumes at the next
+  start. Services are now `heatcast.*`. See [docs/UPGRADE.md](docs/UPGRADE.md).
+- The model description moved from the README to [docs/MODEL.md](docs/MODEL.md); the
+  README has a table of supported setups and a FAQ.
 
 - `binary_sensor.<zone>_window_suspected` (diagnostic) is now the live state: on while a
   window is open now (a window sensor, or an opening detected on the newest rows), the
@@ -197,7 +205,7 @@ what is migrated and how to go back.
   recorder's hourly statistics of the room, outdoor, neighbour and effort sensors fill
   the archive for up to 730 days. An imported hour never replaces one Heatcast observed
   itself.
-- New service `room_thermal_model.backfill_statistics` (optional `days`, 1–730) to run the
+- New service `heatcast.backfill_statistics` (optional `days`, 1–730) to run the
   import again, e.g. after changing the outdoor or neighbour sensors. `retrain` now also
   runs it.
 - **Emitter lag**: the radiator's warm-up and afterglow (time constant and dead time) are
