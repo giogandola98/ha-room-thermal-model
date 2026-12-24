@@ -172,7 +172,8 @@ class PreheatStartSensor(RTMSensor):
 
 
 class ArrivalTemperatureSensor(RTMSensor):
-    """Room temperature at the arrival without preheating (not below a setback setpoint)."""
+    """Room temperature at the arrival without preheating (not below a setback setpoint),
+    with its band and the temperature the planned pre-heat gives."""
 
     _key_name = KEY_ARRIVAL_TEMPERATURE
     _attr_device_class = SensorDeviceClass.TEMPERATURE
@@ -196,6 +197,13 @@ class ArrivalTemperatureSensor(RTMSensor):
             "arrival": zone.arrival.isoformat() if zone.arrival else None,
             "floor_c": _round(zone.floor_c),
             "target_c": _round(zone.target_c),
+            # Task 6.3 (spec §3.3/§3.7): the p10–p90 band (widening with the time to the
+            # arrival), the temperature with the planned pre-heat, and an arrival more
+            # than 24 h ahead (the part of the prediction with the least evidence)
+            "low_c": _round(zone.coast_low_c),
+            "high_c": _round(zone.coast_high_c),
+            "with_preheat_c": _round(zone.with_preheat_c),
+            "low_confidence": zone.low_confidence,
         }
 
 

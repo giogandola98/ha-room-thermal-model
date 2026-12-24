@@ -117,7 +117,7 @@
           "lead_quantile": "Wie vorsichtig der Vorheizbeginn ist: verwendet die Aufheizzeit, die reale Aufheizvorgänge der Zone so oft eingehalten haben (0,8 = etwa 4 von 5 Mal rechtzeitig; 0,5 = zentrale Schätzung).",
           "target_entity": "Im Modus Sensor-Ziel: numerischer Sensor oder input_number (°C), dessen Wert das Vorheizziel ist, z. B. ein Template mit der Zeitplan-Temperatur zur erwarteten Ankunft. Solange er nicht verfügbar ist, gilt das feste Ziel.",
           "max_preheat_minutes": "Längster Vorlauf von Vorheizstart / jetzt vorheizen, in Minuten. Auf dem Standard belassen (360, 720 bei Fußbodenheizung) folgt er der Art des Heizkörpers, wenn diese sich ändert; jeder andere Wert bleibt. Eine Zone, die mehr braucht, zeigt trotzdem ihre Vorheizminuten (Attribut capped) und startet so lange vor der Ankunft, mit dem Grund beyond_horizon.",
-          "house_scenario": "Für eine Zone, deren Nachbarn ihren Ankunftssensor teilen: gemeinsam = sie heizen mit vor, allein = nur diese Zone heizt, automatisch = gemeinsam, wenn ein Nachbar den Ankunftssensor teilt.",
+          "house_scenario": "Für eine Zone, deren Nachbarzonen ihren Ankunftssensor teilen: gemeinsam = sie heizen mit vor, allein = nur diese Zone heizt, automatisch = gemeinsam, wenn eine beheizte Nachbarzone den Ankunftssensor teilt, sonst allein. Gilt erst, wenn das Modell des restlichen Hauses auf den bisherigen Daten dieser Zone besser ist als Nachbarn, die auf ihrer aktuellen Temperatur gehalten werden; bis dahin ist das Attribut scenario der Vorheizminuten frozen.",
           "archive_days": "Tage stündlicher Historie, die behalten werden (90-730). Ein kleinerer Wert löscht die älteren Stunden bei der nächsten stündlichen Aktualisierung; ein späteres Erhöhen holt sie nicht zurück („Statistiken nachladen“ importiert, was der Recorder noch hat).",
           "outdoor_mode": "Wie Außensensor und Wetter-Entität kombiniert werden. 'Niedrigerer Wert' wählen, wenn der Sensor direkte Sonne bekommt (nachmittags zu hoch), 'Wetter', wenn er unzuverlässig ist. Nach einer Änderung behalten Daten, die älter als der Recorder-Verlauf sind, ihren Außenwert nur nachts, wenn die Quellen übereinstimmen."
         }
@@ -181,7 +181,17 @@
     },
     "sensor": {
       "preheat_minutes": {
-        "name": "Vorheizminuten"
+        "name": "Vorheizminuten",
+        "state_attributes": {
+          "scenario": {
+            "name": "Szenario",
+            "state": {
+              "together": "Gemeinsam mit den Nachbarn",
+              "alone": "Diese Zone allein",
+              "frozen": "Nachbarn auf aktueller Temperatur gehalten"
+            }
+          }
+        }
       },
       "preheat_start": {
         "name": "Vorheizbeginn"
@@ -202,7 +212,21 @@
         "name": "Totzeit"
       },
       "arrival_temperature": {
-        "name": "Temperatur bei Ankunft"
+        "name": "Temperatur bei Ankunft",
+        "state_attributes": {
+          "low_c": {
+            "name": "Untere Grenze (p10)"
+          },
+          "high_c": {
+            "name": "Obere Grenze (p90)"
+          },
+          "with_preheat_c": {
+            "name": "Mit dem geplanten Vorheizen"
+          },
+          "low_confidence": {
+            "name": "Geringe Zuverlässigkeit (mehr als 24 h)"
+          }
+        }
       },
       "hold_cost": {
         "name": "Haltekosten"

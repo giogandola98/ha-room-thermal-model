@@ -117,7 +117,7 @@
           "lead_quantile": "Prudence du début de préchauffage : utilise la durée de montée respectée aussi souvent par les montées réelles de la zone (0,8 = prêt à temps environ 4 fois sur 5 ; 0,5 = estimation centrale).",
           "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible.",
           "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes. Laissée à la valeur par défaut (360, 720 pour un plancher chauffant), elle suit le type d'émetteur s'il change ; toute autre valeur est conservée. Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon.",
-          "house_scenario": "Pour une zone dont les voisines partagent son capteur d'arrivée : ensemble = elles préchauffent avec elle, seule = seule cette zone chauffe, automatique = ensemble quand une voisine partage le capteur d'arrivée.",
+          "house_scenario": "Pour une zone dont les zones voisines partagent son capteur d'arrivée : ensemble = elles préchauffent avec elle, seule = seule cette zone chauffe, automatique = ensemble quand une zone voisine chauffée partage le capteur d'arrivée, sinon seule. Ne s'applique que lorsque le modèle du reste de la maison fait mieux, sur les données passées de cette zone, que les voisines maintenues à leur température actuelle ; d'ici là l'attribut scenario des minutes de préchauffage vaut frozen.",
           "archive_days": "Jours d'historique horaire conservés (90-730). La réduire supprime les heures plus anciennes à la prochaine mise à jour horaire ; l'augmenter ensuite ne les restaure pas (lancez « Rattraper les statistiques » pour réimporter ce que l'enregistreur possède encore).",
           "outdoor_mode": "Comment combiner le capteur extérieur et l'entité météo. Choisissez « le plus bas des deux » si le capteur est au soleil (il lit trop haut l'après-midi) et « météo » s'il n'est pas fiable. Après un changement, les données plus anciennes que l'historique de l'enregistreur ne gardent leur valeur extérieure que la nuit, quand les sources concordent."
         }
@@ -181,7 +181,17 @@
     },
     "sensor": {
       "preheat_minutes": {
-        "name": "Minutes de préchauffage"
+        "name": "Minutes de préchauffage",
+        "state_attributes": {
+          "scenario": {
+            "name": "Scénario",
+            "state": {
+              "together": "Avec les pièces voisines",
+              "alone": "Cette zone seule",
+              "frozen": "Voisines maintenues à leur température actuelle"
+            }
+          }
+        }
       },
       "preheat_start": {
         "name": "Début du préchauffage"
@@ -202,7 +212,21 @@
         "name": "Temps mort"
       },
       "arrival_temperature": {
-        "name": "Température à l'arrivée"
+        "name": "Température à l'arrivée",
+        "state_attributes": {
+          "low_c": {
+            "name": "Borne basse (p10)"
+          },
+          "high_c": {
+            "name": "Borne haute (p90)"
+          },
+          "with_preheat_c": {
+            "name": "Avec le préchauffage prévu"
+          },
+          "low_confidence": {
+            "name": "Faible confiance (plus de 24 h)"
+          }
+        }
       },
       "hold_cost": {
         "name": "Coût de maintien"

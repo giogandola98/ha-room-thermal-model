@@ -117,7 +117,7 @@
           "lead_quantile": "How cautious the preheat start is: the start uses the heat-up time that real heat-ups of this zone met this often (0.8 = ready in time about 4 times out of 5; 0.5 = central estimate).",
           "target_entity": "With the sensor target mode: numeric sensor or input_number (°C) whose value is the preheat target, e.g. a template giving the schedule's temperature at the expected arrival. Falls back to the fixed target while it is unavailable.",
           "max_preheat_minutes": "The longest lead of preheat start / preheat now, in minutes. Left at the default (360, 720 for floor heating) it follows the emitter type if that changes; any other value is kept. A zone that needs more still shows its preheat minutes (attribute capped) and starts this long before the arrival, with reason beyond_horizon.",
-          "house_scenario": "For a zone whose neighbours share its arrival sensor: together = they pre-heat with it, alone = only this zone heats, auto = together when a neighbour shares the arrival sensor.",
+          "house_scenario": "For a zone whose neighbouring zones share its arrival sensor: together = they pre-heat with it, alone = only this zone heats, auto = together when a heated neighbouring zone shares the arrival sensor, else alone. It applies only once the model of the rest of the house beats holding the neighbours at their current temperature on this zone's past data; until then the preheat minutes attribute scenario is frozen.",
           "archive_days": "Days of hourly history kept (90-730). Lowering it deletes the older hours at the next hourly update; raising it again does not bring them back (run \"Back-fill statistics\" to re-import what the recorder still has).",
           "outdoor_mode": "How the outdoor sensor and the weather entity are combined. Use 'lower of the two' when the sensor gets direct sun (it reads too high in the afternoon) and 'weather' when it is unreliable. After a change, data older than the recorder history keeps its outdoor value only at night, when the sources agree."
         }
@@ -181,7 +181,17 @@
     },
     "sensor": {
       "preheat_minutes": {
-        "name": "Preheat minutes"
+        "name": "Preheat minutes",
+        "state_attributes": {
+          "scenario": {
+            "name": "Scenario",
+            "state": {
+              "together": "Together with the neighbours",
+              "alone": "This zone alone",
+              "frozen": "Neighbours held at their current temperature"
+            }
+          }
+        }
       },
       "preheat_start": {
         "name": "Preheat start"
@@ -202,7 +212,21 @@
         "name": "Dead time"
       },
       "arrival_temperature": {
-        "name": "Temperature at arrival"
+        "name": "Temperature at arrival",
+        "state_attributes": {
+          "low_c": {
+            "name": "Low end (p10)"
+          },
+          "high_c": {
+            "name": "High end (p90)"
+          },
+          "with_preheat_c": {
+            "name": "With the planned preheat"
+          },
+          "low_confidence": {
+            "name": "Low confidence (more than 24 h ahead)"
+          }
+        }
       },
       "hold_cost": {
         "name": "Hold cost"

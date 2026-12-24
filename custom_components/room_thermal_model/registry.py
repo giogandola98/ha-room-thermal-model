@@ -35,6 +35,12 @@ class HouseRegistry:
         zone = self._zones.get(entry_id)
         if zone is None:
             return []
+        return self.siblings_of(zone)
+
+    def siblings_of(self, zone: RTMCoordinator) -> list[RTMCoordinator]:
+        """:meth:`siblings` of a zone that need not be registered yet (a zone being set
+        up asks for its siblings before it is registered)."""
+        entry_id = zone.config_entry.entry_id
         neighbours = set(zone.inputs.neighbor_sensors)
         return [
             other
@@ -47,8 +53,13 @@ class HouseRegistry:
         za, zb = self._zones.get(a), self._zones.get(b)
         if za is None or zb is None or a == b:
             return False
-        sensor = za.inputs.arrival_sensor
-        return sensor is not None and sensor == zb.inputs.arrival_sensor
+        return same_arrival(za, zb)
+
+
+def same_arrival(a: RTMCoordinator, b: RTMCoordinator) -> bool:
+    """Two zones (registered or not) that use the same arrival sensor entity."""
+    sensor = a.inputs.arrival_sensor
+    return a is not b and sensor is not None and sensor == b.inputs.arrival_sensor
 
 
 def async_get_registry(hass: HomeAssistant) -> HouseRegistry:

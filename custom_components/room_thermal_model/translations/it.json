@@ -117,7 +117,7 @@
           "lead_quantile": "Quanto è prudente l'inizio del preriscaldamento: usa il tempo di salita rispettato con questa frequenza dalle salite reali della zona (0,8 = pronto in tempo circa 4 volte su 5; 0,5 = stima centrale).",
           "target_entity": "Con la modalità obiettivo da sensore: sensore numerico o input_number (°C) il cui valore è l'obiettivo del preriscaldamento, ad es. un template con la temperatura della fascia oraria all'arrivo previsto. Se non è disponibile si usa l'obiettivo fisso.",
           "max_preheat_minutes": "Anticipo massimo di inizio pre-riscaldamento / pre-riscalda ora, in minuti. Lasciato al valore predefinito (360, 720 per il pavimento radiante) segue il tipo di terminale se questo cambia; ogni altro valore resta. Una zona che ne richiede di più mostra comunque i suoi minuti di pre-riscaldamento (attributo capped) e parte con questo anticipo rispetto all'arrivo, con motivo beyond_horizon.",
-          "house_scenario": "Per una zona le cui vicine condividono il suo sensore di arrivo: insieme = preriscaldano con lei, da sola = scalda solo questa zona, automatico = insieme quando una vicina condivide il sensore di arrivo.",
+          "house_scenario": "Per una zona le cui zone vicine condividono il suo sensore di arrivo: insieme = preriscaldano con lei, da sola = scalda solo questa zona, automatico = insieme quando una zona vicina riscaldata condivide il sensore di arrivo, altrimenti da sola. Vale solo quando il modello del resto della casa batte, sui dati passati di questa zona, le vicine tenute alla temperatura attuale; fino ad allora l'attributo scenario dei minuti di preriscaldamento è frozen.",
           "archive_days": "Giorni di storico orario conservati (90-730). Abbassandolo, le ore più vecchie vengono cancellate al successivo aggiornamento orario; rialzarlo non le recupera (esegui \"Recupera statistiche\" per reimportare ciò che il recorder ha ancora).",
           "outdoor_mode": "Come combinare il sensore esterno e l'entità meteo. Usa 'il più basso dei due' se il sensore prende il sole (di pomeriggio legge troppo alto) e 'meteo' se non è affidabile. Dopo un cambio, i dati più vecchi dello storico del recorder mantengono il valore esterno solo di notte, quando le fonti concordano."
         }
@@ -181,7 +181,17 @@
     },
     "sensor": {
       "preheat_minutes": {
-        "name": "Minuti di preriscaldamento"
+        "name": "Minuti di preriscaldamento",
+        "state_attributes": {
+          "scenario": {
+            "name": "Scenario",
+            "state": {
+              "together": "Insieme alle vicine",
+              "alone": "Questa zona da sola",
+              "frozen": "Vicine tenute alla temperatura attuale"
+            }
+          }
+        }
       },
       "preheat_start": {
         "name": "Inizio preriscaldamento"
@@ -202,7 +212,21 @@
         "name": "Tempo morto"
       },
       "arrival_temperature": {
-        "name": "Temperatura all'arrivo"
+        "name": "Temperatura all'arrivo",
+        "state_attributes": {
+          "low_c": {
+            "name": "Estremo basso (p10)"
+          },
+          "high_c": {
+            "name": "Estremo alto (p90)"
+          },
+          "with_preheat_c": {
+            "name": "Con il preriscaldamento previsto"
+          },
+          "low_confidence": {
+            "name": "Bassa affidabilità (oltre 24 h)"
+          }
+        }
       },
       "hold_cost": {
         "name": "Costo di mantenimento"
