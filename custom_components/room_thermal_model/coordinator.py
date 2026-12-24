@@ -440,6 +440,10 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self.last_fit_summary: dict[str, Any] | None = None
         self.bootstrapped = False
         self.bootstrapping = False
+        # a bootstrap or history merge is scheduled or running: it fits when it is done,
+        # so the refreshes before do not (Phase 4 review M6: two full fits in a row at
+        # the first start after an upgrade)
+        self._retrain_pending = False
         self.history_merged = 0
         self._sample_at: dict[str, datetime] = {}  # last state-change sample per entity
         self._last_sample_at: datetime | None = None
@@ -645,6 +649,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         self._queue_sample(dt_util.utcnow())
         if not self.bootstrapped:
             self.bootstrapping = True
+            self._retrain_pending = True
             self.config_entry.async_create_background_task(
                 self.hass, self.async_retrain(bootstrap=True), f"{DOMAIN}_bootstrap"
             )
@@ -661,6 +666,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
             # one-off merge of the recorder history after an upgrade (fills the setpoint
             # column of old data) or an input change; a pending statistics back-fill
             # (after the v0.5 upgrade) runs inside it
+            self._retrain_pending = True
             self.config_entry.async_create_background_task(
                 self.hass,
                 self.async_retrain(
@@ -1242,7 +1248,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         """Refit in the executor when due. Returns True when a fit succeeded.
 
         The house signal is gathered first, with no lock of this zone held (the
-        siblings' locks only), then set right before the fit under this zone's lock."""
+        siblings' locks only), then set right before the fit under this zone's lock.
+        While a bootstrap or history merge is pending only a forced fit runs (the merge
+        fits itself once its data is in)."""
+        if not force and self._retrain_pending:
+            return False
         if not force:
             async with self._lock:
                 if not self.model.fit_due(now):
@@ -1702,6 +1712,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 # not change the free step only lets one fit move further (benign)
                 if free_refit and allow is not None:
                     await self._async_model_job(allow)
+                self._retrain_pending = False  # the data is in: this fit, and the next
                 await self._async_fit_if_due(
                     dt_util.utcnow(), force=bool(samples or imported or free_refit)
                 )
@@ -1709,6 +1720,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
                 self.history_merged = HISTORY_MERGE_VERSION
             finally:
                 self.bootstrapping = False
+                self._retrain_pending = False
             await self._async_snapshot(force=True)
         if not self._unloading:
             await self.async_request_refresh()
