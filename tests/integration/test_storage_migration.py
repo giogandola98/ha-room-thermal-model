@@ -30,7 +30,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
-from custom_components.room_thermal_model.const import (
+from custom_components.heatcast.const import (
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_OUTDOOR_SENSOR,
@@ -39,8 +39,8 @@ from custom_components.room_thermal_model.const import (
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.room_thermal_model.rtm_core.archive import HourlyArchive
-from custom_components.room_thermal_model.storage import decode_archive_doc
+from custom_components.heatcast.rtm_core.archive import HourlyArchive
+from custom_components.heatcast.storage import decode_archive_doc
 
 from .conftest import ARRIVAL, SLUG, ZONE, climate_attrs
 
@@ -682,7 +682,7 @@ async def test_the_upgrade_fits_once_after_the_history_merge(
     """Phase 4 review M6 (Task 8.1): the first refresh of an upgraded zone does not fit
     the stored data while the history merge is pending; the merge fits once its data is
     in (before: two full fits in a row, seconds of model lock on a Pi)."""
-    from custom_components.room_thermal_model.rtm_core.model import ZoneModel
+    from custom_components.heatcast.rtm_core.model import ZoneModel
 
     calls: list[float] = []
     real = ZoneModel.fit
@@ -787,7 +787,7 @@ async def test_the_upgrade_runs_in_the_executor(
     import threading
     from unittest.mock import patch
 
-    from custom_components.room_thermal_model import storage
+    from custom_components.heatcast import storage
 
     freezer.move_to(NOW)
     set_states(hass)

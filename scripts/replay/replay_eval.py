@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "custom_components" / "room_thermal_model"))
+sys.path.insert(0, str(ROOT / "custom_components" / "heatcast"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import baseline_v05  # noqa: E402

@@ -3,7 +3,7 @@
 ``tests/fixtures/phase5_parity.json`` was written by this module run against the core of
 9c4e7da (the Phase 5 merge, exported with ``git archive``)::
 
-    python -I tests/model/phase5_parity.py <export>/custom_components/room_thermal_model \\
+    python -I tests/model/phase5_parity.py <export>/custom_components/heatcast \\
         tests/fixtures/phase5_parity.json
 
 ``test_phase5_parity.py`` recomputes the same values with the current core (no house

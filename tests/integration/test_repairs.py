@@ -16,7 +16,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.room_thermal_model.const import (
+from custom_components.heatcast.const import (
     CONF_EFFORT_SENSOR,
     CONF_EMITTER_TYPE,
     CONF_NEIGHBOR_SENSORS,
@@ -25,7 +25,7 @@ from custom_components.room_thermal_model.const import (
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.room_thermal_model.rtm_core.base import Sample
+from custom_components.heatcast.rtm_core.base import Sample
 
 from .conftest import (
     CLIMATE,
@@ -232,7 +232,7 @@ async def _setup_with_history(
     hass: HomeAssistant, samples: list[Sample], entry: MockConfigEntry
 ) -> MockConfigEntry:
     with patch(
-        "custom_components.room_thermal_model.coordinator.async_load_zone_history",
+        "custom_components.heatcast.coordinator.async_load_zone_history",
         return_value=samples,
     ):
         await setup_entry(hass, entry)

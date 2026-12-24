@@ -68,7 +68,7 @@ body:
         logger:
           default: warning
           logs:
-            custom_components.room_thermal_model: debug
+            custom_components.heatcast: debug
         ```
       render: text
   - type: checkboxes

@@ -1,5 +1,5 @@
 {
-  "domain": "room_thermal_model",
+  "domain": "heatcast",
   "name": "Heatcast",
   "after_dependencies": ["recorder", "weather"],
   "codeowners": ["@giogandola98"],
@@ -10,5 +10,5 @@
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/giogandola98/ha-heatcast/issues",
   "requirements": ["numpy"],
-  "version": "0.6.0b0"
+  "version": "1.0.0"
 }

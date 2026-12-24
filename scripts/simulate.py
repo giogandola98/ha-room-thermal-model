@@ -24,9 +24,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-sys.path.insert(
-    0, str(Path(__file__).resolve().parent.parent / "custom_components" / "room_thermal_model")
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "custom_components" / "heatcast"))
 
 from rtm_core import ModelConfig, ZoneModel  # noqa: E402
 from rtm_core import synthetic as syn  # noqa: E402

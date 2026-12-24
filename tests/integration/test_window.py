@@ -10,10 +10,10 @@ from typing import Any
 import pytest
 from homeassistant.core import HomeAssistant, State
 
-from custom_components.room_thermal_model.const import CONF_WINDOW_SENSORS
-from custom_components.room_thermal_model.history import reduce_states
-from custom_components.room_thermal_model.inputs import ZoneInputs, build_sample, window_open
-from custom_components.room_thermal_model.rtm_core.evaluate import Status
+from custom_components.heatcast.const import CONF_WINDOW_SENSORS
+from custom_components.heatcast.history import reduce_states
+from custom_components.heatcast.inputs import ZoneInputs, build_sample, window_open
+from custom_components.heatcast.rtm_core.evaluate import Status
 
 from .conftest import CLIMATE, ROOM, SLUG, FakeModel, climate_attrs, make_entry, set_inputs
 
@@ -81,7 +81,7 @@ def window_model():
     from unittest.mock import patch
 
     with patch(
-        "custom_components.room_thermal_model.coordinator.create_model",
+        "custom_components.heatcast.coordinator.create_model",
         side_effect=lambda config: WindowModel(config=config),
     ):
         yield
@@ -152,7 +152,7 @@ async def test_an_unflagged_opening_with_the_sensor_closed_holds_the_preheat(
     entry = make_entry(hass, full=True)
     hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WINDOW_SENSORS: [W1]})
     with patch(
-        "custom_components.room_thermal_model.coordinator.create_model",
+        "custom_components.heatcast.coordinator.create_model",
         side_effect=lambda config: DetectorModel(config=config),
     ):
         await setup_entry(hass, entry)

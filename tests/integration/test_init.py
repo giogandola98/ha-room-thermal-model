@@ -15,11 +15,11 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.room_thermal_model.const import DOMAIN
-from custom_components.room_thermal_model.diagnostics import (
+from custom_components.heatcast.const import DOMAIN
+from custom_components.heatcast.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.room_thermal_model.rtm_core.base import Sample
+from custom_components.heatcast.rtm_core.base import Sample
 
 from .conftest import (
     ARRIVAL,
@@ -399,7 +399,7 @@ async def test_real_model_end_to_end(hass: HomeAssistant, no_history: Any) -> No
 
     from homeassistant.util import dt as dt_util
 
-    from custom_components.room_thermal_model.rtm_core.synthetic import (
+    from custom_components.heatcast.rtm_core.synthetic import (
         generate,
         radiator_room,
     )

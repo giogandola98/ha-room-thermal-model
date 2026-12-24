@@ -13,11 +13,11 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
-from custom_components.room_thermal_model.const import CONF_OUTDOOR_MODE, DOMAIN
-from custom_components.room_thermal_model.inputs import ZoneInputs, build_sample
-from custom_components.room_thermal_model.rtm_core.outdoor import OutdoorCalibration
-from custom_components.room_thermal_model.rtm_core.sun import elevation_deg
-from custom_components.room_thermal_model.sensor import OutdoorUsedSensor
+from custom_components.heatcast.const import CONF_OUTDOOR_MODE, DOMAIN
+from custom_components.heatcast.inputs import ZoneInputs, build_sample
+from custom_components.heatcast.rtm_core.outdoor import OutdoorCalibration
+from custom_components.heatcast.rtm_core.sun import elevation_deg
+from custom_components.heatcast.sensor import OutdoorUsedSensor
 
 from .conftest import (
     CLIMATE,
@@ -202,7 +202,7 @@ async def test_a_new_calibration_learns_from_the_imported_history(
     (the raw sensor and weather of the imported days), not left empty for days."""
     from datetime import timedelta
 
-    from custom_components.room_thermal_model.rtm_core.synthetic import generate, radiator_room
+    from custom_components.heatcast.rtm_core.synthetic import generate, radiator_room
 
     spec = radiator_room(weather=True, weather_offset_k=1.0)
     run = await hass.async_add_executor_job(

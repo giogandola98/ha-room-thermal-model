@@ -5,8 +5,9 @@
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
 [![Release](https://img.shields.io/github/v/release/giogandola98/ha-heatcast)](https://github.com/giogandola98/ha-heatcast/releases)
 
-> Formerly *Room Thermal Model*. The integration domain is still `room_thermal_model` and
-> will change to `heatcast` at 1.0 with an automatic migration.
+> Formerly *Room Thermal Model* (domain `room_thermal_model`). Since 1.0 the domain is
+> `heatcast`; the zones of the old integration are imported automatically, see
+> [Upgrade to 1.0](#upgrade-to-10).
 
 ## What it does and why
 
@@ -58,52 +59,39 @@ category **Integration** → install → restart Home Assistant.
 
 ### Manual
 
-Copy `custom_components/room_thermal_model/` into the `custom_components` folder of your
-Home Assistant configuration directory and restart. (The folder keeps its current name
-until the domain changes at 1.0.)
+Copy `custom_components/heatcast/` into the `custom_components` folder of your
+Home Assistant configuration directory and restart.
 
-## Upgrade from 0.5
+## Supported setups
 
-0.6.0 is a beta: install it from HACS with *Show beta versions* switched on. The upgrade
-is automatic on the first start; nothing has to be reconfigured.
+The model needs one number per 5 minutes: the share of full heat output reaching the
+room. Heatcast reads it from whatever the zone has; everything downstream is the same.
 
-What is migrated:
+| Setup | Heating signal | Notes |
+|---|---|---|
+| Climate only (generic thermostat, smart thermostat, TRV) | `hvac_action` heating = on; without `hvac_action`, HVAC mode on and target above the current temperature | the simplest setup |
+| Climate + shared heat source (boiler or heat pump "really heating") | climate demand and source on | recommended for central heating |
+| Heat source only, no climate | source on | single-zone houses, rooms driven by the boiler alone |
+| Valve position or Versatile Thermostat `on_percent` / `power_percent` / `valve_open_percent` | the percentage | VTherm attributes are read defensively, falling back to `hvac_action` |
+| Modulating source with a power or supply-temperature sensor | climate demand × normalised power | optional *heat source power* input |
+| Weather-compensated heat pump or boiler curve, no power sensor | any of the rows above | a learnt term lets the output rise as it gets colder |
+| Floor heating | any of the rows above + emitter type `floor` | wider lag ranges, longer preheat cap |
+| Room without its own heat source | none (emitter type `unheated`) | arrival temperature, time constant and coupling only; no preheat |
 
-- **Config entries**: unchanged inputs and options; two new settings take their
-  defaults (emitter type *radiator*, house scenario *auto*).
-- **Entities**: the same entity ids and unique ids; `preheat_now` keeps its latch.
-- **Stored data**: the 5-minute history of 0.5 (up to 30 days) becomes hourly archive
-  rows, its last 14 days stay as the fine 5-minute record, and the logged heat-ups
-  carry over to the heat-up log. The 0.5 parameters are mapped to the new model until
-  the first refit, so the sensors do not go unknown.
-- **History**: the recorder history is merged once, and the hourly long-term statistics
-  of the room, outdoor, neighbour and effort sensors back-fill the archive for up to
-  730 days (only with a separate room temperature sensor: a climate entity has no
-  statistics).
+## Upgrade to 1.0
 
-**Backup.** The untouched 0.5 data are kept in
-`.storage/room_thermal_model.<entry_id>.v1_backup` for 30 days of operation (720
-successful hourly runs; time with Home Assistant switched off does not count), then
-deleted. The new data live in `.storage/room_thermal_model.<entry_id>` (store version 2)
-and `.storage/room_thermal_model.<entry_id>.archive`.
+1.0 renames the integration from `room_thermal_model` (Room Thermal Model, Heatcast
+0.x) to `heatcast`. There is no intermediate release: update Heatcast to 1.0 in HACS,
+restart Home Assistant, and every zone of the old integration is imported at the first
+start, with the same name, inputs, options, **entity ids**, device and learnt data.
+History, long-term statistics, dashboards and automations that use the entities keep
+working. If the folder `custom_components/room_thermal_model` is still there afterwards,
+delete it. Service calls change domain:
+`room_thermal_model.retrain` becomes `heatcast.retrain`, and so on.
 
-**Downgrade to 0.5.** 0.5 cannot read the version 2 store, and 0.6 never overwrites a
-store from a newer release (setup fails with a repair issue instead). To go back:
-
-1. Stop Home Assistant.
-2. For every zone, copy `.storage/room_thermal_model.<entry_id>.v1_backup` over
-   `.storage/room_thermal_model.<entry_id>` (copy, do not move: keep the backup).
-   `<entry_id>` is the same in both names.
-3. Install 0.5 and start Home Assistant. The `.archive` file is ignored by 0.5 and can
-   stay.
-
-The zone then restarts from its state at the upgrade. Upgrading to 0.6 again later
-merges the archive that is still there, prefers the backup when 0.5 had started the zone
-afresh, and keeps every archived hour.
-
-Once the backup has been deleted (after the 30 days above) there is nothing left for 0.5
-to read: to downgrade then, remove the zone, install 0.5 and add the zone again (it
-learns afresh from the recorder history).
+A zone of 0.5 is upgraded on the way (store version 2, hourly archive, statistics
+back-fill, 30-day backup of the 0.5 data). The details, the downgrade and what to do
+when the import does not run are in [docs/UPGRADE.md](docs/UPGRADE.md).
 
 ## Configuration
 
@@ -145,9 +133,9 @@ available.
 | Outdoor temperature sensor | current value and history |
 | Weather entity | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
 | Outdoor temperature source | `auto` (default for new zones), `sensor` (the sensor, the weather as fallback; zones set up before 0.6 keep it), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high by day (never too low), which makes the room look far better insulated than it is. `auto` is immune to it: with a weather entity it uses the weather plus the sensor's mean difference to it at night (last 7 days, sun below −3°), the forecast included; without one it caps the sensor's daytime readings at its shade line (from its sunrise to its sunset reading; before sunset along the mean slope of the last sunny days) + 1 K, but only once the sensor is found in the sun: on 3 of the last 14 days the excess over that line peaked near solar noon and was large already before noon for the sun's height. A shaded sensor's own afternoon warming does not count, so it is left alone. A repair says when the sensor is in the sun. The stored data holds the raw sensor and weather side by side, so a change keeps all data and only refits |
-| Neighbouring room sensors | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). The form lists the room sensors of your other zones. See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
-| Window sensors | optional window / door contacts (`on` or `open` = open). While one reports open the zone is `window_open`; with or without them, openings are also detected from the temperature (another window, a contact that missed it; see *Open windows* under [How it works](#how-it-works)) |
-| Main window direction | optional, one of eight compass points (also an option). The sun gain is then weighted by how much sun reaches that facade; without it the sun on a horizontal surface is used. See *Sun* under [How it works](#how-it-works) |
+| Neighbouring room sensors | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). The form lists the room sensors of your other zones. See [docs/MODEL.md](docs/MODEL.md). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
+| Window sensors | optional window / door contacts (`on` or `open` = open). While one reports open the zone is `window_open`; with or without them, openings are also detected from the temperature (another window, a contact that missed it; see *Open windows* under [docs/MODEL.md](docs/MODEL.md)) |
+| Main window direction | optional, one of eight compass points (also an option). The sun gain is then weighted by how much sun reaches that facade; without it the sun on a horizontal surface is used. See *Sun* under [docs/MODEL.md](docs/MODEL.md) |
 | Arrival sensor | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward), offered when present); enables preheat start / preheat now |
 
 Options: target temperature (fixed, default 20.5 °C; follow the climate's target; or a
@@ -310,8 +298,8 @@ a newer version), a zone raises:
 
 ## Services
 
-`room_thermal_model.retrain`, `room_thermal_model.backfill_statistics`,
-`room_thermal_model.reset` and `room_thermal_model.export_diagnostics`. Each accepts an
+`heatcast.retrain`, `heatcast.backfill_statistics`,
+`heatcast.reset` and `heatcast.export_diagnostics`. Each accepts an
 optional `entity_id` (any entity of the zone, multiple allowed) and an optional
 `config_entry_id`; a call without a target acts on every zone. Diagnostics download is
 also supported.
@@ -357,137 +345,16 @@ sensor" input to `sensor.<zone>_preheat_minutes`.
 
 ## How it works
 
-Each zone is a room whose temperature `T` is driven by the heat its emitter gives off
-and by its exchanges with outdoors and with the rooms next to it:
-
-```
-dq/dt = (u(t − d) − q) / τ_h                                emitter
-dT/dt = a·q − b_o·(T − T_out) − k_n·(T − T_nb) + c + s·I_sun          room
-```
-
-| Symbol | Meaning |
-|---|---|
-| `u` (0–1) | heating effort: the effort sensor, else `hvac_action` (heating = 1), gated by the heat source when one is set |
-| `q` | emitter state: `u` delayed by the dead time `d` and smoothed with the emitter time constant `τ_h` (a radiator warms up and keeps giving heat after switch-off) |
-| `a` (K/h) | heating rate at full, settled output |
-| `b_o` (1/h) | heat loss to outdoors |
-| `k_n` (1/h) | exchange with the neighbouring rooms (`T_nb` = their mean; only with neighbour sensors) |
-| `c` (K/h) | constant gains (people, appliances, warm flats next door), limited to ±0.5 K/h |
-| `s` (K/h) | solar gain per unit of the sun index `I_sun` (optional, below) |
-
-An optional term for an output that grows as it gets colder (weather-compensated boiler,
-heat pump) is added only when it improves the forecasts (below).
-
-**Sun.** `I_sun` is the clear-sky irradiance from the sun's height at your home's
-location (Haurwitz, / 1000 W/m²) × `0.35 + 0.65·(1 − cloud)` when the weather entity
-reports `cloud_coverage` (otherwise clear sky) × the share of the sun that reaches the
-main window's facade when its direction is set. The fine record keeps the cloud
-coverage, so the index is always computed from the raw data and a new window direction
-applies to all of it. The term `s·I_sun` (`s ≥ 0`) is offered to the model selection
-like the other optional terms and kept only when it lowers the cross-validated forecast
-error by 3 %; when kept, predictions use the forecast's cloud coverage along the way
-(once most of the recency-weighted archive carries cloud coverage; before that, e.g.
-right after the upgrade, `s` was fitted mostly on the clear-sky index and predictions
-use clear sky too). The term is decided once a day: rejected, it is not tried in
-between and nothing else changes; selected, it is kept in between. It is not yet
-validated on real data (built in December).
-
-**Data.** Two tiers, both kept in the zone's store:
-
-- a **fine record** of the last 14 days on a 5-minute grid (indoor, outdoor, effort,
-  setpoint, neighbours, flags), used for the emitter lag, the heat-up log and the live
-  state;
-- an **hourly archive** of up to 730 days (temperature at the start and end of each hour,
-  hourly means, valid minutes, flags), filled from the fine record every hour and, for
-  the time before Heatcast was installed, from the recorder's long-term statistics,
-  which the recorder never purges. An imported hour never replaces one Heatcast observed
-  itself; an imported hour without a known heat signal is kept but not learnt from.
-
-Many room sensors only report a change of ~0.1 K (or once an hour): between reports the
-temperature is interpolated linearly (up to 3 h), so a slow room is not mistaken for
-one whose temperature never moves.
-
-**Learning.** The room equation is integrated over 1-hour windows (every 15 minutes on
-the fine record, every archive hour), which turns it into a linear relation between
-measured quantities; the parameters come from a weighted non-negative least-squares fit
-(`a, b_o, k_n ≥ 0`). All data count, not only heat-ups: hours with the heating off teach
-heat loss, hours with it on teach heating power. Archive hours weigh
-`max(0.15, 0.5^(age / 60 days))`, so old seasons keep counting with a floor. Windows are
-left out when they contain missing data, an excluded period, a sensor glitch (a jump of
-more than 1.5 K), an open window (below), or a throttling thermostatic valve (reported
-heating while the room sits just below its setpoint without climbing, or heating that
-has no effect). The emitter
-lag (`τ_h`, `d`) is chosen on a small grid by the 3-hour forecast error on the fine
-record; a longer lag must win by 2 %. The neighbour exchange and the optional terms are
-kept only when they lower the cross-validated forecast error by at least 3 %. The fit
-takes under a second and runs every hour in the background.
-
-**Open windows.** A window sensor that reports open marks the time it is open. Without
-one (or when it misses an opening), a fall faster than `max(1.5 K/h, 4 × the modelled
-loss)` for at least 10 minutes marks an opening, until the 10-minute slope is back
-within twice the modelled one (a fast recovery once it is closed stays marked too), for
-at most an hour at a time. The modelled loss is how fast the fitted model says the room
-should cool right now, heat included: a fall while the heating is on counts in full,
-while the valve throttles the heat does not count. Right after the heat stops, a room
-whose air was warmer than its walls falls fast for a while: the threshold is raised by
-the heating rate × the heat that just stopped (fading over 15 minutes), and a convector
-zone needs the fall to last 15 minutes. A fall of less than 0.5 K in all is a sensor
-step, not an opening. The first fit masks with provisional parameters (the base model
-fitted once on the same rows); before any fit the live state uses only the 1.5 K/h
-floor, and no opening starts within 30 minutes of the heating stopping. Marked rows are
-left out of learning (a detected opening only while its rows are in the 14-day fine
-record; older hours keep the hourly guard). While a window is open now (a sensor reports it, or a detected
-opening still runs; once a sensor reports closed, the fall it reported does not keep it
-open) the status is `window_open` and `preheat_minutes` keeps its last value. Each fit
-masks with the parameters the previous one published, so a refit on the same data is
-not strictly idempotent: the mask and the parameters settle after a refit or two.
-
-**Stability and plausibility.** Parameters are published only when they are plausible
-(full heating settles 3–80 K above the surroundings; total loss rate between 1/500 and 1
-per hour); otherwise the previous good set stays in use and the zone says why. Once the
-model is ready, a refit may move a parameter by at most 20 % per day unless the new set
-forecasts clearly better.
-
-**Predictions.** One forward simulation on 5-minute steps answers every question:
-
-- **preheat minutes**: heating at full effort from now until the room crosses the
-  target, using the weather forecast along the way (hourly → twice daily → daily →
-  current outdoor → the archive's seasonal mean), simulated up to 48 hours; unreachable
-  when the target is above the climate's `max_temp` (30 °C when unknown) or the maximum
-  reachable temperature, `beyond_horizon` when it is not reached within 48 hours;
-- **coast**: the room cooling with the heating off, not below a setback setpoint the
-  thermostat holds;
-- **preheat start**: the latest start time, found by bisection over the coast
-  trajectory, so it uses the temperature the room will have when heating starts.
-
-Neighbouring rooms are held at their current temperature in predictions.
-
-**Correction on real heat-ups.** The simulation assumes full power until the target, but
-a thermostatic valve throttles over the last ~0.5–1 K and a boiler cycles, so real
-heat-ups take longer. Every real heat-up (heating after ≥ 1 h idle, rising ≥ 0.8 K;
-pauses up to 15 min belong to it) is logged with the minutes it took and the minutes the
-model predicted for it with the parameters it had before. The published minutes are the
-simulated minutes times quantiles of the last 60 `actual / predicted` ratios (newer ones
-weigh more), pooled with a neutral prior worth 5 heat-ups (median 1.0, 80th percentile
-1.25) and limited to 0.7–2.0: `minutes_p50` uses the median, `minutes_p80` the 80th
-percentile. The preheat start uses the quantile of the `lead_quantile` option (0.8).
-
-**Maturity and status.** The model is scored on data it was not fitted on (rolling
-origin over the archive): its 3-hour forecasts against a "temperature stays the same"
-baseline, and its heat-up minutes against the logged heat-ups. The zone is `learning`
-until it has parameters, `provisional` with fewer than 5 heat-ups or while it does not
-beat that baseline, then `ready`; `stale`, `unreliable`, `no_temperature` and
-`no_outdoor` say what is missing.
-
-Ideas for the dead-time detection, cooling-curve cross-check and forecast averaging come
-from [Ecronika/ha-preheat](https://github.com/Ecronika/ha-preheat) (MIT, © 2025 Ecronika).
-The window balance and the per-cycle dead time follow SmartPI practice; the forward term
-selection follows Bacher & Madsen (2011).
+Each zone is a small physical model: the room exchanges heat with outdoors, with its
+neighbouring rooms and with its emitter, which follows the heating signal with a learnt
+lag; optional terms cover the sun through the windows and a heat output that rises as it
+gets colder. The parameters are fitted on the zone's own history, every term must earn
+its place on data it was not fitted on, and the preheat time comes from simulating the
+room forward with the weather forecast. The equations, the term selection, the scoring
+and the statuses are in [docs/MODEL.md](docs/MODEL.md).
 
 ## Limitations
 
-- **Beta.** 0.6.0 replaces the model and the storage of 0.5. Keep the backup (see
-  [Upgrade from 0.5](#upgrade-from-05)) until you are happy with it.
 - **Unheated rooms.** An `unheated` zone never predicts a preheat; its learnt
   parameters (and so its arrival temperature) need the neighbour coupling of a later
   release, because without heating contrast the fit is not reliable.
@@ -544,12 +411,39 @@ selection follows Bacher & Madsen (2011).
 - Without an outdoor source, preheat estimates fall back to a seasonal profile and cannot
   follow the weather.
 
+## FAQ
+
+**My outdoor sensor is in the sun.** Use the outdoor mode `auto` (the default for new
+zones). With a weather entity it uses the forecast temperature corrected by the sensor's
+night-time difference; without one it caps the sensor's sunny daytime readings. A repair
+issue tells you when the sensor is found in the sun.
+
+**I have floor heating.** Choose the emitter type `floor`: the lag search covers hours
+instead of minutes and the longest preheat is 12 h. Expect a few more days before the
+zone is ready, because each heat-up takes longer.
+
+**A room has no radiator.** Add it with the emitter type `unheated`. It gets the arrival
+temperature, the time constant and the coupling to its neighbours, which also improves
+the heated zones next to it; it never asks for a preheat.
+
+**I was away for two weeks.** Nothing to do. The model keeps its parameters while the
+house is cold and the heating off (a long cooling with the heating off is even useful
+data for the heat loss), and the first heat-up after the absence is predicted with the
+parameters learnt before it.
+
+**How do I use it with Homeward?** Point the Homeward VTherm blueprint's "preheat
+minutes sensor" input at `sensor.<zone>_preheat_minutes`, or use the zone's
+`binary_sensor.<zone>_preheat_now` in your own automation (example above). The arrival
+sensor of a zone can be Homeward's house arrival sensor.
+
+**Where are the equations?** In [docs/MODEL.md](docs/MODEL.md).
+
 ## Troubleshooting and diagnostics
 
 - Check the `reason` attribute of the preheat sensors (see above) to see why there is no
   value, and the `reliable` attribute of the parameter sensors.
 - Download diagnostics from Settings → Devices & services → Heatcast → zone, or call
-  `room_thermal_model.export_diagnostics`. With `anonymize: true` the file has no entity
+  `heatcast.export_diagnostics`. With `anonymize: true` the file has no entity
   id, zone or friendly name and no location, and can be shared in an issue; anyone can
   then score v0.5 and v1 on it with
   `python -I scripts/replay/replay_eval.py <file>.json` (from a checkout of this
@@ -560,12 +454,12 @@ selection follows Bacher & Madsen (2011).
   parameters. It does not re-import the statistics: older hours keep the outdoor and
   neighbour data of the previous sensors (daytime outdoor values of hours older than the
   recorder history are cleared after an outdoor change) until you call
-  `room_thermal_model.backfill_statistics`, which rebuilds them from the new sensors'
+  `heatcast.backfill_statistics`, which rebuilds them from the new sensors'
   statistics.
-- To relearn from scratch, call `room_thermal_model.retrain` with `replace: true`, or
-  `room_thermal_model.reset`. `reset` also forgets the hourly archive; the long-term
+- To relearn from scratch, call `heatcast.retrain` with `replace: true`, or
+  `heatcast.reset`. `reset` also forgets the hourly archive; the long-term
   statistics back-fill then runs again at the next start (or call
-  `room_thermal_model.backfill_statistics`).
+  `heatcast.backfill_statistics`).
 - A diagnostics dump can be refit and scored offline with
   `python -I scripts/replay/replay_fit.py diag_zone.json`.
 

@@ -18,7 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.room_thermal_model.const import (
+from custom_components.heatcast.const import (
     CONF_ARCHIVE_DAYS,
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
