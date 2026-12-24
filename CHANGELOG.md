@@ -56,8 +56,31 @@ before 0.6.0 are described on the
   (new columns, written only when there is a value). A new zone also takes it from the
   recorder history of the weather entity; existing zones collect it from now on (no
   re-import).
+- **Open windows.** The window sensors (asked in the surroundings step, stored since
+  0.6.0b0) are now read, live and from the recorder history: while one reports open
+  (`on`, or `open`), the rows are flagged and left out of learning. Without a sensor, a
+  fall faster than `max(1.5 K/h, 4 × the modelled loss)` for 10 minutes marks an opening
+  until the slope is back within twice the modelled one, at most an hour at a time; the
+  modelled loss includes the heat (a fall while heating counts in full, a throttling
+  valve's heat does not), and right after the heat stops the threshold is raised by the
+  heating rate × the heat that just stopped (a convector zone also needs 15 minutes of
+  fall), so a normal switch-off is not an opening. While a window is open now the status
+  is `window_open` and `preheat_minutes` keeps its last value. On synthetic rooms with
+  unflagged 1–3 K openings twice a week, about 84 % are masked and `b_o` stays within
+  3 % of the truth; rooms without openings have almost no row masked. The first fit
+  masks with provisional parameters (the base model fitted once on the same rows).
 
 ### Changed
+
+- `binary_sensor.<zone>_window_suspected` (diagnostic) is now the live state: on while a
+  window is open now (a window sensor, or an opening detected on the newest rows), the
+  same condition as the status `window_open`. It was the last fit's guess for the newest
+  hour. The fit's guard it replaces (a fall of 0.6 K in 15 minutes beyond the room's own
+  99th percentile, held 2 hours) is gone; the hourly guard on archive hours is
+  unchanged. The detector uses the published parameters, so a refit right after another
+  one can mask a few rows differently.
+- Store: each pending sample carries the window state as a 10th element (older cores
+  read the first nine); the fine record's window flags were already stored.
 
 - Zones set up with 0.6.0b0 in `auto` (the default for new zones there) change on
   upgrade: their outdoor temperature becomes the calibrated weather (or the capped

@@ -16,10 +16,11 @@ Row ``k`` of a :class:`FineRing` describes the interval ``[t_k, t_k + step)``:
 - ``excluded[k]``: an excluded observation is in force somewhere in the interval.
 - ``weather[k]``: outdoor temperature of the weather entity, carried like ``outdoor``
   (``outdoor`` is the raw outdoor sensor: the outdoor mode combines the two when the
-  model reads them, :mod:`rtm_core.outdoor`). ``window[k]``: window-open flag for the
-  interval (``False`` until a detector feeds it). ``cloud[k]``: the weather entity's
-  ``cloud_coverage`` in % (``None`` when it reports none), carried like ``weather``: the
-  cloud factor of the solar proxy (:mod:`rtm_core.solar`).
+  model reads them, :mod:`rtm_core.outdoor`). ``window[k]``: a window sensor reported the
+  window open in the interval (held like ``excluded``; the detector of unflagged openings
+  marks only the fit's copy, :func:`rtm_core.features.window_mask`). ``cloud[k]``: the
+  weather entity's ``cloud_coverage`` in % (``None`` when it reports none), carried like
+  ``weather``: the cloud factor of the solar proxy (:mod:`rtm_core.solar`).
 
 Samples are ``Sample`` objects; ``None`` in a field means "not observed in this sample".
 """
@@ -256,6 +257,25 @@ class FineRing:
             self.cloud[:n],
         )
 
+    def tail(self, n: int) -> FineRing:
+        """Copy of the last ``n`` rows (the whole ring when it is shorter)."""
+        self.cloud_col()
+        k = max(0, len(self) - n)
+        start = None if self.start_ts is None else self.start_ts + k * self.step_s
+        return FineRing(
+            self.step_minutes,
+            start,
+            self.indoor[k:],
+            self.outdoor[k:],
+            self.effort[k:],
+            self.excluded[k:],
+            self.setpoint[k:],
+            self.neighbor[k:],
+            self.weather[k:],
+            self.window[k:],
+            self.cloud[k:],
+        )
+
     def copy(self) -> FineRing:
         self.cloud_col()
         return FineRing(
@@ -436,17 +456,7 @@ def resample(
     ]
     grid.neighbor = _locf(neighbor_ev, start_ts, step_s, n, max_gap_s)
 
-    excluded = [False] * n
-    for i, s in enumerate(rows):
-        if not s.excluded:
-            continue
-        t0 = times[i]
-        t1 = min(times[i + 1] if i + 1 < len(rows) else t0, t0 + max_gap_s)
-        k0 = max(0, math.floor((t0 - start_ts) / step_s))
-        k1 = min(n - 1, math.floor((max(t1, t0) - start_ts) / step_s - 1e-9))
-        for k in range(k0, k1 + 1):
-            excluded[k] = True
-    grid.excluded = excluded
+    grid.excluded = _in_force([s.excluded for s in rows], times, start_ts, step_s, n, max_gap_s)
     weather_ev = [
         (t, s.weather_c) for t, s in zip(times, rows, strict=True) if s.weather_c is not None
     ]
@@ -456,8 +466,29 @@ def resample(
         (t, s.cloud_pct) for t, s in zip(times, rows, strict=True) if s.cloud_pct is not None
     ]
     grid.cloud = _locf(cloud_ev, start_ts, step_s, n, out_gap_s)
-    grid.window = [False] * n
+    # a window sensor reported the window open: held like an exclusion
+    grid.window = _in_force(
+        [bool(s.window_open) for s in rows], times, start_ts, step_s, n, max_gap_s
+    )
     return grid
+
+
+def _in_force(
+    flags: list[bool], times: list[float], start: float, step: float, n: int, max_gap: float
+) -> list[bool]:
+    """Rows where a flagged sample is in force: from the sample until the next one, at
+    most ``max_gap`` (the exclusion and the reported window of :func:`resample`)."""
+    out = [False] * n
+    for i, flag in enumerate(flags):
+        if not flag:
+            continue
+        t0 = times[i]
+        t1 = min(times[i + 1] if i + 1 < len(times) else t0, t0 + max_gap)
+        k0 = max(0, math.floor((t0 - start) / step))
+        k1 = min(n - 1, math.floor((max(t1, t0) - start) / step - 1e-9))
+        for k in range(k0, k1 + 1):
+            out[k] = True
+    return out
 
 
 def _locf(

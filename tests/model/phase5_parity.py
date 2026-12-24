@@ -7,7 +7,8 @@
         tests/fixtures/phase5_parity.json
 
 ``test_phase5_parity.py`` recomputes the same values with the current core (no house
-signal, no companion node) and compares them.
+signal, no companion node) and compares them. The runs have no open windows (regenerated
+so from 9c4e7da in Task 7.3: the open-window mask changes what a run with openings fits).
 """
 
 import json
@@ -38,7 +39,9 @@ def r(x):
 def capture() -> dict:
     out = {}
     for name, kw in ROOMS.items():
-        run = syn.generate(syn.radiator_room(**kw), days=21, sample_minutes=5)
+        # no openings: the Phase 5 core fitted them in, the open-window mask (Task 7.3)
+        # drops them; without them the two cores fit the same rows
+        run = syn.generate(syn.radiator_room(**kw), days=21, sample_minutes=5, windows=False)
         m = ZoneModel(ModelConfig())
         end = run.samples[-1].ts
         m.load_history(run.samples, replace=True)

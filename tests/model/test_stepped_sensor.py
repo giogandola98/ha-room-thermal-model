@@ -15,7 +15,7 @@ from rtm_core.features import (
     band_throttles,
     ineffective_mask,
     interpolate_steps,
-    window_drop_mask,
+    window_mask,
 )
 from rtm_core.ring import FineRing, resample
 
@@ -112,7 +112,8 @@ def test_boiler_off_days_are_heating_without_effect():
 def test_dense_heat_ups_are_not_masked():
     run = syn.generate(syn.fast_radiator_room(), 14, windows=False, disturbances=False)
     ring = _ring(run.samples)
-    assert not any(window_drop_mask(ring))
+    model, _s = _fit(run.samples)
+    assert not window_mask(ring, model.zone_params(), None).any()
     assert not any(ineffective_mask(ring))
 
 
@@ -120,15 +121,15 @@ def test_unflagged_window_openings_are_masked():
     run = _slow_run(window_minutes=(15, 15))
     assert len(run.windows) >= 3
     ring = _ring(run.samples)
-    mask = window_drop_mask(ring)
+    spec = run.spec
+    model, s = _fit(run.samples)
+    mask = window_mask(ring, model.zone_params(), None)
     for ts, drop in run.windows:
         if drop < 0.7:
             continue
         k = int((ts.timestamp() - ring.start_ts) // ring.step_s)
         assert any(mask[k : k + 6]), ts
     assert sum(mask) < 0.05 * len(mask)
-    spec = run.spec
-    model, s = _fit(run.samples)
     assert model.zone_params().reliable
     assert _rel(model.zone_params().a, spec.a) <= 0.15
 

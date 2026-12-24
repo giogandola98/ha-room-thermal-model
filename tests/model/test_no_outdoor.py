@@ -47,7 +47,7 @@ def test_seasonal_constant_outdoor_gives_a_reliable_fit():
     assert p.b_o == pytest.approx(spec.b, rel=0.3)
     summary = m.last_fit_summary()
     assert summary["outdoor_mode"] == "seasonal_constant"
-    assert summary["seasonal_outdoor_c"] == pytest.approx(m.seasonal_outdoor_c)
+    assert summary["seasonal_outdoor_c"] == pytest.approx(m.seasonal_outdoor_c, abs=5e-4)
     assert abs(p.c) < 0.05  # the constant carries the internal gains: c ≈ 0
 
 

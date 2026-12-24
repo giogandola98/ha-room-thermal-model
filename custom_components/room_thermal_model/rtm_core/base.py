@@ -102,6 +102,8 @@ class Sample:
     # the weather entity's ``cloud_coverage`` in % (None = not reported): the cloud
     # factor of the solar proxy (rtm_core.solar)
     cloud_pct: float | None = None
+    # a window / door sensor of the zone reports open (None = none configured or unknown)
+    window_open: bool | None = None
 
 
 @dataclass(frozen=True)

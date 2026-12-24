@@ -102,7 +102,7 @@ from .features import (
     house_windows,
     nan_array,
     prepare_ring,
-    window_drop_mask,
+    window_mask,
     windows_from_archive,
     windows_from_ring,
 )
@@ -165,7 +165,9 @@ COAST_BAND_Z = 1.2816  # half-width of the central 80 % of a normal error
 COAST_SIGMA_3H_PRIOR = 0.2
 LOW_CONFIDENCE_MINUTES = 24 * 60.0  # predictions beyond 24 h are low_confidence
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
-WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit's ring
+# the live open-window state (spec §3.5): the detector on the newest rows of the ring,
+# with the emitter lag's warm-up (3 τ + the dead time) before them
+WINDOW_LIVE_ROWS = 36  # 3 h
 
 
 # the seasonal outdoor profile: (T_c or None = measured outdoor, daily amplitude K,
@@ -611,15 +613,31 @@ class ZoneModel(ThermalModel):
         self.archive.trim(self.config.archive_days)
         return added
 
-    @staticmethod
-    def _flag_windows(ring: FineRing) -> None:
-        """Mark suspected (unflagged) window openings in the window column of ``ring``,
-        the fit's snapshot (:func:`rtm_core.features.window_drop_mask`); flags are only
-        ever added. The live ring, the store and the archive keep the sensor flags only:
-        the detector is relative to the ring's own falls, a heuristic of each fit."""
-        for k, hit in enumerate(window_drop_mask(ring)):
-            if hit:
-                ring.window[k] = True
+    def _flag_windows(self, ring: FineRing) -> RingPrep | None:
+        """Mark the open windows in the window column of ``ring``, the fit's snapshot
+        (:func:`rtm_core.features.window_mask` with the published parameters: the
+        sensor flags OR-ed with the unflagged openings); flags are only ever added, and
+        the windows that contain a marked row are not fitted. The live ring, the store
+        and the archive keep the sensor flags only: the detector depends on the
+        parameters of each fit (before the first, :meth:`_provisional_params`).
+        Returns the ring's :func:`prepare_ring` with the marks (the fit's windows reuse
+        it; its throttle mask saw the sensor flags only)."""
+        if not len(ring):
+            return None
+        prep = prepare_ring(ring)
+        p, mask_prep = self._params, prep
+        if p is None:
+            p = self._provisional_params(ring, prep)  # None: the detector's floor only
+            # its lag is a guess: the loss alone sets the threshold, not the heat
+            mask_prep = prep._replace(throttled=np.ones(len(ring), dtype=bool))
+        nb = nan_array(ring.neighbor) if p is not None and "neighbor" in p.terms else None
+        sun = self._sun(ring) if p is not None and "solar" in p.terms else None
+        out = self._out(ring) if p is not None else None
+        mask = window_mask(
+            ring, p, ring.window, out=out, nb=nb, sun=sun, prep=mask_prep, fast_air=self._fast_air
+        )
+        ring.window = mask.tolist()
+        return prep._replace(window=mask)
 
     def _trim(self) -> None:
         if self._last_sample_ts is None or self._ring.start_ts is None:
@@ -1044,13 +1062,21 @@ class ZoneModel(ThermalModel):
             days = {k: v - mean for k, v in new.items()}
         return float(tc), float(amp), days
 
-    def _pipeline(self, ring: FineRing, cols: dict[str, np.ndarray], quantum: float):
-        """Window builders of ``ring`` + archive ``cols`` per lag (memoised)."""
+    def _pipeline(
+        self,
+        ring: FineRing,
+        cols: dict[str, np.ndarray],
+        quantum: float,
+        prep: RingPrep | None = None,
+    ):
+        """Window builders of ``ring`` + archive ``cols`` per lag (memoised); ``prep``:
+        the ring's :func:`prepare_ring` when the caller has it."""
         out = self._col(ring, "out")
         nb_a = nan_array(ring.neighbor)
         nb = nb_a if np.isfinite(nb_a).any() else None
         sun = self._sun(ring)
-        prep = prepare_ring(ring)
+        if prep is None:
+            prep = prepare_ring(ring)
         u = self._col(ring, "effort")
         step = ring.step_minutes
         has_archive = len(cols.get("ts", ())) > 0
@@ -1160,9 +1186,8 @@ class ZoneModel(ThermalModel):
         self._last_fit_ts = now_ts
         ring = self._ring.snapshot()  # samples keep arriving while the executor runs
         self._fit_ring, self._fit_cols = ring, {}
-        self._flag_windows(ring)  # the fit's own copy: never the live ring or the archive
-        # the window_suspected diagnostic: a suspected opening in the newest hour
-        self._window_suspected = any(ring.window[-WINDOW_RECENT_ROWS:]) if len(ring) else None
+        # the fit's own copy: never the live ring or the archive
+        prep0 = self._flag_windows(ring)
         self._data_end_at_fit = ring.end_ts
         if ring.start_ts is None or not len(ring):
             self._summary = {"status": "insufficient_data", "rows": 0}
@@ -1183,7 +1208,7 @@ class ZoneModel(ThermalModel):
             self._fit_season = (None, 0.0, {})
         self._fit_cols.pop("out", None)
         self._log_heatups(ring)
-        out, nb, sun, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum)
+        out, nb, sun, prep, q, arch, windows, fit_at = self._pipeline(ring, cols, quantum, prep0)
         old = self._params
         lag = search_lag(
             ring,
@@ -1276,7 +1301,7 @@ class ZoneModel(ThermalModel):
         self._calibration = Calibration.from_log(self.log, now_ts)
         self._exposure = cooling_exposure(ring)
         self._heatups = max(len(detect_heatups(ring)), len(self.log))
-        status = self.status(now)
+        status = self._status(now)
         # the 20 %/day rule needs the readiness evidence; a zone on the seasonal profile
         # (status no_outdoor, which comes first) has it when it would be ready otherwise
         self._was_ready = status == Status.READY or (
@@ -1712,18 +1737,73 @@ class ZoneModel(ThermalModel):
         )
 
     def window_suspected(self) -> bool | None:
-        """A suspected window opening in the newest hour at the last fit (the fit's
-        heuristic, :func:`rtm_core.features.window_drop_mask`); None before a fit."""
-        return getattr(self, "_window_suspected", None)
+        """A window open now (spec §3.5): reported by a window sensor in the newest
+        sample, or an unflagged opening still running on the newest rows of the ring
+        (:func:`rtm_core.features.window_mask` with the published parameters); None
+        without data."""
+        if self._ring.end_ts is None and not self._pending:
+            return None
+        return self._window_now()
+
+    def _provisional_params(self, ring: FineRing, prep: RingPrep) -> ZoneParams | None:
+        """The first fit's parameters for its open-window mask: the base terms fitted on
+        the ring at the middle lag of the emitter's grid (one NNLS, the sensor flags
+        only). The detector's floor alone (1.5 K/h, no model) takes a leaky room's
+        normal cooling for openings (fast_radiator_room: 10 % of the rows, its heat-up
+        MAE out of bounds), and no mask at all lets the openings into the first fit.
+        None when the ring cannot tell (too few windows, no loss): the floor then."""
+        cands = lag_candidates(self.emitter)
+        tau, d = cands[len(cands) // 2]
+        out = self._out(ring)
+        w = windows_from_ring(ring, self._q(ring, (tau, d)), out, None, None, prep=prep)
+        p = fit_zone(w, (), quantum=estimate_quantum(ring), tau_h_min=tau, d_min=d)
+        if p.reason == "too_few_windows" or p.b_o <= 0:
+            return None
+        return p
+
+    @property
+    def _fast_air(self) -> bool:
+        """A convector heats the air directly: its switch-off cools fast for a while
+        (:func:`rtm_core.features.window_mask`)."""
+        return self.emitter == "convector"
+
+    def _window_now(self) -> bool:
+        """:meth:`window_suspected`, memoised per ring end, newest sample and parameters
+        (the status reads it on every update; the ring grows by one row per 5 min)."""
+        newest = self._pending[-1][1].window_open if self._pending else None
+        if newest is not None:
+            return bool(newest)  # the window sensor is the truth when there is one
+        ring, p = self._ring, self._params
+        key = (ring.start_ts, len(ring), id(p))
+        memo = getattr(self, "_window_memo", None)
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        open_now = False
+        if len(ring) > 2:
+            warm = 0
+            if p is not None:
+                warm = int(math.ceil((3.0 * p.tau_h_min + p.d_min) / ring.step_minutes))
+            tail = ring.tail(WINDOW_LIVE_ROWS + warm)
+            nb = nan_array(tail.neighbor) if p is not None and "neighbor" in p.terms else None
+            out = self._out(tail) if p is not None else None
+            # (no sun: the gain only lowers the threshold; the live check stays cautious)
+            mask = window_mask(tail, p, tail.window, out=out, nb=nb, fast_air=self._fast_air)
+            open_now = bool(mask[-1] or mask[-2])  # the last row has no fall of its own
+        self._window_memo = (key, open_now)
+        return open_now
 
     def status(self, now: datetime | None = None) -> Status:
         """The zone's status (spec §3.6, :func:`rtm_core.evaluate.derive_status`); ``now``
         defaults to the newest sample."""
-        return self._status(now)
+        return self._status(now, window=True)
 
-    def _status(self, now: datetime | None = None, *, outdoor_known: bool = False) -> Status:
+    def _status(
+        self, now: datetime | None = None, *, outdoor_known: bool = False, window: bool = False
+    ) -> Status:
         """:meth:`status`; ``outdoor_known`` = as if outdoor data existed (the readiness
-        evidence of a zone on the seasonal profile)."""
+        evidence of a zone on the seasonal profile); ``window``: report ``window_open``
+        (the published status; the readiness evidence and the preheat's confidence
+        ignore a window open now)."""
         ref = ts_of(now) if now is not None else self._last_sample_ts
         cfg = self.config
         # the room sensor has a value now (the newest samples carry one)
@@ -1767,6 +1847,7 @@ class ZoneModel(ThermalModel):
             has_temperature=has_temp,
             had_temperature=self._last_indoor_ts is not None,
             has_outdoor=has_out,
+            window_open=window and has_temp and self._window_now(),
             data_age_s=age,
         )
 
@@ -2230,7 +2311,7 @@ class ZoneModel(ThermalModel):
             reason["status"] = "unreachable" if above else "beyond_horizon"
         reason["capped"] = minutes is not None and minutes > cap
         reason["lead_cap_minutes"] = cap
-        status = self.status()
+        status = self._status()
         return PreheatEstimate(
             minutes=minutes,
             reachable=not above,
@@ -2459,6 +2540,7 @@ class ZoneModel(ThermalModel):
                     s.neighbor_c,
                     s.weather_c,
                     s.cloud_pct,
+                    None if s.window_open is None else int(s.window_open),
                 ]
                 for t, s in self._pending
             ],
@@ -2510,10 +2592,11 @@ class ZoneModel(ThermalModel):
                     nb = row[6] if len(row) > 6 else None
                     wx = row[7] if len(row) > 7 else None
                     cl = row[8] if len(row) > 8 else None
+                    win = None if len(row) <= 9 or row[9] is None else bool(row[9])
                     model._pending.append(
                         (
                             float(t),
-                            Sample(dt_of(float(t)), ind, out, eff, bool(exc), sp, nb, wx, cl),
+                            Sample(dt_of(float(t)), ind, out, eff, bool(exc), sp, nb, wx, cl, win),
                         )
                     )
                 except (TypeError, ValueError, IndexError):

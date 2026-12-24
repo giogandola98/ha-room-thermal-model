@@ -82,8 +82,9 @@ class PreheatNowBinarySensor(RTMEntity, BinarySensorEntity):
 
 
 class WindowSuspectedBinarySensor(RTMEntity, BinarySensorEntity):
-    """Diagnostic: the model suspects an open window (a fall the heat balance does not
-    explain) in the newest hour at its last fit; unknown before the first fit."""
+    """Diagnostic: a window open now (spec §3.5): a window sensor of the zone reports it,
+    or an unflagged opening (a fall faster than the model explains) runs on the newest
+    rows; unknown without data. While on, the status is ``window_open``."""
 
     _attr_device_class = BinarySensorDeviceClass.WINDOW
     _attr_entity_category = EntityCategory.DIAGNOSTIC

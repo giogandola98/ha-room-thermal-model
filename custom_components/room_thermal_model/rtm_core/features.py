@@ -6,9 +6,9 @@
   and checked against the room's climbs by :func:`band_throttles`).
 - :func:`glitch_mask`: isolated indoor jumps that revert within two rows.
 - :func:`ineffective_mask` (part of the throttle mask): heating runs without effect.
-- :func:`window_drop_mask`: unflagged window openings (a fast fall), the facade's guard
-  (:func:`archive_window_mask`: the same for archive hours)
-  until the open-window detector (spec §3.5).
+- :func:`window_mask`: open windows (spec §3.5), reported by a sensor or a fall faster
+  than the model can explain (:func:`modelled_rate`); :func:`archive_window_mask`: the
+  hourly guard for archive hours.
 - :func:`windows_from_ring` / :func:`windows_from_archive`: integral heat-balance windows
   (spec §3.2) for :func:`rtm_core.estimate.fit_zone`; :func:`archive_weights`.
 - :func:`neighbor_mean` / :func:`neighbor_offsets`: the mean of the neighbours that are
@@ -26,7 +26,7 @@ import numpy as np
 from .episodes import heat_runs, learning_effort
 from .lag import hourly_state, lowpass
 from .ring import FineRing
-from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW
+from .types import F_EXCLUDED, F_GLITCH, F_THROTTLE, F_WINDOW, ZoneParams
 
 GLITCH_JUMP_K = 1.5  # an isolated jump larger than this between consecutive rows is a glitch
 MAX_INTERP_HOURS = 3.0  # longest plateau bridged by the change-point interpolation
@@ -40,7 +40,19 @@ BAND_MIN_ROWS = 72  # full-heat rows (6 h) needed inside and outside the band to
 DROP_K = 0.6  # window-drop guard: a fall of this much ...
 DROP_ROWS = 3  # ... within this many rows (15 min) ...
 DROP_REL = 1.5  # ... and by more than this × the room's 99th-percentile 15-minute fall
-DROP_HOLD_ROWS = 24  # rows marked after the lowest point (2 h)
+# open windows (spec §3.5, :func:`window_mask`): a fall faster than the floor or this
+# many times the modelled loss, sustained this many rows, marked until the slope is back
+# within 2x the modelled one (and the end floor), at most this long
+WINDOW_FLOOR_KH = 1.5  # K/h (TRVs: 1.5 K in ~5 min, VTherm: 3 K/h)
+WINDOW_LOSS_MULT = 4.0
+WINDOW_SUSTAIN_ROWS = 2  # 10 min
+WINDOW_END_FLOOR_KH = 1.0  # K/h, a 0.1 K sensor's noise on 10-minute slopes
+WINDOW_MAX_MIN = 60.0
+WINDOW_MIN_DROP_K = 0.5  # an opening's fall in all (a 0.1 K sensor's noise steps: 0.3 K)
+# a heat switch-off: the start threshold + a x (the heat delivered up to POST_HEAT_MIN
+# before, faded with POST_HEAT_TAU_MIN, the time constant of the air, − the heat now)
+POST_HEAT_MIN = 30.0
+POST_HEAT_TAU_MIN = 15.0
 ARCHIVE_DROP_HOLD_H = 2  # archive hours marked after an hour with a suspected opening
 ARCHIVE_DROP_MIN_HOURS = 48  # hours needed for the room's own percentile
 COLD_REF_C = 20.0  # T_ref of the cold-gain term a1·q·(T_ref − T_out) (spec §3.1)
@@ -213,7 +225,7 @@ def archive_window_mask(cols: dict[str, np.ndarray]) -> np.ndarray:
 
     The hour's drop is its fall ``t_start − t_end``, or twice its dip below both ends
     ``min(t_start, t_end) − t_mean`` (an opening that recovered within the hour),
-    whichever is larger. Like :func:`window_drop_mask`, an hour is marked when its drop
+    whichever is larger. An hour is marked when its drop
     exceeds ``DROP_K`` (0.6 K) and ``DROP_REL`` (1.5) × the room's own 99th-percentile
     hourly drop; the hours that start within ``ARCHIVE_DROP_HOLD_H`` (2) hours after it
     are marked too (by timestamp: a gap in the archive ends the hold). With fewer than
@@ -239,52 +251,157 @@ def archive_window_mask(cols: dict[str, np.ndarray]) -> np.ndarray:
     return mark
 
 
-def window_drop_mask(ring: FineRing) -> list[bool]:
-    """Suspected window openings that nobody flagged: the room falls within ``DROP_ROWS``
-    rows (15 min) by at least ``DROP_K`` (0.6 K, 2.4 K/h) and by more than
-    ``DROP_REL`` (1.5) × the room's own 99th-percentile 15-minute fall (a leaky room
-    cools that fast through its envelope after every heat-up); the rows from the fall
-    until ``DROP_HOLD_ROWS`` (2 h) after its lowest point are marked (the walls cooled
-    less than the air: the recovery is not the room's dynamics either). Glitches (an
-    isolated jump that reverts, :func:`glitch_mask`) are left out. A minimal guard until
-    the open-window detector of spec §3.5."""
+def modelled_rate(
+    p: ZoneParams,
+    t: np.ndarray,
+    q: np.ndarray,
+    out: np.ndarray,
+    nb: np.ndarray | None = None,
+    sun: np.ndarray | None = None,
+) -> np.ndarray:
+    """The room's modelled dT/dt (K/h) per row from the zone parameters (spec §3.1):
+    ``a·q + a1·q·(T_ref − T_out) − b_o·(T − T_out) − k_n·(T − T_nb) + c + s·I_sun``, each
+    optional term only when it is in ``p.terms``. NaN where the room, the heat or the
+    outdoor is unknown (a missing neighbour or sun value counts as no exchange / sun)."""
+    rate = p.a * q - p.b_o * (t - out) + p.c
+    if "cold_gain" in p.terms and p.a1:
+        rate = rate + p.a1 * q * (COLD_REF_C - out)
+    if "neighbor" in p.terms and p.k_n and nb is not None:
+        rate = rate - p.k_n * np.nan_to_num(t - nb)
+    if "solar" in p.terms and p.s and sun is not None:
+        rate = rate + p.s * np.nan_to_num(sun)
+    return rate
+
+
+def _sliding_max(x: np.ndarray, rows: int) -> np.ndarray:
+    """``max(x[i − rows .. i])`` per row (rows before the start do not count)."""
+    if rows <= 0 or not len(x):
+        return x.copy()
+    pad = np.concatenate((np.full(rows, -np.inf), x))
+    return np.lib.stride_tricks.sliding_window_view(pad, rows + 1).max(axis=1)
+
+
+def window_mask(
+    ring: FineRing,
+    p: ZoneParams | None,
+    reported: np.ndarray | list[bool] | None,
+    *,
+    out: np.ndarray | None = None,
+    nb: np.ndarray | None = None,
+    sun: np.ndarray | None = None,
+    prep: RingPrep | None = None,
+    fast_air: bool = False,
+) -> np.ndarray:
+    """Open windows per ring row (spec §3.5): the rows a window sensor reported open
+    (``reported``, OR-ed in) and the unflagged openings, a fall faster than the room can
+    cool.
+
+    Row ``i`` is the interval between the indoor points ``i`` and ``i + 1`` (the
+    change-point-interpolated staircase; missing, excluded and glitch points left out).
+    An opening starts where the room falls faster than ``max(WINDOW_FLOOR_KH,
+    WINDOW_LOSS_MULT × the modelled loss)`` (1.5 K/h, 4×) on ``WINDOW_SUSTAIN_ROWS`` (2,
+    10 min) consecutive rows. The modelled loss is ``max(0, −modelled_rate)``
+    (:func:`modelled_rate`, with the heat ``a·q`` at the zone's emitter lag: a fall
+    while the room heats counts in full), without the heat on the rows whose reported
+    effort is not the heat delivered (:func:`throttle_mask`: a throttling valve), and no
+    opening starts where the rate is unknown. It is marked until the 10-minute slope is
+    back within 2× the modelled one (``|slope − rate| ≤ max(WINDOW_END_FLOOR_KH,
+    |rate|)``: a recovery faster than the model after the window closed stays marked
+    too) or for ``WINDOW_MAX_MIN`` (60 min); an opening that lasts longer starts again.
+
+    A heating switch-off is not an opening: right after the heat stops, a room whose air
+    was warmer than its walls falls fast for a while, at up to its heating rate. The
+    start threshold is raised by ``a × (the heat delivered up to POST_HEAT_MIN (30 min)
+    before, faded with POST_HEAT_TAU_MIN (15 min), − the heat now)``, for ``q`` at the
+    lag and for the reported effort, whichever drop is larger (the interpolated
+    staircase can spread the fall over the dead time). With ``fast_air`` (a convector,
+    whose air is heated directly) an opening that starts in those rows must also be fast
+    on one more row (15 min): the air's fast cooling dies out within its time constant,
+    an opening goes on.
+    With ``p`` None (no fit yet) only the floor applies, the end is the fall back under
+    the end floor, and no opening starts within ``POST_HEAT_MIN`` after the reported
+    effort dropped. An episode whose whole fall stays under ``WINDOW_MIN_DROP_K``
+    (0.5 K) is a sensor step, not an opening.
+
+    ``out`` / ``nb`` / ``sun``: the model's outdoor, neighbour and solar columns (default
+    the ring's outdoor sensor, else its weather value; no neighbour, no sun). ``prep``:
+    the ring's :func:`prepare_ring` (computed here when not given; its ``window`` is not
+    read)."""
     n = len(ring)
-    mask = [False] * n
-    glitch = glitch_mask(ring.indoor)
-    ind = [None if g else v for v, g in zip(ring.indoor, glitch, strict=True)]
-    t = nan_array(ind)
-    if n <= DROP_ROWS:
+    mask = np.zeros(n, dtype=bool)
+    if reported is not None:
+        rep = np.asarray(reported, dtype=bool).reshape(-1)[:n]
+        mask[: len(rep)] |= rep
+    if n < WINDOW_SUSTAIN_ROWS + 1:
         return mask
-    falls = t[:-DROP_ROWS] - t[DROP_ROWS:]
-    falls = falls[np.isfinite(falls)]
-    cut = DROP_K
-    if falls.size:
-        cut = max(DROP_K, DROP_REL * float(np.percentile(falls, 99)))
-    k = 0
-    while k < n:
-        t0 = ind[k]
-        if t0 is None:
-            k += 1
+    if prep is None:
+        prep = prepare_ring(ring, throttled=p is not None)
+    step_h = ring.step_minutes / 60.0
+    t = np.where(prep.point_bad, np.nan, prep.t)
+    fall = np.full(n, np.nan)
+    fall[:-1] = (t[:-1] - t[1:]) / step_h  # K/h over row i (points i → i + 1)
+    slope2 = np.full(n, np.nan)
+    slope2[:-2] = (t[2:] - t[:-2]) / (2.0 * step_h)  # 10-minute slope from point i
+    u = np.nan_to_num(nan_array(ring.effort))
+    post_rows = int(round(POST_HEAT_MIN / ring.step_minutes))
+    if p is None:
+        rate = np.zeros(n)
+        loss = np.zeros(n)
+        # no model of the heat: no opening starts within POST_HEAT_MIN after it dropped
+        post = np.zeros(n, dtype=bool)
+        stopped = (_sliding_max(u, post_rows) - u) > SWITCH_DQ
+        start_thr = np.where(stopped, np.inf, WINDOW_FLOOR_KH)
+    else:
+        if out is None:
+            sensor, wx = nan_array(ring.outdoor), nan_array(ring.weather)
+            out = np.where(np.isfinite(sensor), sensor, wx)
+        out = np.asarray(out, dtype=float)
+        d_rows = int(round(p.d_min / ring.step_minutes))
+        q = lowpass(nan_array(ring.effort), p.tau_h_min, d_rows, ring.step_minutes)
+        # a throttling valve: the reported heat was not delivered, the loss alone counts
+        raw = modelled_rate(p, t, np.where(prep.throttled, 0.0, q), out, nb, sun)
+        rate = np.nan_to_num(raw)
+        loss = np.maximum(0.0, -rate)
+        # the heat delivered just before, faded with the air's time constant, over now;
+        # the reported effort too (the change-point interpolation may spread a fall over
+        # the dead time, while the modelled heat is still on)
+        fade = np.exp(-ring.step_minutes / POST_HEAT_TAU_MIN)
+        drop_q = np.zeros(n)
+        for x in (np.nan_to_num(q), u):
+            recent = np.zeros(n)
+            for j in range(1, post_rows + 1):
+                recent[j:] = np.maximum(recent[j:], x[:-j] * fade**j)
+            drop_q = np.maximum(drop_q, recent - x)
+        start_thr = np.maximum(WINDOW_FLOOR_KH, WINDOW_LOSS_MULT * loss) + max(p.a, 0.0) * drop_q
+        post = (drop_q > SWITCH_DQ) & fast_air
+        start_thr = np.where(np.isfinite(raw), start_thr, np.inf)
+    fast = np.nan_to_num(fall, nan=-np.inf) > start_thr
+    # sustained: fast on WINDOW_SUSTAIN_ROWS rows from the start, one more after a heat
+    # switch-off (the air's fast cooling dies out within its time constant)
+    need = np.where(post, WINDOW_SUSTAIN_ROWS + 1, WINDOW_SUSTAIN_ROWS)
+    held = [fast]  # held[r][i]: rows i .. i + r all fast
+    for r in range(1, WINDOW_SUSTAIN_ROWS + 1):
+        nxt = np.zeros(n, dtype=bool)
+        nxt[:-r] = held[-1][:-r] & fast[r:]
+        held.append(nxt)
+    sustained = np.where(post, held[WINDOW_SUSTAIN_ROWS], held[WINDOW_SUSTAIN_ROWS - 1])
+    if p is None:
+        back = np.nan_to_num(-slope2, nan=np.inf) <= WINDOW_END_FLOOR_KH
+    else:
+        back = np.abs(slope2 - rate) <= np.maximum(WINDOW_END_FLOOR_KH, np.abs(rate))
+    longest = int(round(WINDOW_MAX_MIN / ring.step_minutes))
+    done = 0
+    for k in np.flatnonzero(sustained):
+        if k < done:
             continue
-        fall = None
-        for j in range(k + 1, min(n, k + DROP_ROWS + 1)):
-            v = ind[j]
-            if v is not None and t0 - v >= cut:
-                fall = j
-                break
-        if fall is None:
-            k += 1
-            continue
-        low, low_t = fall, ind[fall]
-        j = fall + 1
-        while j < n and (v := ind[j]) is not None and low_t is not None and v <= low_t + 0.05:
-            if v < low_t:
-                low, low_t = j, v
+        j = k + int(need[k])
+        stop = min(n - 1, k + longest)
+        while j < stop and np.isfinite(slope2[j]) and not back[j]:
             j += 1
-        stop = min(n, low + DROP_HOLD_ROWS + 1)
-        for i in range(k, stop):
-            mask[i] = True
-        k = stop
+        if t[k] - np.nanmin(t[k : j + 1]) < WINDOW_MIN_DROP_K:
+            continue  # a sensor step, not an opening
+        mask[k:j] = True
+        done = j
     return mask
 
 
@@ -366,9 +483,10 @@ class RingPrep(NamedTuple):
     throttled: np.ndarray
 
 
-def prepare_ring(ring: FineRing) -> RingPrep:
+def prepare_ring(ring: FineRing, *, throttled: bool = True) -> RingPrep:
     """:class:`RingPrep` of ``ring`` (pass it to :func:`windows_from_ring` and
-    :func:`rtm_core.emitter.search_lag` when building windows for several lags)."""
+    :func:`rtm_core.emitter.search_lag` when building windows for several lags).
+    ``throttled`` False: no throttle mask (all False; a caller that does not need it)."""
     n = len(ring)
     max_rows = int(round(MAX_INTERP_HOURS * 60.0 / ring.step_minutes))
     t = _as_float(interpolate_steps(ring.indoor, ring.excluded, max_rows, GLITCH_JUMP_K), n)
@@ -378,7 +496,11 @@ def prepare_ring(ring: FineRing) -> RingPrep:
         t=t,
         point_bad=np.isnan(t) | excluded | glitch,
         window=np.array(ring.window, dtype=bool).reshape(n),
-        throttled=np.array(throttle_mask(ring), dtype=bool).reshape(n),
+        throttled=(
+            np.array(throttle_mask(ring), dtype=bool).reshape(n)
+            if throttled
+            else np.zeros(n, dtype=bool)
+        ),
     )
 
 

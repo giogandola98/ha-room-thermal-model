@@ -469,7 +469,7 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         return self.hass.config.units.temperature_unit
 
     def _states(self) -> dict[str, State | None]:
-        return {e: self.hass.states.get(e) for e in self.inputs.sample_entities}
+        return {e: self.hass.states.get(e) for e in self.inputs.state_entities}
 
     def _climate_state(self) -> State | None:
         return self.hass.states.get(self.inputs.climate) if self.inputs.climate else None
@@ -1386,6 +1386,11 @@ class RTMCoordinator(DataUpdateCoordinator[ZoneData]):
         if indoor is None and model_status != Status.STALE:
             # the room temperature is missing now (the model sees it a few samples later)
             model_status = str(Status.NO_TEMPERATURE)
+        prev = self.data
+        if model_status == Status.WINDOW_OPEN and prev is not None and prev.preheat is not None:
+            # a window open (spec §3.5): the pre-heat keeps its last value (the room's
+            # fall is not the room's dynamics; the model learns nothing from it either)
+            estimate, lead = prev.preheat, prev.lead_minutes
         never_on = bool(heat_signal and heat_signal.get("never_on"))
         if never_on:
             reasons = (*reasons, ISSUE_HEAT_SIGNAL_NEVER_ON)

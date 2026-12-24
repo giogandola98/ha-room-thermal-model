@@ -146,7 +146,7 @@ available.
 | Weather entity | forecast for the preheat window (hourly → twice daily → daily) and outdoor fallback |
 | Outdoor temperature source | `auto` (default for new zones), `sensor` (the sensor, the weather as fallback; zones set up before 0.6 keep it), `weather` (the weather entity's temperature, the sensor as fallback) or `min` (the lower of the two). An outdoor sensor in direct sun reads several degrees too high by day (never too low), which makes the room look far better insulated than it is. `auto` is immune to it: with a weather entity it uses the weather plus the sensor's mean difference to it at night (last 7 days, sun below −3°), the forecast included; without one it caps the sensor's daytime readings at its shade line (from its sunrise to its sunset reading; before sunset along the mean slope of the last sunny days) + 1 K, but only once the sensor is found in the sun: on 3 of the last 14 days the excess over that line peaked near solar noon and was large already before noon for the sun's height. A shaded sensor's own afternoon warming does not count, so it is left alone. A repair says when the sensor is in the sun. The stored data holds the raw sensor and weather side by side, so a change keeps all data and only refits |
 | Neighbouring room sensors | temperature sensors of the adjacent rooms (the mean of those that currently have a value, each corrected for its usual offset, is used). The form lists the room sensors of your other zones. See [How it works](#how-it-works). When they are added, the neighbour temperatures of data older than the recorder history are rebuilt from the hourly long-term statistics |
-| Window sensors | stored for the open-window detection (used from a later release) |
+| Window sensors | optional window / door contacts (`on` or `open` = open). While one reports open the zone is `window_open`; without them openings are detected from the temperature (see *Open windows* under [How it works](#how-it-works)) |
 | Main window direction | optional, one of eight compass points (also an option). The sun gain is then weighted by how much sun reaches that facade; without it the sun on a horizontal surface is used. See *Sun* under [How it works](#how-it-works) |
 | Arrival sensor | any timestamp sensor (e.g. `sensor.house_next_return_eta` from [Homeward](https://github.com/giogandola98/ha-homeward), offered when present); enables preheat start / preheat now |
 
@@ -218,7 +218,7 @@ the model status and the maturity: it never pre-heats):
 
 | Entity | Content |
 |---|---|
-| `sensor.<zone>_model_status` | **the one entity automations should gate on**: `learning` (no parameters yet; the preheat uses the emitter prior), `provisional` (parameters, but fewer than 5 heat-ups or predictions not yet better than "stays the same"), `ready`, `stale` (no usable data for 7 days), `unreliable` (the plausibility check failed), `no_temperature`, `no_outdoor`, `window_open`. Gate your own automations on `ready` or `provisional`. Attributes `reasons` (e.g. `no_heating_contrast`, `neighbor_lost`, `input_missing`, `heat_signal_never_on`, `sibling_unavailable`), `missing_inputs`, `preheat_reason` (the `reason` of the preheat sensors), `heat_signal_never_on`, `maturity` |
+| `sensor.<zone>_model_status` | **the one entity automations should gate on**: `learning` (no parameters yet; the preheat uses the emitter prior), `provisional` (parameters, but fewer than 5 heat-ups or predictions not yet better than "stays the same"), `ready`, `stale` (no usable data for 7 days), `unreliable` (the plausibility check failed), `no_temperature`, `no_outdoor`, `window_open` (a window is open now, reported by a window sensor or detected; the preheat minutes keep their last value meanwhile). Gate your own automations on `ready` or `provisional`. Attributes `reasons` (e.g. `no_heating_contrast`, `neighbor_lost`, `input_missing`, `heat_signal_never_on`, `sibling_unavailable`), `missing_inputs`, `preheat_reason` (the `reason` of the preheat sensors), `heat_signal_never_on`, `maturity` |
 | `sensor.<zone>_preheat_minutes` | minutes of heating needed to reach the target (central estimate, corrected on real heat-ups); unknown while learning, when unreachable or without outdoor data (attribute `reason`, e.g. `unreachable`, `no_outdoor`). Attributes `minutes_p50`, `minutes_p80`, `minutes_p90` (calibrated quantiles), `scenario` (the house scenario actually simulated: `together`, `alone`, or `frozen` while the zone has no validated model of the rest of the house; see [House scenario](#house-scenario)), `minutes_alone` / `minutes_together` (the heat-up under each scenario; empty without that model), `minutes_p80` / `minutes_p90` are never below `minutes_together`, `confidence` (`high` = ready, `medium` = provisional, `low` otherwise), `capped`, `minutes_full_power`, `band_correction_minutes` |
 | `sensor.<zone>_hold_cost` | K/h the zone loses at the target at the current outdoor temperature (what heating must supply to hold it); attribute `duty_percent` = share of full heating power |
 | `sensor.<zone>_max_reachable_temperature` | highest temperature reachable at the outdoor temperature averaged over the preheat window, capped at the climate's `max_temp` (30 °C when unknown); unknown while the model is unreliable (attribute `reliable`); the uncapped model value is in the `details` attribute of the preheat sensor as `t_infinity_c` |
@@ -228,7 +228,7 @@ the model status and the maturity: it never pre-heats):
 | `sensor.<zone>_arrival_temperature` | temperature expected at the arrival without preheating, not below the setback setpoint (only with an arrival sensor; unknown while the model is unreliable). Attributes `low_c` / `high_c` (the band the arrival temperature falls in 8 times out of 10; it widens with the time to the arrival), `with_preheat_c` (the temperature at the arrival when the preheat starts at preheat start: the target when it is reached in time, lower when the target is unreachable or the start is limited by the longest preheat; empty for an unheated zone), `low_confidence` (true when the arrival is more than 24 h ahead: the part of the prediction with the least evidence) |
 | `sensor.<zone>_time_constant`, `_heating_rate`, `_dead_time` | diagnostic: learnt parameters; **unknown while the model is unreliable** (attribute `reliable`, the raw value in `raw_value`). With neighbouring rooms the time constant is the total one (1/(b_o + k_n)) and has the attributes `neighbor_weight`, `outdoor_time_constant_hours` and `neighbor_time_constant_hours`; the time constant and the dead time also show `emitter_lag_minutes` |
 | `sensor.<zone>_outdoor_used` | diagnostic, disabled by default: the outdoor temperature the model uses now; attributes `sensor_c`, `weather_c`, `outdoor_mode`, `offset_k` (night offset sensor − weather), `sun_excess_k` (the sensor's daytime excess on the third sunniest of the last 14 days) and `sun_exposed` (empty until measured) |
-| `binary_sensor.<zone>_window_suspected` | diagnostic, disabled by default: on when the last fit suspected an open window in the newest hour (a fall the heat balance does not explain); unknown before the first fit |
+| `binary_sensor.<zone>_window_suspected` | diagnostic, disabled by default: on while a window is open now, reported by a window sensor or detected from a fall faster than the model explains (the same condition as the status `window_open`); unknown without data |
 
 ### House scenario
 
@@ -414,13 +414,29 @@ measured quantities; the parameters come from a weighted non-negative least-squa
 heat loss, hours with it on teach heating power. Archive hours weigh
 `max(0.15, 0.5^(age / 60 days))`, so old seasons keep counting with a floor. Windows are
 left out when they contain missing data, an excluded period, a sensor glitch (a jump of
-more than 1.5 K), a suspected open window, or a throttling thermostatic valve (reported
+more than 1.5 K), an open window (below), or a throttling thermostatic valve (reported
 heating while the room sits just below its setpoint without climbing, or heating that
 has no effect). The emitter
 lag (`τ_h`, `d`) is chosen on a small grid by the 3-hour forecast error on the fine
 record; a longer lag must win by 2 %. The neighbour exchange and the optional terms are
 kept only when they lower the cross-validated forecast error by at least 3 %. The fit
 takes under a second and runs every hour in the background.
+
+**Open windows.** A window sensor that reports open marks the time it is open. Without
+one (or when it misses an opening), a fall faster than `max(1.5 K/h, 4 × the modelled
+loss)` for at least 10 minutes marks an opening, until the 10-minute slope is back
+within twice the modelled one (a fast recovery once it is closed stays marked too), for
+at most an hour at a time. The modelled loss is how fast the fitted model says the room
+should cool right now, heat included: a fall while the heating is on counts in full,
+while the valve throttles the heat does not count. Right after the heat stops, a room
+whose air was warmer than its walls falls fast for a while: the threshold is raised by
+the heating rate × the heat that just stopped (fading over 15 minutes), and a convector
+zone needs the fall to last 15 minutes. A fall of less than 0.5 K in all is a sensor
+step, not an opening. The first fit masks with provisional parameters (the base model
+fitted once on the same rows); before any fit the live state uses only the 1.5 K/h
+floor, and no opening starts within 30 minutes of the heating stopping. Marked rows are
+left out of learning. While a window is open now the status is `window_open` and
+`preheat_minutes` keeps its last value.
 
 **Stability and plausibility.** Parameters are published only when they are plausible
 (full heating settles 3–80 K above the surroundings; total loss rate between 1/500 and 1
@@ -489,8 +505,14 @@ selection follows Bacher & Madsen (2011).
   (it then also predicts with clear sky). When the forecast has no cloud coverage and
   the weather entity reported none in the last outdoor gap, predictions use clear sky,
   which overstates the sun on a cloudy day. The main window direction is a single facade;
-  a corner room with two is best left unset. Open windows are detected from the
-  temperature drop only.
+  a corner room with two is best left unset.
+- **Open windows without a sensor** are seen only as a fall: an opening while the
+  heating is on and the room still warms, or a slow one (on a synthetic leaky room,
+  falls under ~6 K/h with the heating off), is not detected; on the synthetic rooms
+  about 84 % of 1–3 K openings are. The live state needs two 5-minute rows of fall, so
+  `window_open` comes 10–15 minutes after the window opened (at once with a sensor).
+  Before the first fit, the live state has only the 1.5 K/h floor: a room that cools
+  faster than that can read as an open window for a while.
 - The heating effort from `hvac_action` is on/off; a real valve-opening sensor gives more
   precise results.
 - Without an outdoor source, preheat estimates fall back to a seasonal profile and cannot

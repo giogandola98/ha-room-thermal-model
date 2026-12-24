@@ -237,7 +237,7 @@ class ZoneInputs:
     heat_source_power: str | None = None  # numeric power sensor of the heat source
     unheated: bool = False  # room without its own heat source (u ≡ 0)
     emitter_type: str = DEFAULT_EMITTER_TYPE
-    window_sensors: tuple[str, ...] = ()  # stored for the window detection (Task 7.x)
+    window_sensors: tuple[str, ...] = ()  # window / door contacts: reported openings
     window_direction: str | None = None  # main window direction (solar proxy), None = unset
 
     @classmethod
@@ -310,6 +310,13 @@ class ZoneInputs:
         if self.window_direction is not None:
             extra.append(f"@window={self.window_direction}")
         return sorted(self.sample_entities) + extra
+
+    @property
+    def state_entities(self) -> list[str]:
+        """Entities whose states a sample reads: the sample entities and the window
+        sensors (the window sensors stay out of the signature: adding one keeps the
+        parameters)."""
+        return list(dict.fromkeys([*self.sample_entities, *self.window_sensors]))
 
     @property
     def all_entities(self) -> list[str]:
@@ -520,6 +527,21 @@ def weather_cloud(inputs: ZoneInputs, states: dict[str, State | None]) -> float 
     return to_float(state.attributes.get("cloud_coverage"))
 
 
+WINDOW_OPEN_STATES = frozenset({"on", "open"})
+
+
+def window_open(inputs: ZoneInputs, states: dict[str, State | None]) -> bool | None:
+    """Whether a window / door sensor of the zone reports open (``on``, or ``open`` for
+    a cover-like entity): True when any does, False when every valid one is closed, None
+    without window sensors or when none has a valid state (spec §3.5)."""
+    known = [
+        s.state in WINDOW_OPEN_STATES
+        for e in inputs.window_sensors
+        if _valid(s := states.get(e)) and s is not None
+    ]
+    return any(known) if known else None
+
+
 def outdoor_temperature(
     inputs: ZoneInputs, states: dict[str, State | None], system_unit: str
 ) -> float | None:
@@ -621,4 +643,5 @@ def build_sample(
         excluded=(inputs.climate is not None and not _valid(climate)) or climate_cooling(climate),
         setpoint_c=climate_target(climate, system_unit),
         neighbor_c=neighbor_temperature(inputs, states, ts, max_age, gaps, neighbor_offsets),
+        window_open=window_open(inputs, states),
     )
