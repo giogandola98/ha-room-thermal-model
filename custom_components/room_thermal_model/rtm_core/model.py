@@ -145,6 +145,11 @@ DIURNAL_AMPS_K = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 # a prediction carries the newest day's level
 DAY_LEVEL_ITERATIONS = 3
 NO_OUTDOOR_BAND = 2.0  # quantile spread (p80 − p50, p90 − p50) × this without outdoor
+# arrival_temperature band (spec §3.3/§3.7, Task 6.3): a p10–p90 band around the coast,
+# σ(h) = σ_3h·√(h/3 h) with σ_3h the rolling-origin 3-hour RMSE, a prior before it
+COAST_BAND_Z = 1.2816  # half-width of the central 80 % of a normal error
+COAST_SIGMA_3H_PRIOR = 0.2  # K (prototype coast RMSE 0.25–0.37 K at 12 h → ≈ 0.15 at 3 h)
+LOW_CONFIDENCE_MINUTES = 24 * 60.0  # predictions beyond 24 h are low_confidence
 CONFIDENCE = {Status.READY: "high", Status.PROVISIONAL: "medium"}
 WINDOW_RECENT_ROWS = 12  # window_suspected looks at the newest hour of the fit's ring
 
@@ -1154,6 +1159,44 @@ class ZoneModel(ThermalModel):
             w=w,
         )
 
+    def heat_hours(self) -> np.ndarray:
+        """This zone's hourly emitter state, for the house signal of the zones that have it
+        as a sibling (Task 6.3, :meth:`set_house_signal`): ``(n, 2)`` rows ``(UTC epoch s
+        of the hour start, hour mean of q)``, the archive hours before the ring and the
+        ring's complete hours, exactly the ``q`` the zone fits itself with
+        (:meth:`_house_data`: at the emitter lag of the published parameters; without
+        parameters the stored ``q_mean`` and the raw effort). An hour without data is
+        NaN. Unscaled: the receiving zone derives the siblings' duty itself."""
+        p = self._params
+        lag = None if p is None else (p.tau_h_min, p.d_min)
+        ring = self._ring
+        ts_parts: list[np.ndarray] = []
+        q_parts: list[np.ndarray] = []
+        cols = self._archive_cols(ring.start_ts)
+        if len(cols.get("ts", ())):
+            if lag is None:
+                q = np.asarray(cols["q_mean"], dtype=float)
+            else:
+                q, _, _ = archive_q(cols, *lag, error=False)
+            ts_parts.append(np.asarray(cols["ts"], dtype=float))
+            q_parts.append(np.asarray(q, dtype=float))
+        per = int(round(60.0 / ring.step_minutes))
+        if ring.start_ts is not None and len(ring) >= per and 60.0 % ring.step_minutes == 0:
+            k0 = int((-ring.start_ts % 3600.0) // ring.step_s)  # first row of a full hour
+            hours = (len(ring) - k0) // per
+            if hours > 0:
+                sl = slice(k0, k0 + hours * per)
+                x = np.asarray(self._q(ring, lag), dtype=float)[sl].reshape(hours, per)
+                cnt = np.isfinite(x).sum(axis=1)
+                with np.errstate(invalid="ignore"):
+                    hq = np.where(cnt > 0, np.nansum(x, axis=1) / np.maximum(cnt, 1), np.nan)
+                ts_parts.append(self._ring_ts(ring)[sl][::per])
+                q_parts.append(hq)
+        if not ts_parts:
+            return np.empty((0, 2))
+        out = np.column_stack([np.concatenate(ts_parts), np.concatenate(q_parts)])
+        return out[np.argsort(out[:, 0], kind="stable")]
+
     def _fit_house(
         self,
         ring: FineRing,
@@ -1820,7 +1863,9 @@ class ZoneModel(ThermalModel):
             minutes_p90=p90,
             minutes_alone=alone,
             minutes_together=together,
-            scenario=scen,
+            # the scenario simulated: frozen without an enabled node or beyond the
+            # validated horizons (Task 6.2 concern 7), else the request
+            scenario=used,
             confidence="low" if wide else CONFIDENCE.get(status, "low"),
         )
 
@@ -1846,6 +1891,68 @@ class ZoneModel(ThermalModel):
             p, self.house, start_c, self._inputs(p, out_fn, floor, now), None, m, scen
         )
         return float(np.interp(m, np.arange(len(traj)) * 5.0, traj))
+
+    def coast_band(
+        self,
+        now: datetime,
+        minutes: float,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+    ) -> float | None:
+        """Half-width (K) of the p10–p90 band of the coast ``minutes`` ahead (spec §3.3:
+        a horizon-dependent band; Task 6.3): ``COAST_BAND_Z · σ_3h · √(minutes / 180)``,
+        ``σ_3h`` the rolling-origin 3-hour RMSE (``COAST_SIGMA_3H_PRIOR`` before there is
+        one), × ``NO_OUTDOOR_BAND`` on the seasonal outdoor profile. ``None`` when
+        :meth:`coast` has no value."""
+        p = self._params
+        if p is None or not p.reliable:
+            return None
+        _, source = self._outdoor_fn(now, outdoor_c, forecast)
+        sigma = self._rolling.get("rmse_3h")
+        if not isinstance(sigma, (int, float)) or not math.isfinite(sigma):
+            sigma = COAST_SIGMA_3H_PRIOR
+        half = COAST_BAND_Z * float(sigma) * math.sqrt(max(0.0, float(minutes)) / 180.0)
+        return half * (NO_OUTDOOR_BAND if source == "seasonal_constant" else 1.0)
+
+    def arrival_with_preheat(
+        self,
+        now: datetime,
+        start_c: float,
+        target_c: float,
+        arrival: datetime,
+        start_min: float,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+        max_c: float | None = None,
+        scenario: str = "auto",
+        *,
+        floor_c: float | None = None,
+    ) -> float | None:
+        """Room temperature at ``arrival`` when full heating starts ``start_min`` minutes
+        from now (the pre-heat start; ≤ 0: now) and the thermostat then holds the target
+        (Task 6.3, spec §3.7 ``with_preheat_c``): the simulated heat-up, not above the
+        target (``max_c`` caps it too), never below the coast (a room that coasts above
+        the target is not cooled). Same scenario rule as :meth:`latest_start`. ``None``
+        without usable parameters or outdoor data."""
+        p = self._params
+        if p is None or not p.reliable:
+            return None
+        out_fn, _ = self._outdoor_fn(now, outdoor_c, forecast)
+        if out_fn is None:
+            return None
+        total = max(0.0, (arrival - now).total_seconds() / 60.0)
+        scen = effective_scenario(self.house, total, self._scenarios(scenario))
+        floor = floor_c if floor_c is not None and floor_c < start_c else None
+        inp = self._inputs(p, out_fn, floor, now)
+
+        def at_arrival(plan: Plan | None) -> float:
+            traj = trajectory(p, self.house, start_c, inp, plan, total, scen)
+            return float(np.interp(total, np.arange(len(traj)) * 5.0, traj))
+
+        t_cool = at_arrival(None)
+        t_heat = at_arrival(Plan(max(0.0, float(start_min))))
+        hold = target_c if max_c is None else min(target_c, max_c)
+        return max(t_cool, min(t_heat, hold))
 
     def latest_start(
         self,

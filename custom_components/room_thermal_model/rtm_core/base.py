@@ -203,13 +203,15 @@ class ThermalModel(ABC):
         forecast: Sequence[ForecastPoint] = (),
         max_c: float | None = None,
         quantile: float | None = None,
+        scenario: str = "auto",
     ) -> PreheatEstimate:
         """Minutes of heating (starting now at full effort) to reach ``target_c``.
 
         ``max_c`` caps the maximum reachable temperature (e.g. the climate's
         ``max_temp``); the model applies its own default ceiling when None. ``minutes`` is
         the central estimate, or the ``quantile`` (e.g. 0.8: done in time 4 times out of
-        5) when given.
+        5) when given. ``scenario``: the house scenario (``together`` / ``alone``;
+        ``auto`` = the model's choice); models without a companion node ignore it.
         """
 
     @abstractmethod
@@ -227,6 +229,40 @@ class ThermalModel(ABC):
         ``floor_c``: the thermostat holds this setpoint (a setback), so the room does not
         cool below it. None when the model is not usable (not fitted, unreliable).
         """
+
+    def coast_band(
+        self,
+        now: datetime,
+        minutes: float,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+    ) -> float | None:
+        """Half-width (K) of the band around :meth:`coast` ``minutes`` ahead; ``None``
+        when the model has none (this default)."""
+        return None
+
+    def arrival_with_preheat(
+        self,
+        now: datetime,
+        start_c: float,
+        target_c: float,
+        arrival: datetime,
+        start_min: float,
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint] = (),
+        max_c: float | None = None,
+        scenario: str = "auto",
+        *,
+        floor_c: float | None = None,
+    ) -> float | None:
+        """Temperature at ``arrival`` with full heating from ``start_min`` minutes from
+        now; ``None`` when the model cannot simulate it (this default)."""
+        return None
+
+    def heat_hours(self) -> Any:
+        """The zone's hourly emitter state as ``(n, 2)`` rows ``(hour start, q)`` for its
+        siblings' house signal; ``None`` when the model keeps none (this default)."""
+        return None
 
     def roll_up(self) -> int:
         """Move the complete hours of the fine data into the long-term archive (hourly,
@@ -269,7 +305,9 @@ class ThermalModel(ABC):
         integration tests' ``FakeModel``.
         """
         total = (arrival - now).total_seconds() / 60.0
-        estimate = self.preheat(now, start_c, target_c, outdoor_c, forecast, max_c)
+        estimate = self.preheat(
+            now, start_c, target_c, outdoor_c, forecast, max_c, scenario=scenario
+        )
         goal = target_c
         if estimate.minutes is None:
             if (
@@ -279,11 +317,15 @@ class ThermalModel(ABC):
             ):
                 return None
             goal = estimate.max_reachable_c - margin_k
-            estimate = self.preheat(now, start_c, goal, outdoor_c, forecast, max_c)
+            estimate = self.preheat(
+                now, start_c, goal, outdoor_c, forecast, max_c, scenario=scenario
+            )
             if estimate.minutes is None:
                 return 0.0  # already near the maximum: start now
         if quantile is not None:
-            estimate = self.preheat(now, start_c, goal, outdoor_c, forecast, max_c, quantile)
+            estimate = self.preheat(
+                now, start_c, goal, outdoor_c, forecast, max_c, quantile, scenario
+            )
             if estimate.minutes is None:
                 return None
         assert estimate.minutes is not None
