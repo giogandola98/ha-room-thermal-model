@@ -21,17 +21,30 @@ before 0.6.0 are described on the
   the outdoor temperature is the weather entity's plus the mean difference to the
   outdoor sensor at night (the last 7 days, sun below −3°): the forecast source
   calibrated on the local sensor, so sun on the sensor no longer shortens the learnt
-  time constant. The weather forecast gets the same offset. Without a weather entity the
-  sensor's daytime readings are capped by the line between its sunrise and sunset
-  readings + 1 K while the sensor is found in the sun.
-- Repair `outdoor_sun_exposure` (informational): the outdoor sensor read more than 3 K
-  above the weather (or, without one, above its sunrise–sunset line) on at least 3 of the
-  last 14 days; it shows the measured excess. In `auto` nothing needs doing; in another
-  mode it suggests `auto`.
+  time constant. The weather forecast gets the same offset. A week without nights with
+  both values keeps the last offset.
+- Without a weather entity, `auto` caps the sensor's daytime readings by its *shade line*
+  + 1 K, but only once the sensor is found in the sun: on at least 3 of the last 14 days
+  its excess over the line from its sunrise to its sunset reading peaked within 1.5 h of
+  solar noon and, before noon and normalised by the sun's height (÷ sin elevation),
+  exceeded 9 K. The air's own afternoon warming does not count (a shaded sensor's
+  excess peaks later and stays small before noon), so a shaded sensor is left as it is.
+  Before today's sunset reading the line follows the mean sunrise→sunset slope of the
+  sunny days of the last week (no such day: no cap).
+- Repair `outdoor_sun_exposure` (informational, with hysteresis): raised when the
+  outdoor sensor is found in the sun (more than 3 K above the weather on 3 of the last 14
+  days, or the shade-line rule above), cleared once its sun excess has stayed below 2 K
+  for 3 days in a row; an ignored issue stays ignored until then. It shows the measured
+  excess. In `auto` nothing needs doing; in another mode it suggests `auto`.
 - `sensor.<zone>_outdoor_used` attributes `offset_k`, `sun_excess_k` and `sun_exposed`.
 
 ### Changed
 
+- Zones set up with 0.6.0b0 in `auto` (the default for new zones there) change on
+  upgrade: their outdoor temperature becomes the calibrated weather (or the capped
+  sensor), so their heat-up minutes, coasts and parameters move, most where the sensor
+  gets sun. `sensor.<zone>_outdoor_used` shows that value, and the forecast used by
+  the pre-heat carries the night offset.
 - The stored outdoor columns are the raw outdoor sensor and the raw weather value side
   by side (the weather column was empty before); the outdoor mode is applied when the
   model reads them. Changing the outdoor mode or the outdoor sources no longer clears
@@ -47,9 +60,13 @@ before 0.6.0 are described on the
   re-import and no extra refit on upgrade. A zone in `min` because its sensor gets sun
   may switch to `auto`.
 - A downgrade to 0.6.0b0 keeps working: this version only adds store keys (the outdoor
-  calibration, a weather value per pending sample). 0.6.0b0 then reads the raw sensor
-  where it stored the combined value.
-
+  calibration, a weather value per pending sample). But 0.6.0b0 reads the raw sensor
+  where it stored the combined value, in every row this version wrote (the 14-day ring
+  and the hourly archive). For a zone in `weather` or `min` whose sensor gets sun that
+  is as if it were in `sensor`: on a sunny synthetic room the outdoor loss falls by
+  about 55 % (a shaded sensor: about 1 %). After such a downgrade run the `retrain`
+  service with `replace` to rebuild from the recorder history (older data is then
+  lost).
 - The `scenario` attribute of `sensor.<zone>_preheat_minutes` is the scenario actually
   simulated: `together` or `alone` once the house model is validated, `frozen`
   otherwise (it was always `frozen` before). Without a validated house model the
