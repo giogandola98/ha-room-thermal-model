@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 LANGUAGES = ("en", "it", "fr", "de")
-DEFAULT_FOLDER = Path(__file__).resolve().parents[1] / "custom_components" / "room_thermal_model"
+DEFAULT_FOLDER = Path(__file__).resolve().parents[1] / "custom_components" / "heatcast"
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 

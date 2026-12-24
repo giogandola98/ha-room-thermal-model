@@ -13,7 +13,7 @@ from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from custom_components.room_thermal_model.rtm_core.synthetic import generate, radiator_room
+from custom_components.heatcast.rtm_core.synthetic import generate, radiator_room
 
 from .conftest import ARRIVAL, CLIMATE, SLUG, climate_attrs, make_entry, set_inputs, setup_entry
 

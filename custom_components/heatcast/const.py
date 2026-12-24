@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Final
 
-DOMAIN: Final = "room_thermal_model"
+DOMAIN: Final = "heatcast"
 NAME: Final = "Heatcast"
 
 # Config entry data (one entry per zone)

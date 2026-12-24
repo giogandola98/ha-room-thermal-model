@@ -1,6 +1,6 @@
 """Persistent storage of a zone: two Store files and the v0.5 backup (spec §3.8).
 
-* ``room_thermal_model.<entry_id>`` — main store **2.1**, small, saved as before::
+* ``heatcast.<entry_id>`` — main store **2.1**, small, saved as before::
 
     {
       "schema": 2,
@@ -15,14 +15,14 @@
       "backup_ok_hours": 0 | null  # successful hourly runs since; the backup goes at 720
     }
 
-* ``room_thermal_model.<entry_id>.archive`` — archive store **1.1**:
+* ``heatcast.<entry_id>.archive`` — archive store **1.1**:
   ``{"schema": 1, "format": 2, "archive": base64(zlib(compact JSON of
   HourlyArchive.to_dict()))}`` (two years ≈ 0.2 MB instead of ≈ 3 MB of JSON lists),
   saved at most hourly (delayed) and on stop, atomically; encoded in the executor when
   written and decoded in the executor when read. In memory (coordinator, migration) the
   document is the decoded ``{"schema": 1, "archive": {...}}``; ``format`` absent = that
   plain form (development builds);
-* ``room_thermal_model.<entry_id>.v1_backup`` — the untouched v0.5 document (store 1.x),
+* ``heatcast.<entry_id>.v1_backup`` — the untouched v0.5 document (store 1.x),
   written once by the upgrade.
 
 Every file is read with a read-only reader that accepts any version (so a load never

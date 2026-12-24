@@ -113,6 +113,7 @@ from .const import (
     WINDOW_DIRECTIONS,
 )
 from .inputs import ZoneInputs
+from .legacy import CONF_LEGACY_ENTRY_ID, legacy_entry
 
 ROOM_KEYS = (CONF_ZONE_NAME, CONF_ROOM_SENSOR, CONF_CLIMATE, CONF_EMITTER_TYPE)
 HEATING_KEYS = (CONF_CLIMATE, CONF_HEAT_SOURCE, CONF_EFFORT_SENSOR, CONF_SOURCE_POWER)
@@ -429,6 +430,28 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_HOUSE_SCENARIO: DEFAULT_HOUSE_SCENARIO,
         }
         return self.async_create_entry(title=name, data=data, options=options)
+
+    async def async_step_import(self, import_data: dict[str, Any]) -> ConfigFlowResult:
+        """A zone of the former domain ``room_thermal_model``: the same title, data, options
+        and unique id; the entry takes over the old zone at its setup
+        (:func:`custom_components.heatcast.legacy.async_adopt_legacy`)."""
+        from . import migrate_entry_payload  # noqa: PLC0415 - the package imports this module
+
+        old = legacy_entry(self.hass, import_data[CONF_LEGACY_ENTRY_ID])
+        if old is None:
+            return self.async_abort(reason="legacy_missing")
+        if (old.version, old.minor_version) > (CONFIG_VERSION, CONFIG_MINOR_VERSION):
+            return self.async_abort(reason="legacy_newer")
+        data, options = migrate_entry_payload(
+            old.version, old.minor_version, dict(old.data), dict(old.options)
+        )
+        await self.async_set_unique_id(
+            old.unique_id or data.get(CONF_CLIMATE) or data[CONF_ROOM_SENSOR]
+        )
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(
+            title=old.title, data={**data, CONF_LEGACY_ENTRY_ID: old.entry_id}, options=options
+        )
 
     @staticmethod
     @callback

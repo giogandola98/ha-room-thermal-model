@@ -82,7 +82,9 @@
     },
     "abort": {
       "already_configured": "This zone is already configured.",
-      "reconfigure_successful": "Zone updated."
+      "reconfigure_successful": "Zone updated.",
+      "legacy_missing": "The old Room Thermal Model zone no longer exists.",
+      "legacy_newer": "The old Room Thermal Model zone was saved by a newer release: update Heatcast first."
     }
   },
   "options": {

@@ -14,7 +14,7 @@ retrain:
       required: false
       selector:
         config_entry:
-          integration: room_thermal_model
+          integration: heatcast
 backfill_statistics:
   fields:
     days:
@@ -34,7 +34,7 @@ backfill_statistics:
       required: false
       selector:
         config_entry:
-          integration: room_thermal_model
+          integration: heatcast
 reset:
   fields:
     entity_id:
@@ -46,7 +46,7 @@ reset:
       required: false
       selector:
         config_entry:
-          integration: room_thermal_model
+          integration: heatcast
 export_diagnostics:
   fields:
     anonymize:
@@ -63,4 +63,4 @@ export_diagnostics:
       required: false
       selector:
         config_entry:
-          integration: room_thermal_model
+          integration: heatcast

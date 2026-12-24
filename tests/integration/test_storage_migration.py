@@ -30,7 +30,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
-from custom_components.room_thermal_model.const import (
+from custom_components.heatcast.const import (
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_OUTDOOR_SENSOR,
@@ -39,8 +39,8 @@ from custom_components.room_thermal_model.const import (
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.room_thermal_model.rtm_core.archive import HourlyArchive
-from custom_components.room_thermal_model.storage import decode_archive_doc
+from custom_components.heatcast.rtm_core.archive import HourlyArchive
+from custom_components.heatcast.storage import decode_archive_doc
 
 from .conftest import ARRIVAL, SLUG, ZONE, climate_attrs
 
@@ -787,7 +787,7 @@ async def test_the_upgrade_runs_in_the_executor(
     import threading
     from unittest.mock import patch
 
-    from custom_components.room_thermal_model import storage
+    from custom_components.heatcast import storage
 
     freezer.move_to(NOW)
     set_states(hass)

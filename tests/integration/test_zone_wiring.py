@@ -16,14 +16,14 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.room_thermal_model.adapters import (
+from custom_components.heatcast.adapters import (
     AdapterCache,
     ClimateAction,
     ClimateFallback,
     SourcePower,
     VThermPower,
 )
-from custom_components.room_thermal_model.const import (
+from custom_components.heatcast.const import (
     CONF_ARRIVAL_SENSOR,
     CONF_EMITTER_TYPE,
     CONF_ROOM_SENSOR,
@@ -32,8 +32,8 @@ from custom_components.room_thermal_model.const import (
     DOMAIN,
     HISTORY_MERGE_VERSION,
 )
-from custom_components.room_thermal_model.history import reduce_states
-from custom_components.room_thermal_model.inputs import ZoneInputs, build_sample
+from custom_components.heatcast.history import reduce_states
+from custom_components.heatcast.inputs import ZoneInputs, build_sample
 
 from .conftest import (
     ARRIVAL,
@@ -235,7 +235,7 @@ async def test_vtherm_zone_is_re_merged_through_the_adapter(
         return reduce_states(inputs, C, [rows], T0 + timedelta(minutes=10))
 
     with patch(
-        "custom_components.room_thermal_model.coordinator.async_load_zone_history",
+        "custom_components.heatcast.coordinator.async_load_zone_history",
         side_effect=history,
     ):
         await setup_entry(hass, entry)

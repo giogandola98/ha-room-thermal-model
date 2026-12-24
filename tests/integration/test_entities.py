@@ -13,14 +13,14 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.room_thermal_model.const import (
+from custom_components.heatcast.const import (
     CONF_ARRIVAL_SENSOR,
     CONF_EMITTER_TYPE,
     CONF_ROOM_SENSOR,
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.room_thermal_model.rtm_core.base import PreheatEstimate
+from custom_components.heatcast.rtm_core.base import PreheatEstimate
 
 from .conftest import ARRIVAL, ROOM, SLUG, ZONE, make_entry, set_inputs, setup_entry
 

@@ -43,6 +43,7 @@ from .const import (
 )
 from .coordinator import RTMConfigEntry, RTMCoordinator
 from .diagnostics import async_build_diagnostics
+from .legacy import async_adopt_legacy, async_start_legacy_import
 from .registry import async_get_registry
 from .repairs import async_delete_zone_issues
 from .storage import RTMStorage
@@ -106,7 +107,8 @@ def _target_entries(hass: HomeAssistant, call: ServiceCall) -> list[RTMConfigEnt
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register services (once, independent of config entries)."""
+    """Register services (once, independent of config entries) and import the zones of
+    the former domain ``room_thermal_model``."""
 
     async def _retrain(call: ServiceCall) -> ServiceResponse:
         result: dict[str, Any] = {}
@@ -171,21 +173,34 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=EXPORT_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
+    async_start_legacy_import(hass)
     return True
 
 
+def migrate_entry_payload(
+    version: int, minor: int, data: dict[str, Any], options: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Config entry data and options of version ``version.minor`` brought to the current
+    version: 1.1 (v0.5) → 1.2 (spec §3.8), ``climate_entity`` becomes optional and the
+    new keys take their defaults: ``emitter_type`` radiator (data), ``house_scenario`` auto
+    (option). Also used for the zones imported from ``room_thermal_model``."""
+    data, options = {**data}, {**options}
+    if version == 1 and minor < 2:
+        data.setdefault(CONF_EMITTER_TYPE, DEFAULT_EMITTER_TYPE)
+        options.setdefault(CONF_HOUSE_SCENARIO, DEFAULT_HOUSE_SCENARIO)
+    return data, options
+
+
 async def async_migrate_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
-    """Config entry 1.1 (v0.5) → 1.2 (spec §3.8): ``climate_entity`` becomes optional and
-    the new keys take their defaults: ``emitter_type`` radiator (data), ``house_scenario``
-    auto (option). The outdoor mode, the inputs, every existing option and the entity
-    registry are unchanged. A newer entry is refused."""
+    """Bring an older config entry to the current version (:func:`migrate_entry_payload`).
+    The outdoor mode, the inputs, every existing option and the entity registry are
+    unchanged. A newer entry is refused."""
     if entry.version > CONFIG_VERSION:
         return False
     if entry.version == 1 and entry.minor_version < 2:
-        data = {**entry.data}
-        data.setdefault(CONF_EMITTER_TYPE, DEFAULT_EMITTER_TYPE)
-        options = {**entry.options}
-        options.setdefault(CONF_HOUSE_SCENARIO, DEFAULT_HOUSE_SCENARIO)
+        data, options = migrate_entry_payload(
+            entry.version, entry.minor_version, dict(entry.data), dict(entry.options)
+        )
         hass.config_entries.async_update_entry(
             entry,
             data=data,
@@ -216,7 +231,9 @@ def _async_normalise_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: RTMConfigEntry) -> bool:
-    """Set up one zone."""
+    """Set up one zone (a zone imported from ``room_thermal_model`` takes over the old
+    zone's stores, device and entities first)."""
+    await async_adopt_legacy(hass, entry)
     _async_normalise_entry(hass, entry)
     coordinator = RTMCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()

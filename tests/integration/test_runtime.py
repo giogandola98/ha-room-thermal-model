@@ -12,8 +12,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.room_thermal_model.coordinator import RTMCoordinator
-from custom_components.room_thermal_model.rtm_core.base import PreheatEstimate
+from custom_components.heatcast.coordinator import RTMCoordinator
+from custom_components.heatcast.rtm_core.base import PreheatEstimate
 
 from .conftest import (
     ARRIVAL,
@@ -571,7 +571,7 @@ async def test_latch_survives_a_restart(
     assert hass.states.get(NOW_SENSOR).state == "on"
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
-    stored = hass_storage[f"room_thermal_model.{entry.entry_id}"]["data"]
+    stored = hass_storage[f"heatcast.{entry.entry_id}"]["data"]
     assert stored["latch"]["arrival_at_latch"] == arrival.isoformat()
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -709,17 +709,17 @@ async def test_setpoint_below_current_repair_issue(
     assert coordinator.data.status == "setpoint_below_current"
     issue_id = f"setpoint_below_current_{entry.entry_id}"
     registry = ir.async_get(hass)
-    assert registry.async_get_issue("room_thermal_model", issue_id) is None
+    assert registry.async_get_issue("heatcast", issue_id) is None
     for _ in range(5):
         freezer.tick(timedelta(hours=6))
         hass.states.async_set(CLIMATE, "heat", climate_attrs(current=20.0, target=15.0, n=_))
         await hass.async_block_till_done(wait_background_tasks=True)
         await coordinator.async_refresh()
-    assert registry.async_get_issue("room_thermal_model", issue_id) is not None
+    assert registry.async_get_issue("heatcast", issue_id) is not None
     hass.states.async_set(CLIMATE, "heat", climate_attrs(current=19.0, target=21.0))
     await hass.async_block_till_done(wait_background_tasks=True)
     await coordinator.async_refresh()
-    assert registry.async_get_issue("room_thermal_model", issue_id) is None
+    assert registry.async_get_issue("heatcast", issue_id) is None
 
 
 async def test_parameter_sensors_unknown_when_unreliable(
@@ -730,7 +730,7 @@ async def test_parameter_sensors_unknown_when_unreliable(
     coordinator = await _fitted(hass, entry)
     tau = f"sensor.{SLUG}_time_constant"
     assert hass.states.get(tau).state == "8.0"
-    from custom_components.room_thermal_model.rtm_core.base import ThermalParameters
+    from custom_components.heatcast.rtm_core.base import ThermalParameters
 
     coordinator.model.params = ThermalParameters(3.0, 0.125, 0.0, 30.0, reliable=False)
     await coordinator.async_refresh()

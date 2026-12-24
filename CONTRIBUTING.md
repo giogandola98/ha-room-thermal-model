@@ -28,8 +28,8 @@ pip install -r requirements_test.txt
 
 ## Architecture
 
-- `custom_components/room_thermal_model/rtm_core/` is the **core package**: the model, with no Home Assistant imports. The core uses only the standard library plus `numpy` (declared in `manifest.json`). It is unit-tested on its own and must stay importable without HA.
-- The rest of `custom_components/room_thermal_model/` is the **Home Assistant glue**: config flow, coordinator, entities, storage, diagnostics, services and `strings.json`. Keep logic out of it; call into the core.
+- `custom_components/heatcast/rtm_core/` is the **core package**: the model, with no Home Assistant imports. The core uses only the standard library plus `numpy` (declared in `manifest.json`). It is unit-tested on its own and must stay importable without HA.
+- The rest of `custom_components/heatcast/` is the **Home Assistant glue**: config flow, coordinator, entities, storage, diagnostics, services and `strings.json`. Keep logic out of it; call into the core.
 - Put new modelling or decision logic in the core, with a pure test in `tests/model`. Do not add dependencies to the core without discussing it first.
 
 ## Tests, lint and the baseline gate
@@ -60,7 +60,7 @@ explain in the PR why the new numbers are better or acceptable.
 
 - ruff with the settings in `pyproject.toml` (line length 100, rules E, F, W, I, UP, B, SIM). Run `ruff format .` before committing.
 - Type hints on new code; docstrings for non-obvious logic; comments explain *why*.
-- Entity names, services and options are user-facing: avoid breaking them. The integration domain (`room_thermal_model`) is planned to become `heatcast` at 1.0, with a migration, so do not hard-code it in new places unnecessarily; use the constant in `const.py`.
+- Entity names, services and options are user-facing: avoid breaking them. The integration domain (`heatcast`) is planned to become `heatcast` at 1.0, with a migration, so do not hard-code it in new places unnecessarily; use the constant in `const.py`.
 
 ## Commits and pull requests
 
@@ -72,7 +72,7 @@ explain in the PR why the new numbers are better or acceptable.
 
 ## Translations
 
-User-facing text lives in `custom_components/room_thermal_model/strings.json` (English source) and `custom_components/room_thermal_model/translations/<lang>.json`. Currently: de, en, fr, it. Keys must match `strings.json` exactly in every file; only the values change. To add a language, copy `en.json` to `<lang>.json` and translate the values; keep placeholders such as `{name}` untouched.
+User-facing text lives in `custom_components/heatcast/strings.json` (English source) and `custom_components/heatcast/translations/<lang>.json`. Currently: de, en, fr, it. Keys must match `strings.json` exactly in every file; only the values change. To add a language, copy `en.json` to `<lang>.json` and translate the values; keep placeholders such as `{name}` untouched.
 
 ## Privacy
 

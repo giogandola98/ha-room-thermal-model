@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "custom_components" / "room_thermal_model"))
+sys.path.insert(0, str(ROOT / "custom_components" / "heatcast"))
 
 from rtm_core import ModelConfig, ZoneModel  # noqa: E402
 from rtm_core.evaluate import heatup_targets, open_loop_errors, summarize  # noqa: E402

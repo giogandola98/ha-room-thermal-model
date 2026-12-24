@@ -22,7 +22,7 @@ from datetime import timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "custom_components" / "room_thermal_model"))
+sys.path.insert(0, str(ROOT / "custom_components" / "heatcast"))
 
 from rtm_core import ModelConfig, ZoneModel  # noqa: E402
 from rtm_core.grid import dt_of  # noqa: E402
