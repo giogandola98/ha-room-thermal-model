@@ -37,7 +37,8 @@ exactly minute by minute::
 - optional sun (``sun_index``): a solar index per minute, clear-sky irradiance from the
   sun's elevation (Haurwitz, W/m² / 1000) × a daily cloud factor ``0.35 + 0.65·(1 − cloud)``
   at a generic 45° N / 0° E site; the room gains ``solar_gain · index`` K/h (0 = index
-  only, the sun does not heat the room);
+  only, the sun does not heat the room); with ``cloud_report`` every sample carries the
+  day's cloud as ``Sample.cloud_pct`` (a weather entity's ``cloud_coverage``);
 - optional outdoor sensor in the sun (``sensor_sun_k``): the sensor reads up to that many
   K too high while the sun is up (:meth:`SunProfile.sensor_bias`), and an optional
   weather entity (``weather``): ``Sample.weather_c`` = the true outdoor −
@@ -106,6 +107,7 @@ class RoomSpec:
     effort_events: bool = False  # extra effort-only samples at every reported switch
     sun_index: bool = False  # produce the per-minute solar index (SyntheticRun.sun)
     solar_gain: float = 0.0  # K/h per unit of the solar index (needs sun_index)
+    cloud_report: bool = False  # samples carry the day's cloud in % (needs sun_index)
     cold_gain: float = 0.0  # a1: heating rate a + a1·(20 − T_out) (weather compensation)
     # outdoor sensor in the sun: + this many K at a clear-sky noon (scaled by the sun's
     # elevation over the day's highest and by the day's clouds, SunProfile.sensor_bias;
@@ -452,6 +454,11 @@ def generate(
                     setpoint_c=sp,
                     neighbor_c=None if tnb is None else round(tnb + rng.gauss(0.0, 0.05), 1),
                     weather_c=wx_value,
+                    cloud_pct=(
+                        round(100.0 * sun_profile.cloud[m // 1440], 1)
+                        if spec.cloud_report and sun_profile is not None
+                        else None
+                    ),
                 )
             )
         # advance one minute

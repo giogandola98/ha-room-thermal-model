@@ -362,7 +362,7 @@ def _params(terms=(), **kw) -> ZoneParams:
         "b_o": 0.04,
         "k_n": 0.0,
         "c": 0.2,
-        "s": 0.0,
+        "s": 0.5 if "solar" in terms else 0.0,  # a fitted solar term has s > 0
         "a1": 0.0,
         "tau_h_min": 0.0,
         "d_min": 0,
@@ -373,6 +373,19 @@ def _params(terms=(), **kw) -> ZoneParams:
     }
     base.update(kw)
     return ZoneParams(**base)
+
+
+def test_a_solar_term_fitted_at_zero_is_not_scored():
+    # s = 0 (the NNLS bound) is the model without the term: gain 0, no held-out score
+    scored: list[tuple[str, ...]] = []
+
+    def score(p):
+        scored.append(p.terms)
+        return 1.0
+
+    p = select_terms(lambda terms: _params(terms, s=0.0), score)
+    assert ("solar",) not in scored
+    assert dict(p.selection)["solar"] == 0.0 and p.terms == ()
 
 
 def test_select_terms_forward_with_the_three_percent_rule():

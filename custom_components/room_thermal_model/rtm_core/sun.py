@@ -1,5 +1,7 @@
-"""Solar elevation (NOAA approximation, ~0.5° accuracy). :func:`elevation_deg` is stdlib
-only; :func:`elevations_deg` is its numpy twin for whole columns."""
+"""Solar elevation and azimuth (NOAA approximation, ~0.5° accuracy). :func:`elevation_deg`
+and :func:`azimuth_deg` are stdlib only; :func:`elevations_deg` / :func:`positions_deg`
+are their numpy twins for whole columns. Azimuth in degrees clockwise from north
+(90 = east, 180 = south)."""
 
 from __future__ import annotations
 
@@ -7,8 +9,8 @@ import math
 from datetime import UTC, datetime
 
 
-def elevation_deg(ts: float, latitude: float, longitude: float) -> float:
-    """Elevation of the sun above the horizon in degrees at epoch ``ts``."""
+def _angles(ts: float, longitude: float) -> tuple[float, float]:
+    """``(declination, hour angle)`` in radians at epoch ``ts``."""
     d = datetime.fromtimestamp(ts, tz=UTC)
     hours = d.hour + d.minute / 60.0 + d.second / 3600.0
     g = 2.0 * math.pi / 365.0 * (d.timetuple().tm_yday - 1 + (hours - 12.0) / 24.0)
@@ -29,7 +31,12 @@ def elevation_deg(ts: float, latitude: float, longitude: float) -> float:
         + 0.00148 * math.sin(3 * g)
     )
     true_solar_min = hours * 60.0 + eqtime + 4.0 * longitude
-    hour_angle = math.radians(true_solar_min / 4.0 - 180.0)
+    return decl, math.radians(true_solar_min / 4.0 - 180.0)
+
+
+def elevation_deg(ts: float, latitude: float, longitude: float) -> float:
+    """Elevation of the sun above the horizon in degrees at epoch ``ts``."""
+    decl, hour_angle = _angles(ts, longitude)
     lat = math.radians(latitude)
     cos_zenith = math.sin(lat) * math.sin(decl) + math.cos(lat) * math.cos(decl) * math.cos(
         hour_angle
@@ -37,9 +44,18 @@ def elevation_deg(ts: float, latitude: float, longitude: float) -> float:
     return math.degrees(math.asin(max(-1.0, min(1.0, cos_zenith))))
 
 
-def elevations_deg(ts, latitude: float, longitude: float):
-    """:func:`elevation_deg` for an array of epoch seconds (numpy, same formula): the fit
-    needs the sun of every ring and archive row (two years of hours in about 1 ms)."""
+def azimuth_deg(ts: float, latitude: float, longitude: float) -> float:
+    """Azimuth of the sun in degrees clockwise from north at epoch ``ts`` (0..360)."""
+    decl, hour_angle = _angles(ts, longitude)
+    lat = math.radians(latitude)
+    az = math.atan2(
+        math.sin(hour_angle), math.cos(hour_angle) * math.sin(lat) - math.tan(decl) * math.cos(lat)
+    )
+    return (math.degrees(az) + 180.0) % 360.0
+
+
+def _angles_np(ts, longitude: float):
+    """:func:`_angles` for an array of epoch seconds."""
     import numpy as np
 
     t = np.asarray(ts, dtype=float)
@@ -68,7 +84,30 @@ def elevations_deg(ts, latitude: float, longitude: float):
         + 0.00148 * np.sin(3 * g)
     )
     true_solar_min = hours * 60.0 + eqtime + 4.0 * longitude
-    hour_angle = np.radians(true_solar_min / 4.0 - 180.0)
+    return decl, np.radians(true_solar_min / 4.0 - 180.0)
+
+
+def elevations_deg(ts, latitude: float, longitude: float):
+    """:func:`elevation_deg` for an array of epoch seconds (numpy, same formula): the fit
+    needs the sun of every ring and archive row (two years of hours in about 1 ms)."""
+    import numpy as np
+
+    decl, hour_angle = _angles_np(ts, longitude)
     lat = math.radians(latitude)
     cos_zenith = math.sin(lat) * np.sin(decl) + math.cos(lat) * np.cos(decl) * np.cos(hour_angle)
     return np.degrees(np.arcsin(np.clip(cos_zenith, -1.0, 1.0)))
+
+
+def positions_deg(ts, latitude: float, longitude: float):
+    """``(elevation, azimuth)`` arrays for an array of epoch seconds (numpy twins of
+    :func:`elevation_deg` and :func:`azimuth_deg`)."""
+    import numpy as np
+
+    decl, hour_angle = _angles_np(ts, longitude)
+    lat = math.radians(latitude)
+    cos_zenith = math.sin(lat) * np.sin(decl) + math.cos(lat) * np.cos(decl) * np.cos(hour_angle)
+    elev = np.degrees(np.arcsin(np.clip(cos_zenith, -1.0, 1.0)))
+    az = np.arctan2(
+        np.sin(hour_angle), np.cos(hour_angle) * math.sin(lat) - np.tan(decl) * math.cos(lat)
+    )
+    return elev, (np.degrees(az) + 180.0) % 360.0

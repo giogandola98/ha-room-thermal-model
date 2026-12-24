@@ -40,6 +40,10 @@ class ModelConfig:
     # how the outdoor sensor and the weather entity are combined when the model reads
     # them (spec §3.5): "sensor", "weather", "min" or "auto" (rtm_core.outdoor)
     outdoor_mode: str = "sensor"
+    # main window direction of the zone (spec §3.5): one of the eight compass points
+    # "n" … "nw" of rtm_core.solar.DIRECTIONS, None (or "none") = not set; the solar
+    # proxy is then multiplied by the facade projection
+    window_direction: str | None = None
 
     @classmethod
     def from_mapping(cls, data: Any) -> ModelConfig:
@@ -95,14 +99,19 @@ class Sample:
     setpoint_c: float | None = None
     neighbor_c: float | None = None
     weather_c: float | None = None
+    # the weather entity's ``cloud_coverage`` in % (None = not reported): the cloud
+    # factor of the solar proxy (rtm_core.solar)
+    cloud_pct: float | None = None
 
 
 @dataclass(frozen=True)
 class ForecastPoint:
-    """Outdoor temperature forecast point."""
+    """Outdoor temperature forecast point (``cloud_pct``: the forecast ``cloud_coverage``
+    in %, None when the weather entity gives none)."""
 
     ts: datetime
     outdoor_c: float
+    cloud_pct: float | None = None
 
 
 @dataclass(frozen=True)

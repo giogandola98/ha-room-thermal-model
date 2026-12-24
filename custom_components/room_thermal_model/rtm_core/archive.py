@@ -15,6 +15,8 @@ Serialisation (``to_dict`` / ``from_dict``) is columnar and compact:
   as integers;
 - ``u_mean q_mean sun``: ×1000 as integers;
 - ``valid_min``, ``flags``: plain integers;
+- ``cloud`` (cloud coverage, % × 10): optional, written only when some row has a value;
+  a document without it (older stores) reads as no cloud;
 - ``q_lag``: the emitter lag ``(τ_h, d)`` in minutes each row's ``q_mean`` was built with,
   run-length encoded as ``[[rows, tau, d], …]`` in row order (``tau``/``d`` ``null`` =
   unknown); optional on load (stores written before it existed read as unknown lag);
@@ -40,12 +42,16 @@ _FRAC_COLS = ("u_mean", "q_mean", "sun")
 _FLOAT_COLS = _TEMP_COLS + _FRAC_COLS
 _INT_COLS = ("valid_min", "flags")
 _LAG_COLS = ("q_tau_min", "q_d_min")  # optional, plain numbers
+_OPT_COLS = ("cloud",)  # optional float columns (absent in older documents)
+_SCALE_CLOUD = 10
 # inputs a back-filled hour may give to a live hour that lacks them (spec §3.8 step 2:
 # v0.5's night-only rebuild deleted the outdoor value of older daytime rows)
 _FILL_COLS = ("out_sensor", "nb_mean")
 
 
 def _scale(col: str) -> int:
+    if col in _OPT_COLS:
+        return _SCALE_CLOUD
     return _SCALE_TEMP if col in _TEMP_COLS else _SCALE_FRAC
 
 
@@ -128,7 +134,7 @@ class HourlyArchive:
     def _build_columns(self) -> dict[str, np.ndarray]:
         rows = self.rows()
         out: dict[str, np.ndarray] = {"ts": np.array([r.ts for r in rows], dtype=np.int64)}
-        for c in _FLOAT_COLS:
+        for c in (*_FLOAT_COLS, *_OPT_COLS):
             out[c] = np.array(
                 [np.nan if _is_missing(v := getattr(r, c)) else v for r in rows], dtype=float
             )
@@ -163,7 +169,8 @@ class HourlyArchive:
         d: dict[str, Any] = {"version": FORMAT_VERSION, "n": len(rows)}
         ts = [r.ts for r in rows]
         d["ts"] = [ts[0], *(b - a for a, b in zip(ts, ts[1:], strict=False))] if ts else []
-        for c in _FLOAT_COLS:
+        opt = [c for c in _OPT_COLS if any(not _is_missing(getattr(r, c)) for r in rows)]
+        for c in (*_FLOAT_COLS, *opt):
             k = _scale(c)
             vals: list[int | None] = []
             prev = 0
@@ -209,7 +216,11 @@ class HourlyArchive:
             acc = x if i == 0 else acc + x
             ts.append(acc)
         cols: dict[str, list[float | None]] = {}
-        for c in _FLOAT_COLS:
+        opt = [c for c in _OPT_COLS if d.get(c) is not None]
+        for c in opt:
+            if len(d[c]) != n:
+                raise ValueError(f"hourly archive: column {c!r} has {len(d[c])} values, not {n}")
+        for c in (*_FLOAT_COLS, *opt):
             k = _scale(c)
             vals: list[float | None] = []
             prev = 0
@@ -237,5 +248,6 @@ class HourlyArchive:
                 flags=int(d["flags"][i]),
                 **{c: cols[c][i] for c in _FLOAT_COLS},
                 **{c: lag_cols[c][i] for c in _LAG_COLS},
+                **{c: cols[c][i] for c in opt},
             )
         return a

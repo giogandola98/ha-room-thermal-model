@@ -17,7 +17,9 @@ Row ``k`` of a :class:`FineRing` describes the interval ``[t_k, t_k + step)``:
 - ``weather[k]``: outdoor temperature of the weather entity, carried like ``outdoor``
   (``outdoor`` is the raw outdoor sensor: the outdoor mode combines the two when the
   model reads them, :mod:`rtm_core.outdoor`). ``window[k]``: window-open flag for the
-  interval (``False`` until a detector feeds it).
+  interval (``False`` until a detector feeds it). ``cloud[k]``: the weather entity's
+  ``cloud_coverage`` in % (``None`` when it reports none), carried like ``weather``: the
+  cloud factor of the solar proxy (:mod:`rtm_core.solar`).
 
 Samples are ``Sample`` objects; ``None`` in a field means "not observed in this sample".
 """
@@ -65,6 +67,7 @@ class FineRing:
     neighbor: list[float | None] = field(default_factory=list)
     weather: list[float | None] = field(default_factory=list)
     window: list[bool] = field(default_factory=list)
+    cloud: list[float | None] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # grids built without the neighbour/weather/window columns (older code paths,
@@ -76,6 +79,16 @@ class FineRing:
             self.weather = [None] * n
         if len(self.window) != n:
             self.window = [False] * n
+        if len(self.cloud) != n:
+            self.cloud = [None] * n
+
+    def cloud_col(self) -> list[float | None]:
+        """The cloud column, padded with ``None`` (or cut) to the ring's length: a ring
+        assembled column by column (tests, scripts) may lack it."""
+        n = len(self.indoor)
+        if len(self.cloud) != n:
+            self.cloud = (list(self.cloud) + [None] * n)[:n]
+        return self.cloud
 
     @property
     def step_s(self) -> float:
@@ -104,6 +117,8 @@ class FineRing:
         """Append ``other`` after this grid, padding the gap between them with empty rows."""
         if not len(other) or other.start_ts is None:
             return
+        other.cloud_col()
+        self.cloud_col()
         if self.start_ts is None or not len(self):
             self.start_ts = other.start_ts
             self.indoor = list(other.indoor)
@@ -114,6 +129,7 @@ class FineRing:
             self.neighbor = list(other.neighbor)
             self.weather = list(other.weather)
             self.window = list(other.window)
+            self.cloud = list(other.cloud)
             return
         end = self.end_ts
         assert end is not None
@@ -129,8 +145,10 @@ class FineRing:
         self.neighbor.extend(other.neighbor)
         self.weather.extend(other.weather)
         self.window.extend(other.window)
+        self.cloud.extend(other.cloud)
 
     def _pad(self, n: int) -> None:
+        self.cloud_col()
         self.indoor.extend([None] * n)
         self.outdoor.extend([None] * n)
         self.effort.extend([None] * n)
@@ -139,6 +157,7 @@ class FineRing:
         self.neighbor.extend([None] * n)
         self.weather.extend([None] * n)
         self.window.extend([False] * n)
+        self.cloud.extend([None] * n)
 
     def trim_before(self, cutoff_ts: float) -> None:
         """Drop rows starting before ``cutoff_ts``."""
@@ -148,6 +167,7 @@ class FineRing:
         if n <= 0:
             return
         n = min(n, len(self))
+        self.cloud_col()
         del (
             self.indoor[:n],
             self.outdoor[:n],
@@ -157,6 +177,7 @@ class FineRing:
             self.neighbor[:n],
             self.weather[:n],
             self.window[:n],
+            self.cloud[:n],
         )
         self.start_ts += n * self.step_s
 
@@ -171,6 +192,8 @@ class FineRing:
             return other.copy()
         if other.start_ts is None or not len(other):
             return self.copy()
+        self.cloud_col()
+        other.cloud_col()
         step = self.step_s
         start = min(self.start_ts, other.start_ts)
         end = max(self.end_ts or start, other.end_ts or start)
@@ -196,6 +219,7 @@ class FineRing:
             setpoint = win.setpoint[wi] if wi < len(win.setpoint) else None
             neighbor = win.neighbor[wi]
             weather = win.weather[wi]
+            cloud = win.cloud[wi]
             if li is not None:
                 if outdoor is None:
                     outdoor = lose.outdoor[li]
@@ -205,15 +229,19 @@ class FineRing:
                     neighbor = lose.neighbor[li]
                 if weather is None:
                     weather = lose.weather[li]
+                if cloud is None:
+                    cloud = lose.cloud[li]
             out.outdoor[j] = outdoor
             out.setpoint[j] = setpoint
             out.neighbor[j] = neighbor
             out.weather[j] = weather
             out.window[j] = win.window[wi]
+            out.cloud[j] = cloud
         return out
 
     def head(self, n: int) -> FineRing:
         """Copy of the first ``n`` rows."""
+        self.cloud_col()
         return FineRing(
             self.step_minutes,
             self.start_ts,
@@ -225,9 +253,11 @@ class FineRing:
             self.neighbor[:n],
             self.weather[:n],
             self.window[:n],
+            self.cloud[:n],
         )
 
     def copy(self) -> FineRing:
+        self.cloud_col()
         return FineRing(
             self.step_minutes,
             self.start_ts,
@@ -239,11 +269,13 @@ class FineRing:
             list(self.neighbor),
             list(self.weather),
             list(self.window),
+            list(self.cloud),
         )
 
     def snapshot(self) -> FineRing:
         """Consistent copy, safe against rows appended/trimmed concurrently."""
         start = self.start_ts
+        self.cloud_col()
         cols = (
             list(self.indoor),
             list(self.outdoor),
@@ -253,6 +285,7 @@ class FineRing:
             list(self.neighbor),
             list(self.weather),
             list(self.window),
+            list(self.cloud),
         )
         n = min(len(c) for c in cols)
         if start is not None and self.start_ts != start:  # trimmed while copying: retry
@@ -277,6 +310,9 @@ class FineRing:
             out["weather_c100"] = [None if v is None else round(v * 100) for v in self.weather]
         if any(self.window):
             out["window_rows"] = [i for i, w in enumerate(self.window) if w]
+        cloud = self.cloud_col()
+        if any(v is not None for v in cloud):
+            out["cloud_e1"] = [None if v is None else round(v * 10) for v in cloud]
         return out
 
     @classmethod
@@ -320,6 +356,14 @@ class FineRing:
             if not 0 <= i < n:
                 raise ValueError("inconsistent grid columns")
             window[i] = True
+        # Snapshots older than the cloud column (or without cloud data): all None.
+        raw_cl = data.get("cloud_e1")
+        if raw_cl is None:
+            cloud: list[float | None] = [None] * n
+        else:
+            if len(raw_cl) != n:
+                raise ValueError("inconsistent grid columns")
+            cloud = [None if v is None else v / 10.0 for v in raw_cl]
         start = data.get("start_ts")
         return cls(
             float(data["step_minutes"]),
@@ -332,6 +376,7 @@ class FineRing:
             neighbor,
             weather,
             window,
+            cloud,
         )
 
 
@@ -407,6 +452,10 @@ def resample(
     ]
     # the weather entity's raw value, carried like the outdoor sensor
     grid.weather = _locf(weather_ev, start_ts, step_s, n, out_gap_s)
+    cloud_ev = [
+        (t, s.cloud_pct) for t, s in zip(times, rows, strict=True) if s.cloud_pct is not None
+    ]
+    grid.cloud = _locf(cloud_ev, start_ts, step_s, n, out_gap_s)
     grid.window = [False] * n
     return grid
 
