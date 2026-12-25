@@ -113,7 +113,7 @@ from .const import (
     WINDOW_DIRECTIONS,
 )
 from .inputs import ZoneInputs
-from .legacy import CONF_LEGACY_ENTRY_ID, legacy_entry
+from .legacy import CONF_LEGACY_ENTRY_ID, async_import_legacy, legacy_entries, legacy_entry
 
 ROOM_KEYS = (CONF_ZONE_NAME, CONF_ROOM_SENSOR, CONF_CLIMATE, CONF_EMITTER_TYPE)
 HEATING_KEYS = (CONF_CLIMATE, CONF_HEAT_SOURCE, CONF_EFFORT_SENSOR, CONF_SOURCE_POWER)
@@ -254,6 +254,7 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
         """Initialize the flow."""
         self._data: dict[str, Any] = {}
         self._entry: ConfigEntry | None = None  # the zone being reconfigured
+        self._legacy_declined = False
 
     # ------------------------------------------------------------------ helpers
 
@@ -307,7 +308,12 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
     # ------------------------------------------------------------------ steps
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Room: name, room sensor and / or climate, emitter type."""
+        """Room: name, room sensor and / or climate, emitter type.
+
+        While zones of the former domain ``room_thermal_model`` are left, offer to import
+        them first (:mod:`.legacy`)."""
+        if user_input is None and not self._legacy_declined and legacy_entries(self.hass):
+            return await self.async_step_legacy()
         errors: dict[str, str] = {}
         if user_input is not None:
             errors, room_data = self._validate_room(user_input)
@@ -318,6 +324,34 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=self.add_suggested_values_to_schema(_room_schema(), user_input or {}),
             errors=errors,
         )
+
+    async def async_step_legacy(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Import the Room Thermal Model zones, or set up a new zone."""
+        return self.async_show_menu(
+            step_id="legacy",
+            menu_options=["import_legacy", "new_zone"],
+            description_placeholders={
+                "zones": ", ".join(e.title for e in legacy_entries(self.hass))
+            },
+        )
+
+    async def async_step_import_legacy(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Import every Room Thermal Model zone: settings, entities, device, learnt data."""
+        imported = await async_import_legacy(self.hass)
+        if not imported:
+            return self.async_abort(reason="legacy_import_failed")
+        return self.async_abort(
+            reason="legacy_imported", description_placeholders={"zones": ", ".join(imported)}
+        )
+
+    async def async_step_new_zone(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Set up a new zone instead of importing."""
+        self._legacy_declined = True
+        return await self.async_step_user()
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None

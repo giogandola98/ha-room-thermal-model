@@ -8,12 +8,21 @@ intermediate release to install first.
 1. Update Roomcast to 1.0 in HACS (it is the same repository,
    `giogandola98/ha-roomcast`; the old name *Room Thermal Model* redirects to it). 1.0
    installs into `custom_components/roomcast`.
-2. Restart Home Assistant.
-3. At the first start Roomcast imports every zone of the old integration. Check
-   Settings → Devices & services → **Roomcast**: the zones are there with their old
-   names. *Room Thermal Model* has no zones left.
+2. Restart Home Assistant. Nothing changes yet: Home Assistant does not load an
+   integration that has no zone (config entry) and no YAML key, so Roomcast cannot
+   start the import by itself, and your Room Thermal Model zones keep running.
+3. Go to Settings → Devices & services → **Add integration** → **Roomcast**. While
+   Room Thermal Model zones exist, Roomcast first shows a menu: choose **Import my Room
+   Thermal Model zones**. The zones appear under **Roomcast** with their old names and
+   *Room Thermal Model* has no zones left. (*Set up a new zone* is also offered; as soon
+   as any Roomcast zone exists, the old zones are imported anyway at each start.)
 4. If `custom_components/room_thermal_model` is still there, delete it and restart
-   once more (the old code is no longer used).
+   once more (the old code is no longer used). Delete it only after the import.
+
+With `roomcast:` in `configuration.yaml` Roomcast loads at the start and imports the
+old zones without the menu. Room Thermal Model 0.x cannot raise a repair issue pointing
+here (it is already released), so this page and the README are where the step is
+described.
 5. Replace `room_thermal_model.<service>` with `roomcast.<service>` in your scripts and
    automations (`retrain`, `backfill_statistics`, `reset`, `export_diagnostics`).
 
@@ -30,16 +39,16 @@ What the import keeps, per zone:
   `.storage/roomcast.<new entry id>*`; the `room_thermal_model.*` files are then
   deleted.
 
-The import runs once per zone and resumes at the next start if Home Assistant stopped in
-the middle. If the old integration is still installed and its zones are loaded, they are
+The import runs once per zone and resumes at the next start (or the next time you open
+the menu) if Home Assistant stopped in the middle. If the old integration is still installed and its zones are loaded, they are
 unloaded first; while one is still starting, the Roomcast zone retries a few seconds
 later.
 
 **When a zone is not imported:**
 
 - *A Roomcast zone for the same room already exists* (you added it by hand): nothing is
-  merged. Remove one of the two zones, then restart to import the old one, or keep the
-  new zone and remove the old one.
+  merged. Remove one of the two zones, then import the old one from the menu (or
+  restart), or keep the new zone and remove the old one.
 - *The old zone was saved by a newer release* than this Roomcast: update Roomcast.
 
 ### Zones that were still on 0.5
