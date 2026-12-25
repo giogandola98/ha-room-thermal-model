@@ -71,7 +71,7 @@ def capture() -> dict:
                         )
                         for a in ARRIVALS_H
                     ],
-                    "coast": [r(m.coast(now, t0, h * 60.0, o)) for h in COAST_H],
+                    "coast": [r(m.coast(now, t0, h * 60.0, o, branch="model")) for h in COAST_H],
                 }
                 rows.append(row)
         out[name] = {

@@ -109,6 +109,26 @@ forecasts clearly better.
 
 Neighbouring rooms are held at their current temperature in predictions.
 
+**Two coasting branches** (`rtm_core/hybrid.py`). Beside the zone model each zone keeps
+the frozen 0.5.0 estimator (`rtm_core/legacy05`), fed the same samples on its own
+5-minute grid of the last 30 days (one outdoor input: the sensor, else the weather
+entity). It fits `dT/dt = a·u(t−d) − b·(T − T_env) + c` on every step, recency-weighted,
+with `T_env = (1 − w)·T_out + w·T_nb` and a searched neighbour weight `w` (`w = 0`
+without neighbours), and coasts as `T_eq + (T0 − T_eq)·e^(−b·t)`, `T_eq = T_env + c/b`,
+the outdoor part averaged over the horizon and the neighbours held. Every 6 hours the
+0.5 fit runs and `(data end, zone parameters, 0.5 parameters)` is logged (16 days kept).
+The coasting hours of the ring (no heating row over the horizon, known temperature at
+both ends) are then scored at 3, 6, 12 and 24 h with the newest logged entry whose data
+ended by each origin, so both branches are scored out of sample on the same origins
+(endpoint RMSE). Per horizon the branch with the lower error is used once `8·h` hourly
+origins are scored (they overlap: about 8 independent cool-downs); a horizon with fewer
+keeps the 0.5 branch. `coast` (and so the arrival temperature, and the "without
+preheat" floor of `with_preheat_c`) follows the branch of the longest horizon at or
+below the requested minutes; the 0.5 branch also answers when the zone model has no
+reliable parameters. Heat-ups and the preheat start (one simulation of the cool-down and
+the heat-up together) always use the zone model. The summary's `coasting` key holds
+the 0.5 parameters, the choice and the scores.
+
 **Correction on real heat-ups.** The simulation assumes full power until the target, but
 a thermostatic valve throttles over the last ~0.5–1 K and a boiler cycles, so real
 heat-ups take longer. Every real heat-up (heating after ≥ 1 h idle, rising ≥ 0.8 K;

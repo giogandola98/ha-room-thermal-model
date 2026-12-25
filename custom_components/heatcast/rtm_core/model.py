@@ -28,6 +28,7 @@ Persistence: :meth:`to_dict` writes model state version 5 (``"model": "ib"``);
 from __future__ import annotations
 
 import bisect
+import contextlib
 import math
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -57,6 +58,7 @@ from .emitter import (
     measured_dead_time,
     open_loop_data,
     open_loop_sse,
+    room_rollout,
     room_terms,
     search_lag,
     window_residuals,
@@ -108,6 +110,19 @@ from .features import (
     windows_from_archive,
     windows_from_ring,
 )
+from .hybrid import (
+    LEGACY,
+    MODEL,
+    LegacyCooling,
+    branch_at,
+    choose,
+    coast_scores,
+    fit_legacy,
+    legacy_coast,
+    legacy_sample,
+    new_legacy_model,
+    ring_legacy_samples,
+)
 from .lag import lowpass, transit_state
 from .outdoor import effective_series
 from .ring import FineRing, ceil_ts, dt_of, floor_ts, resample, ts_of
@@ -126,6 +141,8 @@ ARCHIVE_DAYS = 730  # the default of ModelConfig.archive_days
 CONTEXT_DAYS = 14  # outdoor ``auto``: archive days before the ring read with the ring
 MIN_FIT_HOURS = 3.0  # usable data needed before the first fit
 REFIT_SECONDS = 3600.0
+LEGACY_REFIT_S = 6 * 3600.0  # the 0.5 coasting branch is refitted at most this often
+COAST_LOG = 64  # logged refits of both coasting branches (16 days at LEGACY_REFIT_S)
 # a rejected solar term (spec §3.5) is tried again by the first fit a day after: its
 # held-out score is the costly part of selection, and a day adds one day of sun
 SOLAR_RECHECK_S = 86400.0
@@ -430,6 +447,9 @@ class ZoneModel(ThermalModel):
         self._last_indoor_ts: float | None = None
         self._last_outdoor_ts: float | None = None
         self.log = EpisodeLog()
+        # the 0.5 model beside this one, fed the same samples: the coasting branch's data
+        # (rtm_core.hybrid); data, so not cleared by ``reset_parameters``
+        self._legacy_model = new_legacy_model(self.config)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -458,6 +478,14 @@ class ZoneModel(ThermalModel):
         self._heatups = 0
         self._was_ready = False
         self._outdoor_ref: float | None = None
+        # the 0.5 coasting branch and the branch chosen per horizon (rtm_core.hybrid)
+        self._legacy: LegacyCooling | None = None
+        self._legacy_ts: float | None = None
+        self._coast_scores: dict[int, tuple[float, float, int]] = {}
+        self._coast_choice: dict[int, str] = {}
+        # (data end, zone parameters, 0.5 parameters) at each 0.5 refit: the
+        # out-of-sample coasting scores of both branches
+        self._coast_log: list[tuple[float, ZoneParams | None, LegacyCooling | None]] = []
         self._p80_memo: tuple[tuple[Any, ...], float | None] | None = None
         self._fit_ring: FineRing | None = None
         self._fit_cols: dict[str, np.ndarray] = {}
@@ -495,6 +523,7 @@ class ZoneModel(ThermalModel):
             self._ring = FineRing(self.config.step_minutes)
             self._pending = []
             self._last_sample_ts = None
+        self._legacy_model.load_history([legacy_sample(s) for s in rows], replace=replace)
         if not rows:
             return
         cfg = self.config
@@ -534,6 +563,7 @@ class ZoneModel(ThermalModel):
             bisect.insort(self._pending, (t, sample), key=lambda p: p[0])
         self._note(sample)
         self._advance()
+        self._legacy_model.add_sample(legacy_sample(sample))
 
     def _advance(self) -> None:
         """Build ring rows fully covered by the pending samples."""
@@ -1265,6 +1295,7 @@ class ZoneModel(ThermalModel):
 
         lag = lag_search(solar_kept)
         if lag is None:
+            self._hybrid_refresh(ring, None, now_ts)
             self._summary = {
                 "status": "insufficient_data",
                 "rows": ring.valid_indoor_count(),
@@ -1367,6 +1398,7 @@ class ZoneModel(ThermalModel):
             and self._status(now, outdoor_known=True) == Status.READY
         )
         mat, limiting = self._maturity()
+        self._hybrid_refresh(ring, new, now_ts)
         self._summary = {
             "status": "ok",
             "model": MODEL_NAME,
@@ -1402,9 +1434,111 @@ class ZoneModel(ThermalModel):
             "ring_rows": len(ring),
             "archive_rows": len(cols["ts"]) if "ts" in cols else 0,
             "house": self._house_summary(),
+            "coasting": self._hybrid_summary(),
             "fit_seconds": round(time.perf_counter() - t_start, 3),
         }
         return dict(self._summary)
+
+    # -- coasting branches ----------------------------------------------------------------
+    def _hybrid_refresh(self, ring: FineRing, p: ZoneParams | None, now_ts: float) -> None:
+        """At most every ``LEGACY_REFIT_S``: refit the 0.5 coasting branch, log both
+        branches' parameters and choose, per horizon, the branch with the lower
+        out-of-sample coasting error on the ring (:mod:`rtm_core.hybrid`)."""
+        if self._legacy_ts is None or now_ts - self._legacy_ts >= LEGACY_REFIT_S:
+            lm = self._legacy_model
+            if not lm._grid.valid_indoor_count():  # noqa: SLF001 - restored without it
+                lm.load_history(ring_legacy_samples(ring, self._col(ring, "out")))
+            self._legacy = fit_legacy(lm, now_ts)
+            self._legacy_ts = now_ts
+            end = float(ring.end_ts if ring.end_ts is not None else now_ts)
+            good = p if p is not None and p.reliable else None
+            if good is not None or self._legacy is not None:
+                self._coast_log.append((end, good, self._legacy))
+            start = ring.start_ts if ring.start_ts is not None else end
+            self._coast_log = [e for e in self._coast_log if e[0] >= start][-COAST_LOG:]
+            self._coast_scores = self._prequential_scores(ring)
+            self._coast_choice = choose(self._coast_scores, self._legacy is not None)
+
+    def _prequential_scores(self, ring: FineRing) -> dict[int, tuple[float, float, int]]:
+        """:func:`rtm_core.hybrid.coast_scores` with each origin predicted by the logged
+        parameters of the newest entry whose data ended by it."""
+        log = self._coast_log
+        if not log or ring.start_ts is None or not len(ring):
+            return {}
+        ends = np.array([e[0] for e in log], dtype=float)
+        step = ring.step_minutes
+        start = float(ring.start_ts)
+        out = self._col(ring, "out")
+        t = nan_array(ring.indoor)
+        nb = nan_array(ring.neighbor)
+        qs: dict[tuple[float, float], np.ndarray] = {}
+        sun_c: list[np.ndarray | None] = []
+
+        def entry(ks: np.ndarray) -> np.ndarray:
+            return np.searchsorted(ends, start + ks * step * 60.0, side="right") - 1
+
+        def runs(ks: np.ndarray, rows: int) -> np.ndarray:
+            res = np.full(len(ks), np.nan)
+            ei = entry(ks)
+            for i in np.unique(ei[ei >= 0]):
+                p = log[int(i)][1]
+                if p is None:
+                    continue
+                sel = ei == i
+                kk = ks[sel]
+                lag = (p.tau_h_min, p.d_min)
+                if lag not in qs:
+                    qs[lag] = self._q(ring, lag)
+                sun = None
+                if "solar" in p.terms:
+                    if not sun_c:
+                        sun_c.append(self._sun(ring))
+                    sun = sun_c[0]
+                idx = kk[:, None] + np.arange(rows)[None, :]
+                nb0 = np.where(np.isfinite(nb[kk]), nb[kk], t[kk])
+                nb_r = np.repeat(nb0[:, None], rows, axis=1)
+                sun_r = None if sun is None else np.nan_to_num(sun[idx])
+                temp = room_rollout(p, t[kk], qs[lag][idx], out[idx], nb_r, sun_r, step)
+                res[sel] = temp[:, -1]
+            return res
+
+        def legacy_of(ks: np.ndarray) -> list[LegacyCooling | None]:
+            return [log[int(i)][2] if i >= 0 else None for i in entry(ks)]
+
+        return coast_scores(ring, out, runs, legacy_of)
+
+    def _hybrid_summary(self) -> dict[str, Any]:
+        lc = self._legacy
+        return {
+            "legacy": None
+            if lc is None
+            else {k: round(v, 5) if isinstance(v, float) else v for k, v in lc.to_dict().items()},
+            "choice": {str(h): b for h, b in self._coast_choice.items()},
+            "scores": {
+                str(h): [None if not math.isfinite(x) else round(x, 4) for x in v[:2]] + [v[2]]
+                for h, v in self._coast_scores.items()
+            },
+        }
+
+    def _legacy_coast_at(
+        self,
+        minutes: float,
+        start_c: float,
+        out_fn: Callable[[float], float],
+        *,
+        model_usable: bool = True,
+    ) -> float | None:
+        """The 0.5 branch's coasting forecast when it is the chosen one at ``minutes``, or
+        whenever the zone model has no usable parameters."""
+        lc = self._legacy
+        if lc is None or (model_usable and branch_at(self._coast_choice, minutes) != LEGACY):
+            return None
+        m = max(0.0, float(minutes))
+        pts = np.linspace(0.0, m, max(2, int(m // 30.0) + 2))
+        vals = [out_fn(float(x)) for x in pts]
+        if not all(v is not None and math.isfinite(v) for v in vals):
+            return None
+        return legacy_coast(lc, start_c, m, float(np.mean(vals)), self._current_neighbor())
 
     # -- companion node -------------------------------------------------------------------
     def _house_data(
@@ -2410,15 +2544,28 @@ class ZoneModel(ThermalModel):
         outdoor_c: float | None,
         forecast: Sequence[ForecastPoint] = (),
         floor_c: float | None = None,
+        *,
+        branch: str | None = None,
     ) -> float | None:
+        """The room ``minutes`` from now with the heating off, not below ``floor_c``: the
+        branch chosen for that horizon (:mod:`rtm_core.hybrid`; the 0.5 one also while
+        the zone model has no reliable parameters). ``branch`` (``"model"`` or
+        ``"legacy"``) forces one; ``None`` when that branch has no forecast."""
         p = self._params
-        if p is None or not p.reliable:
-            return None
         out_fn, _ = self._outdoor_fn(now, outdoor_c, forecast)
         if out_fn is None:
             return None
         m = max(0.0, float(minutes))
         floor = floor_c if floor_c is not None and floor_c < start_c else None
+        usable = p is not None and p.reliable
+        if branch != MODEL:
+            legacy = self._legacy_coast_at(
+                m, start_c, out_fn, model_usable=usable and branch != LEGACY
+            )
+            if legacy is not None or branch == LEGACY:
+                return legacy if legacy is None or floor is None else max(legacy, floor)
+        if p is None or not p.reliable:
+            return None
         scen = effective_scenario(self.house, m, self._scenarios("auto"))
         traj = trajectory(
             p, self.house, start_c, self._inputs(p, out_fn, floor, now, forecast), None, m, scen
@@ -2482,7 +2629,11 @@ class ZoneModel(ThermalModel):
             traj = trajectory(p, self.house, start_c, inp, plan, total, scen)
             return float(np.interp(total, np.arange(len(traj)) * 5.0, traj))
 
-        t_cool = at_arrival(None)
+        # without the preheat: the 0.5 coast where that branch is chosen (as :meth:`coast`)
+        legacy = self._legacy_coast_at(total, start_c, out_fn)
+        if legacy is not None and floor is not None:
+            legacy = max(legacy, floor)
+        t_cool = legacy if legacy is not None else at_arrival(None)
         t_heat = at_arrival(Plan(max(0.0, float(start_min))))
         hold = target_c if max_c is None else min(target_c, max_c)
         return max(t_cool, min(t_heat, hold))
@@ -2636,6 +2787,20 @@ class ZoneModel(ThermalModel):
             "episodes": self.log.to_list(),
             "summary": self._summary,
             "solar_check": None if self._solar_check is None else list(self._solar_check),
+            "coasting": {
+                "legacy": None if self._legacy is None else self._legacy.to_dict(),
+                "legacy_ts": self._legacy_ts,
+                "choice": {str(h): b for h, b in self._coast_choice.items()},
+                "log": [
+                    [
+                        end,
+                        None if p is None else _params_to_dict(p),
+                        None if lc is None else lc.to_dict(),
+                    ]
+                    for end, p, lc in self._coast_log
+                ],
+                "model": self._legacy_model.to_dict(),
+            },
         }
 
     @classmethod
@@ -2721,6 +2886,27 @@ class ZoneModel(ThermalModel):
             model._exposure = (0.0, 0)
         model._heatups = int(data.get("heatups") or 0)
         model._was_ready = bool(data.get("was_ready", False))
+        coasting = data.get("coasting") if isinstance(data.get("coasting"), dict) else {}
+        model._legacy = LegacyCooling.from_dict(coasting.get("legacy"))
+        clog: list[tuple[float, ZoneParams | None, LegacyCooling | None]] = []
+        for item in coasting.get("log") or []:
+            try:
+                end, pd, ld = item
+                clog.append((float(end), _params_from_dict(pd), LegacyCooling.from_dict(ld)))
+            except (TypeError, ValueError):
+                continue
+        model._coast_log = clog[-COAST_LOG:]
+        # without it the 0.5 model is refilled from the ring at the next fit
+        with contextlib.suppress(KeyError, TypeError, ValueError):
+            model._legacy_model = type(model._legacy_model).from_dict(
+                coasting["model"], model._legacy_model.config
+            )
+        lts = coasting.get("legacy_ts")
+        model._legacy_ts = float(lts) if isinstance(lts, (int, float)) else None
+        choice = coasting.get("choice") if isinstance(coasting.get("choice"), dict) else {}
+        model._coast_choice = {
+            int(h): b for h, b in choice.items() if str(h).isdigit() and b in (LEGACY, MODEL)
+        }
         model._summary = data.get("summary") or {}
         model.house = _house_from_dict(data.get("house"))
         model._solar_check = _solar_check_from(data.get("solar_check"))
