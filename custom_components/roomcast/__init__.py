@@ -1,4 +1,4 @@
-"""Heatcast: learns how fast each zone heats up and when to start heating."""
+"""Roomcast: learns how fast each zone heats up and when to start heating."""
 
 from __future__ import annotations
 

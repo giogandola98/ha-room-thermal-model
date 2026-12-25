@@ -18,7 +18,7 @@
 - [ ] Docs and translations updated (`strings.json` and `translations/*.json` keys match)
 - [ ] No personal data in fixtures, logs or screenshots
 - [ ] Tested on a real Home Assistant setup; relevant debug logs (personal data removed) are attached
-- [ ] AI tools were used for a substantial part of this change (say which, and where, in the notes; see [AI_POLICY.md](https://github.com/giogandola98/ha-heatcast/blob/main/AI_POLICY.md))
+- [ ] AI tools were used for a substantial part of this change (say which, and where, in the notes; see [AI_POLICY.md](https://github.com/giogandola98/ha-roomcast/blob/main/AI_POLICY.md))
 
 ## Notes
 

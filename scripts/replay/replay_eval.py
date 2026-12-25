@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Score v0.5 and v1 side by side on a Heatcast diagnostics dump (spec §4.1 / §4.3).
+"""Score v0.5 and v1 side by side on a Roomcast diagnostics dump (spec §4.1 / §4.3).
 
 Reads, at runtime only, a diagnostics JSON: the download of one zone (Settings → Devices
 → zone → Download diagnostics) or the file written by the ``export_diagnostics`` action
@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "custom_components" / "heatcast"))
+sys.path.insert(0, str(ROOT / "custom_components" / "roomcast"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import baseline_v05  # noqa: E402

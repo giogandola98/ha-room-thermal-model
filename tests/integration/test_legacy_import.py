@@ -15,7 +15,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.heatcast.const import (
+from custom_components.roomcast.const import (
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_EMITTER_TYPE,
@@ -28,7 +28,7 @@ from custom_components.heatcast.const import (
     DEFAULT_HOUSE_SCENARIO,
     DOMAIN,
 )
-from custom_components.heatcast.legacy import CONF_LEGACY_ENTRY_ID, LEGACY_DOMAIN
+from custom_components.roomcast.legacy import CONF_LEGACY_ENTRY_ID, LEGACY_DOMAIN
 
 from .conftest import ARRIVAL, SLUG, ZONE
 from .test_storage_migration import CLIMATE, NOW, OUTDOOR, V05_ENTITIES, fixture, set_states
@@ -141,10 +141,10 @@ async def test_the_import_runs_once(
     assert hass.states.get(PREHEAT).state not in ("unknown", "unavailable")
 
 
-async def test_an_existing_heatcast_zone_for_the_same_room_keeps_the_legacy_one(
+async def test_an_existing_roomcast_zone_for_the_same_room_keeps_the_legacy_one(
     hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
 ) -> None:
-    """The user already added the room to Heatcast by hand: nothing is merged."""
+    """The user already added the room to Roomcast by hand: nothing is merged."""
     freezer.move_to(NOW)
     set_states(hass)
     _legacy_zone(hass, hass_storage)

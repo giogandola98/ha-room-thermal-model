@@ -23,7 +23,7 @@ from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
 )
 
-from custom_components.heatcast.const import (
+from custom_components.roomcast.const import (
     CONF_CLIMATE,
     CONF_OUTDOOR_SENSOR,
     CONF_ROOM_SENSOR,
@@ -32,10 +32,10 @@ from custom_components.heatcast.const import (
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.heatcast.rtm_core.archive import HourlyArchive
-from custom_components.heatcast.rtm_core.model import ZoneModel
-from custom_components.heatcast.rtm_core.types import F_BACKFILL, F_LEGACY
-from custom_components.heatcast.storage import decode_archive_doc
+from custom_components.roomcast.rtm_core.archive import HourlyArchive
+from custom_components.roomcast.rtm_core.model import ZoneModel
+from custom_components.roomcast.rtm_core.types import F_BACKFILL, F_LEGACY
+from custom_components.roomcast.storage import decode_archive_doc
 
 from .conftest import EFFORT, OUTDOOR, ROOM, ZONE, make_entry, set_inputs, setup_entry
 
@@ -393,9 +393,9 @@ async def test_an_unexpected_error_keeps_the_back_fill_pending(
     set_inputs(hass, full=True)
     entry = make_entry(hass, full=True)
     target = (
-        "custom_components.heatcast.coordinator.async_load_statistics_rows"
+        "custom_components.roomcast.coordinator.async_load_statistics_rows"
         if where == "loader"
-        else "custom_components.heatcast.rtm_core.model.ZoneModel.import_backfill"
+        else "custom_components.roomcast.rtm_core.model.ZoneModel.import_backfill"
     )
     with patch(target, side_effect=RuntimeError("boom") if where == "loader" else ValueError):
         await setup_entry(hass, entry)
@@ -423,7 +423,7 @@ async def test_a_re_import_keeps_the_rolled_up_live_hours(
     no_history: Any,
 ) -> None:
     """M3: hours rolled up from the live record are never replaced by statistics."""
-    from custom_components.heatcast.rtm_core.base import Sample
+    from custom_components.roomcast.rtm_core.base import Sample
 
     freezer.move_to(NOW)
     t0 = NOW - timedelta(days=2)
@@ -529,7 +529,7 @@ async def test_neighbour_offsets_are_rebuilt_persisted_and_shared_with_the_back_
 ) -> None:
     """Offsets come from the statistics (not from uptime), survive a restart, and the
     back-filled hours use the same partial mean as the live sampling (Task 5.2)."""
-    from custom_components.heatcast.const import CONF_NEIGHBOR_SENSORS
+    from custom_components.roomcast.const import CONF_NEIGHBOR_SENSORS
 
     hall, kitchen = "sensor.hall_temperature", "sensor.kitchen_temperature"
     recorder["stats"][hall] = hourly(END_S, DAYS, lambda ts: 16.0)

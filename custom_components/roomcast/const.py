@@ -1,11 +1,11 @@
-"""Constants for Heatcast."""
+"""Constants for Roomcast."""
 
 from __future__ import annotations
 
 from typing import Final
 
-DOMAIN: Final = "heatcast"
-NAME: Final = "Heatcast"
+DOMAIN: Final = "roomcast"
+NAME: Final = "Roomcast"
 
 # Config entry data (one entry per zone)
 CONF_ZONE_NAME: Final = "zone_name"

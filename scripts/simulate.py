@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Learning-curve simulation of Heatcast (v1 ``ZoneModel``) on synthetic rooms.
+"""Learning-curve simulation of Roomcast (v1 ``ZoneModel``) on synthetic rooms.
 
 Standalone: imports only ``rtm_core`` (no Home Assistant). For each synthetic room the
 raw samples are fed online with ``add_sample``; every simulated hour ``fit_due`` is
@@ -24,7 +24,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "custom_components" / "heatcast"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "custom_components" / "roomcast"))
 
 from rtm_core import ModelConfig, ZoneModel  # noqa: E402
 from rtm_core import synthetic as syn  # noqa: E402

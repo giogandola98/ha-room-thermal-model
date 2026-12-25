@@ -22,8 +22,8 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components import heatcast as integration
-from custom_components.heatcast.const import (
+from custom_components import roomcast as integration
+from custom_components.roomcast.const import (
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_EMITTER_TYPE,
@@ -39,10 +39,10 @@ from custom_components.heatcast.const import (
     SIBLING_FIT_DELAY_S,
     SIBLING_UNAVAILABLE_S,
 )
-from custom_components.heatcast.registry import async_get_registry
-from custom_components.heatcast.rtm_core import ZoneModel
-from custom_components.heatcast.rtm_core.synthetic import generate, radiator_room
-from custom_components.heatcast.rtm_core.types import HouseParams
+from custom_components.roomcast.registry import async_get_registry
+from custom_components.roomcast.rtm_core import ZoneModel
+from custom_components.roomcast.rtm_core.synthetic import generate, radiator_room
+from custom_components.roomcast.rtm_core.types import HouseParams
 
 from .conftest import climate_attrs, setup_entry
 
@@ -640,7 +640,7 @@ async def test_the_signal_is_combined_in_the_executor(
     """Phase 6 review M3: the siblings' hours are combined off the event loop."""
     import threading
 
-    from custom_components.heatcast import coordinator as coord
+    from custom_components.roomcast import coordinator as coord
 
     a, _ = await _pair(hass, no_history)
     threads: list[str] = []
@@ -688,7 +688,7 @@ async def test_a_sibling_unavailable_for_an_hour_is_a_status_reason(
     b = _zone(hass, "b", ("a",))
     _not_b(monkeypatch, b)
     await setup_entry(hass, a)
-    caplog.set_level("DEBUG", logger="custom_components.heatcast")
+    caplog.set_level("DEBUG", logger="custom_components.roomcast")
 
     def reasons() -> list[str]:
         return list(hass.states.get("sensor.a_model_status").attributes["reasons"])

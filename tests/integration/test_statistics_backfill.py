@@ -9,9 +9,9 @@ from unittest.mock import patch
 import pytest
 from homeassistant.core import HomeAssistant
 
-from custom_components.heatcast.history import async_load_statistics_rows
-from custom_components.heatcast.inputs import ZoneInputs
-from custom_components.heatcast.rtm_core.types import F_BACKFILL
+from custom_components.roomcast.history import async_load_statistics_rows
+from custom_components.roomcast.inputs import ZoneInputs
+from custom_components.roomcast.rtm_core.types import F_BACKFILL
 
 from .conftest import CLIMATE, EFFORT, OUTDOOR, ROOM
 
@@ -209,7 +209,7 @@ async def test_the_rows_are_built_off_the_event_loop(hass: HomeAssistant, record
     building (hour values, effort scale, HourRow loop) runs in the executor."""
     import threading
 
-    from custom_components.heatcast import history
+    from custom_components.roomcast import history
 
     power = "sensor.burner_power"
     recorder["stats"][power] = series(lambda h: 100.0 * (h % 10))

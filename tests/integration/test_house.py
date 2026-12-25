@@ -10,7 +10,7 @@ import pytest
 from homeassistant.core import HomeAssistant, State
 from homeassistant.data_entry_flow import FlowResultType
 
-from custom_components.heatcast.const import (
+from custom_components.roomcast.const import (
     CONF_CLIMATE,
     CONF_NEIGHBOR_SENSORS,
     CONF_OUTDOOR_MODE,
@@ -20,14 +20,14 @@ from custom_components.heatcast.const import (
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.heatcast.history import _neighbor_points, reduce_states
-from custom_components.heatcast.inputs import (
+from custom_components.roomcast.history import _neighbor_points, reduce_states
+from custom_components.roomcast.inputs import (
     ZoneInputs,
     build_sample,
     neighbor_temperature,
     outdoor_temperature,
 )
-from custom_components.heatcast.rtm_core.base import Sample
+from custom_components.roomcast.rtm_core.base import Sample
 
 from .conftest import (
     CLIMATE,
@@ -221,7 +221,7 @@ async def test_input_change_keeps_older_data(
         patch.object(FakeModel, "drop_outdoor", drop_outdoor, create=True),
         patch.object(FakeModel, "fill_neighbor", fill_neighbor, create=True),
         patch(
-            "custom_components.heatcast.coordinator.async_load_neighbor_statistics",
+            "custom_components.roomcast.coordinator.async_load_neighbor_statistics",
             return_value=points,
         ) as stats,
     ):

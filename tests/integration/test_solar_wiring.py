@@ -11,7 +11,7 @@ from unittest.mock import patch
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, State
 
-from custom_components.heatcast.const import (
+from custom_components.roomcast.const import (
     CONF_HALF_LIFE_DAYS,
     CONF_HISTORY_DAYS,
     CONF_TARGET_MODE,
@@ -21,10 +21,10 @@ from custom_components.heatcast.const import (
     DOMAIN,
     HISTORY_MERGE_VERSION,
 )
-from custom_components.heatcast.forecast import parse_forecast
-from custom_components.heatcast.history import reduce_states
-from custom_components.heatcast.inputs import ZoneInputs, build_sample
-from custom_components.heatcast.rtm_core.base import (
+from custom_components.roomcast.forecast import parse_forecast
+from custom_components.roomcast.history import reduce_states
+from custom_components.roomcast.inputs import ZoneInputs, build_sample
+from custom_components.roomcast.rtm_core.base import (
     ForecastPoint,
     Sample,
     ThermalParameters,
