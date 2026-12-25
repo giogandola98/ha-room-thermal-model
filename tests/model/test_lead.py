@@ -76,6 +76,11 @@ def test_unreliable_model_does_not_coast(trained):
     m = trained("radiator", 14)
     now = _now(m)
     m._params = m._params._replace(reliable=False, reason="implausible")
+    assert m.coast(now, 20.0, 60, 5.0, branch="model") is None
+    # the 0.5 coasting branch has its own parameters and still answers; without it, None
+    legacy = m.coast(now, 20.0, 60, 5.0, branch="legacy")
+    assert legacy is not None and m.coast(now, 20.0, 60, 5.0) == legacy
+    m._legacy = None
     assert m.coast(now, 20.0, 60, 5.0) is None
     assert m.latest_start(now, 17.0, 21.0, now + timedelta(hours=3), 5.0) is None
     assert m.parameters().reliable is False

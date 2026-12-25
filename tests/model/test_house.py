@@ -231,8 +231,13 @@ def _coast_rmse(seed: int, node: HouseParams | None = None) -> dict[str, float]:
         true = h.continue_from(origin, (0.0, 0.0, 0.0), 1440)[1440, 0]
         for k, house in arms.items():
             m.house = house
-            pred = m.coast(
-                now, float(h.temps[origin, 0]), 1440, float(h.outdoor[origin]), _forecast(h, origin)
+            pred = m.coast(  # the zone model's branch: the node only acts there
+                now,
+                float(h.temps[origin, 0]),
+                1440,
+                float(h.outdoor[origin]),
+                _forecast(h, origin),
+                branch="model",
             )
             assert pred is not None
             errs[k].append(pred - true)

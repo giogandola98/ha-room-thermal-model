@@ -8,6 +8,14 @@ before 0.6.0 are described on the
 
 ### Added
 
+- **Two branches for the cool-down forecast.** Heat-ups and the preheat start use the
+  1.0 model; the coast (and so the arrival temperature) can also use the 0.5 estimator,
+  which each zone now keeps beside it, fed the same samples (its 30 days of 5-minute
+  data add about 200 kB to the zone's stored state). Every 6 hours both are
+  scored on the cool-downs after their previous fits, at 3, 6, 12 and 24 h, and each
+  horizon uses the better one; a horizon not scored enough yet (a new zone, the first
+  days after the upgrade) keeps the 0.5 estimate. Works with any number of zones, with
+  or without neighbours. Diagnostics key `coasting`.
 - **House scenarios.** Zones whose room sensors are each other's neighbours find each
   other (siblings), and a zone learns a small model of the rest of the house from its
   heated siblings' hourly heating. It is used only for the horizons (3, 6, 12, 24 h)

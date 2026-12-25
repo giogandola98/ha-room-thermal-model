@@ -1,0 +1,497 @@
+"""Deterministic synthetic rooms for tests and the simulation script.
+
+The true room follows the continuous RC model with a pure input delay, integrated
+exactly minute by minute::
+
+    dT/dt = a·u(t − d) − b·(T − Tout(t)) + c   (− extra loss while a window is open)
+
+- on/off thermostat (hysteresis around a comfort/eco schedule) → effort 1/0 like
+  ``hvac_action`` heating/idle;
+- optional thermostatic valve (``trv_band_k > 0``): the reported effort stays 1 while the
+  room is below the setpoint, but the valve throttles proportionally inside the band, so
+  near the setpoint the real heating is a fraction of the full power;
+- optional heat source off (``heat_source_off_days``): the thermostat keeps reporting
+  "heating" but no heat arrives (boiler idle, heating season not started);
+- optional burner cycling (``burner_duty`` < 1): the boiler fires only part of every
+  ``burner_period_minutes`` while "heating" is reported;
+- sensor readings with Gaussian noise (σ≈0.05 K) and 0.1 K quantisation;
+- outdoor temperature: daily sinusoid + weather fronts (smooth level changes);
+- disturbances: unflagged window openings (1–3 K drop in 10–20 min by default), missing data
+  (no samples for 30–150 min), single-sample glitches, short "excluded" periods.
+
+Everything is driven by ``random.Random(seed)``: identical inputs give identical runs.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+
+from .base import Sample, ThermalParameters
+
+DEFAULT_START = datetime(2025, 1, 6, 0, 0, tzinfo=UTC)  # a Monday
+
+
+@dataclass(frozen=True)
+class RoomSpec:
+    name: str
+    a: float  # K/h at full effort
+    b: float  # 1/h
+    c: float  # K/h
+    dead_time_minutes: float
+    has_outdoor: bool = True
+    comfort_c: float = 21.0
+    eco_c: float = 17.0
+    hysteresis_k: float = 0.2
+    noise_sigma: float = 0.05
+    quantum: float = 0.1
+    windows_per_week: float = 2.0
+    window_minutes: tuple[int, int] = (10, 20)  # duration range of a window opening
+    gaps_per_week: float = 1.0
+    glitches_per_week: float = 3.0
+    excluded_per_week: float = 0.5
+    outdoor_mean: float = 6.0
+    outdoor_daily_amp: float = 4.0
+    front_amp: float = 5.0
+    weekday_comfort: tuple[tuple[float, float], ...] = ((6.5, 8.5), (17.0, 22.5))
+    weekend_comfort: tuple[tuple[float, float], ...] = ((8.0, 23.0),)
+    trv_band_k: float = 0.0
+    burner_duty: float = 1.0  # share of each burner cycle the boiler really fires
+    burner_period_minutes: int = 10
+    heat_source_off_days: tuple[tuple[float, float], ...] = ()
+    seed: int = 1
+
+    @property
+    def parameters(self) -> ThermalParameters:
+        return ThermalParameters(self.a, self.b, self.c, self.dead_time_minutes)
+
+
+def radiator_room(**kw: object) -> RoomSpec:
+    base: dict[str, object] = {
+        "name": "radiator",
+        "a": 4.0,
+        "b": 0.10,
+        "c": 0.3,
+        "dead_time_minutes": 20.0,
+        "seed": 11,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def fast_radiator_room(**kw: object) -> RoomSpec:
+    base: dict[str, object] = {
+        "name": "fast_radiator",
+        "a": 5.0,
+        "b": 0.25,
+        "c": 0.5,
+        "dead_time_minutes": 10.0,
+        "eco_c": 16.0,
+        "seed": 12,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def underfloor_room(**kw: object) -> RoomSpec:
+    base: dict[str, object] = {
+        "name": "underfloor",
+        "a": 1.5,
+        "b": 0.06,
+        "c": 0.1,
+        "dead_time_minutes": 60.0,
+        "eco_c": 19.0,
+        "weekday_comfort": ((6.0, 9.0), (16.0, 22.0)),
+        "weekend_comfort": ((7.0, 22.0),),
+        "seed": 13,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def no_outdoor_room(**kw: object) -> RoomSpec:
+    base: dict[str, object] = {
+        "name": "no_outdoor",
+        "a": 3.5,
+        "b": 0.12,
+        "c": 0.4,
+        "dead_time_minutes": 15.0,
+        "has_outdoor": False,
+        "seed": 14,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+class OutdoorProfile:
+    """Daily sinusoid (min ≈ 03:00, max ≈ 15:00) + weather fronts every 2–4 days."""
+
+    def __init__(self, spec: RoomSpec, days: float, start: datetime) -> None:
+        rng = random.Random(spec.seed * 7919 + 1)
+        self.mean = spec.outdoor_mean
+        self.amp = spec.outdoor_daily_amp
+        self.start = start
+        self.fronts: list[tuple[float, float, float]] = []  # (t_min, from, to)
+        level = rng.uniform(-spec.front_amp, spec.front_amp) * 0.5
+        self.level0 = level
+        t = rng.uniform(1.0, 3.0) * 1440
+        while t < (days + 5) * 1440:
+            new = rng.uniform(-spec.front_amp, spec.front_amp)
+            self.fronts.append((t, level, new))
+            level = new
+            t += rng.uniform(2.0, 4.0) * 1440
+        self.hour0 = start.hour + start.minute / 60.0
+        self.ramp = 12 * 60.0
+
+    def __call__(self, t_min: float) -> float:
+        level = self.level0
+        for tf, lo, hi in self.fronts:
+            if t_min < tf:
+                break
+            if t_min < tf + self.ramp:
+                x = (t_min - tf) / self.ramp
+                level = lo + (hi - lo) * 0.5 * (1 - math.cos(math.pi * x))
+                break
+            level = hi
+        hour = (self.hour0 + t_min / 60.0) % 24.0
+        return self.mean + level + self.amp * math.sin(2 * math.pi * (hour - 9.0) / 24.0)
+
+
+@dataclass
+class SyntheticRun:
+    spec: RoomSpec
+    start: datetime
+    samples: list[Sample]
+    true_temp: list[float]  # per minute (state at the start of the minute)
+    outdoor: list[float]  # per minute (true)
+    effort: list[float]  # per minute (real heating; samples carry the reported effort)
+    setpoint: list[float]  # per minute (climate target used by the regulation)
+    outdoor_profile: OutdoorProfile
+    windows: list[tuple[datetime, float]] = field(default_factory=list)  # (start, drop K)
+
+    def minute(self, ts: datetime) -> int:
+        return int((ts - self.start).total_seconds() // 60)
+
+    def samples_between(self, t0: datetime, t1: datetime) -> list[Sample]:
+        return [s for s in self.samples if t0 <= s.ts < t1]
+
+
+def _in_comfort(spec: RoomSpec, ts: datetime) -> bool:
+    hour = ts.hour + ts.minute / 60.0
+    periods = spec.weekend_comfort if ts.weekday() >= 5 else spec.weekday_comfort
+    return any(lo <= hour < hi for lo, hi in periods)
+
+
+def _events(rng: random.Random, per_week: float, days: float) -> list[float]:
+    """Random event times (minutes), Poisson-like with the given weekly rate."""
+    out: list[float] = []
+    if per_week <= 0:
+        return out
+    mean_gap = 7 * 1440 / per_week
+    t = rng.expovariate(1.0 / mean_gap)
+    while t < days * 1440:
+        out.append(t)
+        t += rng.expovariate(1.0 / mean_gap)
+    return out
+
+
+def generate(
+    spec: RoomSpec,
+    days: float,
+    start: datetime = DEFAULT_START,
+    sample_minutes: int = 1,
+    windows: bool = True,
+    disturbances: bool = True,
+    initial_temp: float | None = None,
+) -> SyntheticRun:
+    """Simulate ``days`` of the room and produce raw samples every ``sample_minutes``."""
+    rng = random.Random(spec.seed)
+    ev_rng = random.Random(spec.seed * 31 + 5)
+    n = int(round(days * 1440))
+    outdoor = OutdoorProfile(spec, days, start)
+    d = int(round(spec.dead_time_minutes))
+
+    window_at: dict[int, tuple[int, float]] = {}
+    win_list: list[tuple[datetime, float]] = []
+    if windows:
+        for t in _events(ev_rng, spec.windows_per_week, days):
+            # windows are opened during the day
+            m = int(t // 1440) * 1440 + int(ev_rng.uniform(7.5, 21.5) * 60)
+            dur = ev_rng.randint(*spec.window_minutes)
+            drop = ev_rng.uniform(1.0, 3.0)
+            if m < n:
+                window_at[m] = (dur, drop)
+                win_list.append((start + timedelta(minutes=m), drop))
+    gap = [False] * n
+    glitch: dict[int, float] = {}
+    excluded = [False] * n
+    if disturbances:
+        for t in _events(ev_rng, spec.gaps_per_week, days):
+            m0 = int(t)
+            for m in range(m0, min(n, m0 + ev_rng.randint(30, 150))):
+                gap[m] = True
+        for t in _events(ev_rng, spec.glitches_per_week, days):
+            glitch[int(t)] = ev_rng.choice((-1, 1)) * ev_rng.uniform(3.0, 6.0)
+        for t in _events(ev_rng, spec.excluded_per_week, days):
+            m0 = int(t)
+            for m in range(m0, min(n, m0 + ev_rng.randint(20, 40))):
+                excluded[m] = True
+
+    temp = initial_temp if initial_temp is not None else spec.eco_c
+    decay = math.exp(-spec.b / 60.0)
+    heating = False
+    u_hist: list[float] = []
+    true_temp: list[float] = []
+    out_list: list[float] = []
+    sp_list: list[float] = []
+    samples: list[Sample] = []
+    win_left = 0
+    win_rate = 0.0
+    q = spec.quantum
+    for m in range(n):
+        ts = start + timedelta(minutes=m)
+        tout = outdoor(m)
+        sp = spec.comfort_c if _in_comfort(spec, ts) else spec.eco_c
+        if temp < sp - spec.hysteresis_k:
+            heating = True
+        elif temp > sp + spec.hysteresis_k:
+            heating = False
+        if spec.trv_band_k > 0:
+            # the thermostat reports heating below the setpoint, the valve throttles
+            reported = 1.0 if temp < sp else 0.0
+            u = min(1.0, max(0.0, (sp - temp) / spec.trv_band_k)) if reported else 0.0
+        else:
+            reported = u = 1.0 if heating else 0.0
+        day = m / 1440.0
+        if any(lo <= day < hi for lo, hi in spec.heat_source_off_days):
+            u = 0.0
+        if spec.burner_duty < 1.0 and u > 0.0:
+            # the boiler cycles while the thermostat keeps reporting "heating"
+            phase = m % spec.burner_period_minutes
+            if phase >= spec.burner_duty * spec.burner_period_minutes:
+                u = 0.0
+        u_hist.append(u)
+        true_temp.append(temp)
+        out_list.append(tout)
+        sp_list.append(sp)
+        if m % sample_minutes == 0 and not gap[m]:
+            meas = round((temp + rng.gauss(0.0, spec.noise_sigma)) / q) * q
+            if m in glitch:
+                meas = round(meas + glitch[m], 1)
+            o = round(tout + rng.gauss(0.0, 0.1), 1) if spec.has_outdoor else None
+            samples.append(
+                Sample(
+                    ts,
+                    round(meas, 2),
+                    o,
+                    None if excluded[m] else reported,
+                    excluded[m],
+                    setpoint_c=sp,
+                )
+            )
+        # advance one minute
+        u_del = u_hist[m - d] if m >= d else 0.0
+        teq = tout + (spec.a * u_del + spec.c) / spec.b
+        temp = teq + (temp - teq) * decay
+        if m in window_at:
+            win_left, drop = window_at[m]
+            win_rate = drop / win_left
+        if win_left > 0:
+            temp -= win_rate
+            win_left -= 1
+    return SyntheticRun(
+        spec, start, samples, true_temp, out_list, u_hist, sp_list, outdoor, win_list
+    )
+
+
+def true_preheat_minutes(
+    spec: RoomSpec,
+    start_c: float,
+    target_c: float,
+    tout: float | Callable[[float], float],
+    max_minutes: float = 24 * 60.0,
+    dt_minutes: float = 0.25,
+) -> float | None:
+    """Simulated truth: idle before t=0, full effort from t=0 (heat arrives after d)."""
+    if start_c >= target_c:
+        return 0.0
+    f = tout if callable(tout) else (lambda _t, v=float(tout): v)
+    temp = start_c
+    t = 0.0
+    decay = math.exp(-spec.b * dt_minutes / 60.0)
+    while t < max_minutes:
+        u = 1.0 if t >= spec.dead_time_minutes - 1e-9 else 0.0
+        teq = f(t + 0.5 * dt_minutes) + (spec.a * u + spec.c) / spec.b
+        new = teq + (temp - teq) * decay
+        if new >= target_c:
+            return t + dt_minutes * (target_c - temp) / (new - temp)
+        temp = new
+        t += dt_minutes
+    return None
+
+
+def true_coast(
+    spec: RoomSpec,
+    start_c: float,
+    minutes: float,
+    tout: float | Callable[[float], float],
+    dt_minutes: float = 0.25,
+) -> float:
+    """Simulated truth for ``minutes`` without heating."""
+    f = tout if callable(tout) else (lambda _t, v=float(tout): v)
+    temp = start_c
+    t = 0.0
+    while t < minutes - 1e-9:
+        h = min(dt_minutes, minutes - t)
+        teq = f(t + 0.5 * h) + spec.c / spec.b
+        temp = teq + (temp - teq) * math.exp(-spec.b * h / 60.0)
+        t += h
+    return temp
+
+
+def report_on_change(
+    run: SyntheticRun | list[Sample],
+    threshold_k: float = 0.07,
+    max_interval_min: float = 60.0,
+) -> list[Sample]:
+    """Turn a dense series into what a report-on-change room sensor delivers.
+
+    Many battery sensors (Zigbee, BLE) only report when the temperature moved by
+    ``threshold_k`` since the last report, or every ``max_interval_min`` otherwise. Home
+    Assistant keeps the last state, so every sample carries the last *reported* value:
+    on the model grid the indoor temperature becomes a staircase. Other fields (effort,
+    outdoor, setpoint, excluded) are untouched; samples without a reading stay without.
+    """
+    samples = run.samples if isinstance(run, SyntheticRun) else run
+    out: list[Sample] = []
+    last: float | None = None
+    last_ts: datetime | None = None
+    max_age = timedelta(minutes=max_interval_min)
+    for s in samples:
+        if s.indoor_c is None:
+            out.append(s)
+            continue
+        if (
+            last is None
+            or last_ts is None
+            or abs(s.indoor_c - last) >= threshold_k - 1e-9
+            or s.ts - last_ts >= max_age
+        ):
+            last, last_ts = s.indoor_c, s.ts
+        out.append(replace(s, indoor_c=last))
+    return out
+
+
+def slow_radiator_room(**kw: object) -> RoomSpec:
+    """Well-insulated room with an undersized radiator: slow rise, very slow cooling.
+
+    a = 0.6 K/h, τ = 80 h, dead time 10 min (the kind of room whose staircase sensor
+    exposed the robust-fit bias). Fine-resolution sensor (0.01 K, low noise): meant to be
+    passed through :func:`report_on_change`.
+    """
+    base: dict[str, object] = {
+        "name": "slow_radiator",
+        "a": 0.6,
+        "b": 1.0 / 80.0,
+        "c": 0.05,
+        "dead_time_minutes": 10.0,
+        "comfort_c": 20.0,
+        "eco_c": 18.0,
+        "noise_sigma": 0.02,
+        "quantum": 0.01,
+        "outdoor_mean": 9.0,
+        "outdoor_daily_amp": 3.0,
+        "front_amp": 3.0,
+        "weekday_comfort": ((6.0, 9.0), (16.0, 23.0)),
+        "weekend_comfort": ((8.0, 23.0),),
+        "seed": 21,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def trv_room(**kw: object) -> RoomSpec:
+    """Radiator behind a thermostatic valve, with two days of boiler off."""
+    base: dict[str, object] = {
+        "name": "trv",
+        "a": 3.0,
+        "b": 0.08,
+        "c": 0.2,
+        "dead_time_minutes": 25.0,
+        "trv_band_k": 0.6,
+        "hysteresis_k": 0.1,
+        "heat_source_off_days": ((3.0, 5.0),),
+        "seed": 17,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def trv_cycling_room(**kw: object) -> RoomSpec:
+    """Thermostatic valve with a proportional band and a cycling burner (duty 0.9).
+
+    A setback/comfort schedule with ~1.5-3 K morning and evening heat-ups: the full-power
+    model reaches the target too early (the valve throttles over the last 0.8 K, the
+    burner fires 90 % of the time), which the preheat correction learns.
+    """
+    base: dict[str, object] = {
+        "name": "trv_cycling",
+        "a": 2.0,
+        "b": 1.0 / 40.0,
+        "c": 0.1,
+        "dead_time_minutes": 15.0,
+        "trv_band_k": 0.8,
+        "hysteresis_k": 0.1,
+        "burner_duty": 0.9,
+        "eco_c": 17.5,
+        "comfort_c": 20.5,
+        "outdoor_mean": 5.0,
+        "seed": 23,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+def trv_eco_comfort_room(**kw: object) -> RoomSpec:
+    """Thermostatic valve on a simple night-eco / day-comfort schedule.
+
+    The valve regulates around the eco setpoint (~17 °C) all night, then the morning
+    comfort target (~21 °C) drives one long continuous reported-heating run from the eco
+    plateau up to comfort. There is no boiler-off reset: the only free-power climb each day
+    is that morning rise, and the only free cooling is the evening drop from comfort back
+    to eco. A band around the run top (21 °C) cannot tell that the eco plateau was already
+    throttled, so without the per-sample setpoint the full heating rate is learnt too low.
+    """
+    base: dict[str, object] = {
+        "name": "trv_eco_comfort",
+        "a": 3.0,
+        "b": 0.08,
+        "c": 0.2,
+        "dead_time_minutes": 25.0,
+        "trv_band_k": 0.6,
+        "hysteresis_k": 0.1,
+        "eco_c": 17.0,
+        "comfort_c": 21.0,
+        "weekday_comfort": ((7.0, 22.0),),
+        "weekend_comfort": ((7.0, 22.0),),
+        "heat_source_off_days": (),
+        "outdoor_mean": 0.0,
+        "seed": 19,
+    }
+    base.update(kw)
+    return RoomSpec(**base)  # type: ignore[arg-type]
+
+
+ROOMS: dict[str, Callable[..., RoomSpec]] = {
+    "radiator": radiator_room,
+    "fast_radiator": fast_radiator_room,
+    "underfloor": underfloor_room,
+    "no_outdoor": no_outdoor_room,
+    "trv": trv_room,
+    "trv_eco_comfort": trv_eco_comfort_room,
+    "slow_radiator": slow_radiator_room,
+    "trv_cycling": trv_cycling_room,
+}

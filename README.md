@@ -353,6 +353,21 @@ its place on data it was not fitted on, and the preheat time comes from simulati
 room forward with the weather forecast. The equations, the term selection, the scoring
 and the statuses are in [docs/MODEL.md](docs/MODEL.md).
 
+**Two estimates for the cool-down.** Heat-ups (how long, how late the emitter reacts,
+the shape of the rise) always come from the model above. For the forecasts with the
+heating off (the coast, the arrival temperature without preheat) each zone also keeps the
+0.5 estimator: one loss rate and one constant fitted on every 5-minute step of the last
+30 days, which follows long cool-downs well. Every 6 hours both estimates are logged, and
+each one is scored on the cool-downs that came *after* it was fitted, at 3, 6, 12 and
+24 hours ahead; per horizon the zone uses the one with the lower error. Until a horizon
+has the equivalent of 8 separate cool-downs scored (8 × its hours of hourly starts, since
+they overlap) that horizon keeps the 0.5 estimate, which is what 0.5.x showed: the new
+model has to prove itself at each horizon (a new zone and the first days after the
+upgrade use the 0.5 estimate throughout). The choice is per zone and learnt from its data only: it works the same
+with one zone or many, with or without neighbouring rooms (with neighbours both estimates
+hold them at their current temperature; without, only outdoors counts). The chosen branch
+per horizon and the scores are in the zone's diagnostics (`coasting`).
+
 ## Limitations
 
 - **Unheated rooms.** An `unheated` zone never predicts a preheat; its learnt
