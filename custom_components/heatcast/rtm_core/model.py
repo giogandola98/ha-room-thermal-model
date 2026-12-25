@@ -118,7 +118,6 @@ from .hybrid import (
     choose,
     coast_scores,
     fit_legacy,
-    legacy_coast,
     legacy_sample,
     new_legacy_model,
     ring_legacy_samples,
@@ -1522,23 +1521,26 @@ class ZoneModel(ThermalModel):
 
     def _legacy_coast_at(
         self,
+        now: datetime,
         minutes: float,
         start_c: float,
-        out_fn: Callable[[float], float],
+        outdoor_c: float | None,
+        forecast: Sequence[ForecastPoint],
+        floor_c: float | None,
         *,
         model_usable: bool = True,
     ) -> float | None:
-        """The 0.5 branch's coasting forecast when it is the chosen one at ``minutes``, or
-        whenever the zone model has no usable parameters."""
-        lc = self._legacy
-        if lc is None or (model_usable and branch_at(self._coast_choice, minutes) != LEGACY):
+        """The 0.5 branch's coasting forecast (the 0.5 model's own, as 0.5.0 computed it)
+        when it is the chosen one at ``minutes``, or whenever the zone model has no usable
+        parameters."""
+        if self._legacy is None or (
+            model_usable and branch_at(self._coast_choice, minutes) != LEGACY
+        ):
             return None
-        m = max(0.0, float(minutes))
-        pts = np.linspace(0.0, m, max(2, int(m // 30.0) + 2))
-        vals = [out_fn(float(x)) for x in pts]
-        if not all(v is not None and math.isfinite(v) for v in vals):
-            return None
-        return legacy_coast(lc, start_c, m, float(np.mean(vals)), self._current_neighbor())
+        out = outdoor_c if outdoor_c is not None and math.isfinite(outdoor_c) else None
+        return self._legacy_model.coast(
+            now, start_c, max(0.0, float(minutes)), out, forecast, floor_c=floor_c
+        )
 
     # -- companion node -------------------------------------------------------------------
     def _house_data(
@@ -2560,10 +2562,16 @@ class ZoneModel(ThermalModel):
         usable = p is not None and p.reliable
         if branch != MODEL:
             legacy = self._legacy_coast_at(
-                m, start_c, out_fn, model_usable=usable and branch != LEGACY
+                now,
+                m,
+                start_c,
+                outdoor_c,
+                forecast,
+                floor,
+                model_usable=usable and branch != LEGACY,
             )
             if legacy is not None or branch == LEGACY:
-                return legacy if legacy is None or floor is None else max(legacy, floor)
+                return legacy
         if p is None or not p.reliable:
             return None
         scen = effective_scenario(self.house, m, self._scenarios("auto"))
@@ -2630,9 +2638,7 @@ class ZoneModel(ThermalModel):
             return float(np.interp(total, np.arange(len(traj)) * 5.0, traj))
 
         # without the preheat: the 0.5 coast where that branch is chosen (as :meth:`coast`)
-        legacy = self._legacy_coast_at(total, start_c, out_fn)
-        if legacy is not None and floor is not None:
-            legacy = max(legacy, floor)
+        legacy = self._legacy_coast_at(now, total, start_c, outdoor_c, forecast, floor)
         t_cool = legacy if legacy is not None else at_arrival(None)
         t_heat = at_arrival(Plan(max(0.0, float(start_min))))
         hold = target_c if max_c is None else min(target_c, max_c)
