@@ -82,8 +82,10 @@ room. Roomcast reads it from whatever the zone has; everything downstream is the
 
 1.0 renames the integration from `room_thermal_model` (Room Thermal Model, Roomcast
 0.x) to `roomcast`. There is no intermediate release: update Roomcast to 1.0 in HACS,
-restart Home Assistant, and every zone of the old integration is imported at the first
-start, with the same name, inputs, options, **entity ids**, device and learnt data.
+restart Home Assistant, then go to Settings → Devices & services → **Add integration** →
+**Roomcast** and choose **Import my Room Thermal Model zones** (Home Assistant does not
+load Roomcast by itself before it has a zone). Every zone of the old integration is
+imported with the same name, inputs, options, **entity ids**, device and learnt data.
 History, long-term statistics, dashboards and automations that use the entities keep
 working. If the folder `custom_components/room_thermal_model` is still there afterwards,
 delete it. Service calls change domain:

@@ -70,6 +70,14 @@
           "window_direction": "Optional. Himmelsrichtung des Hauptfensters. Der Sonneneintrag wird dann danach gewichtet, wie viel Sonne auf diese Fassade fällt; ohne Angabe wird die Sonne auf einer waagerechten Fläche verwendet. Der Sonneneintrag wird nur genutzt, wenn er die Vorhersagen verbessert. Eine Änderung behält alle Daten: Die Parameter werden neu berechnet.",
           "arrival_sensor": "Optional. Zeitstempelsensor mit der erwarteten Ankunft (z. B. sensor.house_next_return_eta von Homeward): aktiviert die Entitäten Vorheizbeginn und Jetzt vorheizen."
         }
+      },
+      "legacy": {
+        "title": "Room-Thermal-Model-Zonen gefunden",
+        "description": "Roomcast ersetzt Room Thermal Model. Diese Zonen können mit Einstellungen, Entitäten (gleiche Entity-IDs, Verlauf und Statistiken bleiben erhalten), Gerät und gelernten Daten importiert werden: {zones}. Die alten Zonen werden danach entfernt.",
+        "menu_options": {
+          "import_legacy": "Meine Room-Thermal-Model-Zonen importieren",
+          "new_zone": "Neue Zone einrichten"
+        }
       }
     },
     "error": {
@@ -84,7 +92,9 @@
       "already_configured": "Diese Zone ist bereits eingerichtet.",
       "reconfigure_successful": "Zone aktualisiert.",
       "legacy_missing": "Die alte Room-Thermal-Model-Zone existiert nicht mehr.",
-      "legacy_newer": "Die alte Room-Thermal-Model-Zone wurde von einer neueren Version gespeichert: zuerst Roomcast aktualisieren."
+      "legacy_newer": "Die alte Room-Thermal-Model-Zone wurde von einer neueren Version gespeichert: zuerst Roomcast aktualisieren.",
+      "legacy_imported": "Importiert: {zones}. Die alten Room-Thermal-Model-Zonen wurden entfernt; du kannst Room Thermal Model jetzt aus HACS deinstallieren.",
+      "legacy_import_failed": "Keine Room-Thermal-Model-Zone konnte importiert werden. Details im Protokoll."
     }
   },
   "options": {

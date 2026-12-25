@@ -1,11 +1,15 @@
 """Import of the zones of the former integration domain ``room_thermal_model`` (< 1.0).
 
 Roomcast 1.0 moved from the domain ``room_thermal_model`` to ``roomcast``. There is no
-bridge release: at the first start of 1.0 every zone of the old domain is imported.
+bridge release. Home Assistant does not load a custom integration that has no config
+entry and no YAML key, so nothing of Roomcast runs on its own after the update: the
+import starts from the config flow (Add integration → Roomcast offers "Import my Room
+Thermal Model zones" while old zones exist, :func:`async_import_legacy`), and also from
+``async_setup`` (``roomcast:`` in YAML, or once any Roomcast zone exists).
 
-1. :func:`async_start_legacy_import` (from ``async_setup``) starts one import flow per old
-   config entry. The flow creates the new entry with the same title, data, options and
-   unique id, and the old entry id under :data:`CONF_LEGACY_ENTRY_ID` in its data.
+1. One import flow per old config entry (``source`` import) creates the new entry with
+   the same title, data, options and unique id, and the old entry id under
+   :data:`CONF_LEGACY_ENTRY_ID` in its data.
 2. :func:`async_adopt_legacy` (first thing in ``async_setup_entry``, before any entity
    exists) unloads the old entry if it is loaded, copies its stores (main, archive, v1
    backup), moves its device and entities to the new entry (same entity ids, so history,
@@ -23,6 +27,7 @@ from typing import Any
 
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -42,9 +47,37 @@ _MOVE_DEVICE = (
 )
 
 
+def legacy_entries(hass: HomeAssistant) -> list[ConfigEntry]:
+    """The zones of the former domain still to import."""
+    return hass.config_entries.async_entries(LEGACY_DOMAIN)
+
+
+async def async_import_legacy(hass: HomeAssistant) -> list[str]:
+    """Import every zone of the former domain now (one import flow each, awaited); the
+    titles of those that have a Roomcast zone afterwards. One failing does not stop the
+    others."""
+    done: list[str] = []
+    for old in legacy_entries(hass):
+        try:
+            result = await hass.config_entries.flow.async_init(
+                DOMAIN,
+                context={"source": SOURCE_IMPORT},
+                data={CONF_LEGACY_ENTRY_ID: old.entry_id},
+            )
+        except Exception:
+            _LOGGER.exception("Could not import %s from %s", old.title, LEGACY_DOMAIN)
+            continue
+        # already_configured: another import flow (async_setup) created it first
+        if result.get("type") is FlowResultType.CREATE_ENTRY or (
+            result.get("reason") == "already_configured"
+        ):
+            done.append(old.title)
+    return done
+
+
 def async_start_legacy_import(hass: HomeAssistant) -> None:
     """Start one import flow per zone of the former domain."""
-    for old in hass.config_entries.async_entries(LEGACY_DOMAIN):
+    for old in legacy_entries(hass):
         hass.async_create_task(
             hass.config_entries.flow.async_init(
                 DOMAIN,

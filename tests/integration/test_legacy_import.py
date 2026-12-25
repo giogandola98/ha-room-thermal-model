@@ -10,6 +10,7 @@ from typing import Any
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
@@ -193,3 +194,59 @@ async def test_an_import_interrupted_after_the_old_entry_removal_finishes(
     assert entry.state is ConfigEntryState.LOADED
     assert CONF_LEGACY_ENTRY_ID not in entry.data
     assert f"{LEGACY_DOMAIN}.{OLD_ID}" not in hass_storage
+
+
+# ----- a real installation: nothing calls async_setup ---------------------------------
+async def test_the_import_starts_from_the_config_flow_without_async_setup(
+    hass: HomeAssistant, hass_storage: dict[str, Any], freezer: FrozenDateTimeFactory
+) -> None:
+    """After the update Home Assistant does not load Roomcast (no entry, no YAML key):
+    the user opens Add integration → Roomcast and picks the import from the menu."""
+    freezer.move_to(NOW)
+    set_states(hass)
+    _legacy_zone(hass, hass_storage)
+    assert DOMAIN not in hass.config.components
+
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    assert result["type"] is FlowResultType.MENU
+    assert result["step_id"] == "legacy"
+    assert result["menu_options"] == ["import_legacy", "new_zone"]
+    assert result["description_placeholders"] == {"zones": ZONE}
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "import_legacy"}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "legacy_imported"
+    assert result["description_placeholders"] == {"zones": ZONE}
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.config_entries.async_entries(LEGACY_DOMAIN) == []
+    [entry] = hass.config_entries.async_entries(DOMAIN)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.title == ZONE and entry.unique_id == CLIMATE
+    assert CONF_LEGACY_ENTRY_ID not in entry.data
+    reg = er.async_get(hass).async_get(PREHEAT)
+    assert reg is not None and reg.platform == DOMAIN
+    assert reg.config_entry_id == entry.entry_id
+    assert f"{LEGACY_DOMAIN}.{OLD_ID}" not in hass_storage
+    assert f"{DOMAIN}.{entry.entry_id}" in hass_storage
+    assert hass.states.get(PREHEAT) is not None
+
+
+async def test_the_menu_offers_a_new_zone_instead(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    _legacy_zone(hass, hass_storage)
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "new_zone"}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "user"
+
+
+async def test_without_legacy_zones_the_flow_asks_for_the_room(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "user"

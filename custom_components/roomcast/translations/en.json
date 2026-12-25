@@ -70,6 +70,14 @@
           "window_direction": "Optional. Direction the main window faces. The sun gain is then weighted by how much sun reaches that facade; without it, the sun on a horizontal surface is used. The sun gain is used only when it improves the predictions. Changing it keeps all data: the parameters are refitted.",
           "arrival_sensor": "Optional. Timestamp sensor with the expected arrival (e.g. sensor.house_next_return_eta from Homeward): enables the preheat start and preheat now entities."
         }
+      },
+      "legacy": {
+        "title": "Room Thermal Model zones found",
+        "description": "Roomcast replaces Room Thermal Model. These zones can be imported with their settings, entities (same entity ids, history and statistics kept), device and learnt data: {zones}. The old zones are removed afterwards.",
+        "menu_options": {
+          "import_legacy": "Import my Room Thermal Model zones",
+          "new_zone": "Set up a new zone"
+        }
       }
     },
     "error": {
@@ -84,7 +92,9 @@
       "already_configured": "This zone is already configured.",
       "reconfigure_successful": "Zone updated.",
       "legacy_missing": "The old Room Thermal Model zone no longer exists.",
-      "legacy_newer": "The old Room Thermal Model zone was saved by a newer release: update Roomcast first."
+      "legacy_newer": "The old Room Thermal Model zone was saved by a newer release: update Roomcast first.",
+      "legacy_imported": "Imported: {zones}. The old Room Thermal Model zones are removed; you can now uninstall Room Thermal Model from HACS.",
+      "legacy_import_failed": "No Room Thermal Model zone could be imported. See the log for details."
     }
   },
   "options": {

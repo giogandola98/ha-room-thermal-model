@@ -97,10 +97,13 @@ before 0.6.0 are described on the
 
 ### Changed
 
-- **The integration domain is now `roomcast`** (was `room_thermal_model`). At the first
-  start every zone of the old integration is imported: same title, inputs, options,
-  entity ids, device and learnt data (main store, hourly archive, 0.5 backup); the old
-  entries and their store files are removed. An interrupted import resumes at the next
+- **The integration domain is now `roomcast`** (was `room_thermal_model`). After the
+  update and a restart, Add integration → Roomcast offers *Import my Room Thermal Model
+  zones* (Home Assistant does not load a custom integration before it has a zone, so the
+  import cannot start by itself; with `roomcast:` in YAML, or once any Roomcast zone
+  exists, it also runs at the start). Every zone of the old integration is imported:
+  same title, inputs, options, entity ids, device and learnt data (main store, hourly
+  archive, 0.5 backup); the old entries and their store files are removed. An interrupted import resumes at the next
   start. Services are now `roomcast.*`. See [docs/UPGRADE.md](docs/UPGRADE.md).
 - The model description moved from the README to [docs/MODEL.md](docs/MODEL.md); the
   README has a table of supported setups and a FAQ.
