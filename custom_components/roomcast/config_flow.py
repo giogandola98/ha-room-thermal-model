@@ -434,7 +434,7 @@ class RoomThermalModelConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_import(self, import_data: dict[str, Any]) -> ConfigFlowResult:
         """A zone of the former domain ``room_thermal_model``: the same title, data, options
         and unique id; the entry takes over the old zone at its setup
-        (:func:`custom_components.heatcast.legacy.async_adopt_legacy`)."""
+        (:func:`custom_components.roomcast.legacy.async_adopt_legacy`)."""
         from . import migrate_entry_payload  # noqa: PLC0415 - the package imports this module
 
         old = legacy_entry(self.hass, import_data[CONF_LEGACY_ENTRY_ID])

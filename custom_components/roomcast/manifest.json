@@ -1,14 +1,14 @@
 {
-  "domain": "heatcast",
-  "name": "Heatcast",
+  "domain": "roomcast",
+  "name": "Roomcast",
   "after_dependencies": ["recorder", "weather"],
   "codeowners": ["@giogandola98"],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/giogandola98/ha-heatcast",
+  "documentation": "https://github.com/giogandola98/ha-roomcast",
   "integration_type": "service",
   "iot_class": "calculated",
-  "issue_tracker": "https://github.com/giogandola98/ha-heatcast/issues",
+  "issue_tracker": "https://github.com/giogandola98/ha-roomcast/issues",
   "requirements": ["numpy"],
   "version": "1.0.0"
 }

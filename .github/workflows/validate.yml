@@ -21,8 +21,6 @@ jobs:
       - uses: hacs/action@main
         with:
           category: integration
-          # No brand assets in home-assistant/brands yet.
-          ignore: brands
 
   hacs-offline:
     runs-on: ubuntu-latest

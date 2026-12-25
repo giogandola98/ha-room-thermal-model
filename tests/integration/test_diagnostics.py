@@ -14,12 +14,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from custom_components.heatcast.const import DOMAIN
-from custom_components.heatcast.diagnostics import (
+from custom_components.roomcast.const import DOMAIN
+from custom_components.roomcast.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.heatcast.rtm_core.synthetic import generate, radiator_room
-from custom_components.heatcast.rtm_core.types import F_BACKFILL, HourRow
+from custom_components.roomcast.rtm_core.synthetic import generate, radiator_room
+from custom_components.roomcast.rtm_core.types import F_BACKFILL, HourRow
 
 from .conftest import (
     CLIMATE,

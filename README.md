@@ -1,17 +1,17 @@
-# Heatcast
+# Roomcast
 
-**Heatcast — learns how each room heats and cools, and tells your heating when to start.**
+**Roomcast — learns how each room heats and cools, and tells your heating when to start.**
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
-[![Release](https://img.shields.io/github/v/release/giogandola98/ha-heatcast)](https://github.com/giogandola98/ha-heatcast/releases)
+[![Release](https://img.shields.io/github/v/release/giogandola98/ha-roomcast)](https://github.com/giogandola98/ha-roomcast/releases)
 
 > Formerly *Room Thermal Model* (domain `room_thermal_model`). Since 1.0 the domain is
-> `heatcast`; the zones of the old integration are imported automatically, see
+> `roomcast`; the zones of the old integration are imported automatically, see
 > [Upgrade to 1.0](#upgrade-to-10).
 
 ## What it does and why
 
-Heatcast is a Home Assistant integration that **learns how each room heats up and cools
+Roomcast is a Home Assistant integration that **learns how each room heats up and cools
 down** from your own history, and tells you **how many minutes of heating a room needs**
 to reach a target temperature. Automations can then start heating at the right time
 instead of at a fixed hour, so a room is warm when you arrive without heating it for
@@ -54,18 +54,18 @@ anything: it only exposes sensors.
 
 ### HACS (custom repository)
 
-HACS → ⋮ → **Custom repositories** → `https://github.com/giogandola98/ha-heatcast`,
+HACS → ⋮ → **Custom repositories** → `https://github.com/giogandola98/ha-roomcast`,
 category **Integration** → install → restart Home Assistant.
 
 ### Manual
 
-Copy `custom_components/heatcast/` into the `custom_components` folder of your
+Copy `custom_components/roomcast/` into the `custom_components` folder of your
 Home Assistant configuration directory and restart.
 
 ## Supported setups
 
 The model needs one number per 5 minutes: the share of full heat output reaching the
-room. Heatcast reads it from whatever the zone has; everything downstream is the same.
+room. Roomcast reads it from whatever the zone has; everything downstream is the same.
 
 | Setup | Heating signal | Notes |
 |---|---|---|
@@ -80,14 +80,14 @@ room. Heatcast reads it from whatever the zone has; everything downstream is the
 
 ## Upgrade to 1.0
 
-1.0 renames the integration from `room_thermal_model` (Room Thermal Model, Heatcast
-0.x) to `heatcast`. There is no intermediate release: update Heatcast to 1.0 in HACS,
+1.0 renames the integration from `room_thermal_model` (Room Thermal Model, Roomcast
+0.x) to `roomcast`. There is no intermediate release: update Roomcast to 1.0 in HACS,
 restart Home Assistant, and every zone of the old integration is imported at the first
 start, with the same name, inputs, options, **entity ids**, device and learnt data.
 History, long-term statistics, dashboards and automations that use the entities keep
 working. If the folder `custom_components/room_thermal_model` is still there afterwards,
 delete it. Service calls change domain:
-`room_thermal_model.retrain` becomes `heatcast.retrain`, and so on.
+`room_thermal_model.retrain` becomes `roomcast.retrain`, and so on.
 
 A zone of 0.5 is upgraded on the way (store version 2, hourly archive, statistics
 back-fill, 30-day backup of the 0.5 data). The details, the downgrade and what to do
@@ -96,7 +96,7 @@ when the import does not run are in [docs/UPGRADE.md](docs/UPGRADE.md).
 ## Configuration
 
 One config entry per zone. Settings → Devices & services → Add integration →
-**Heatcast**. The flow has three short steps; everything else is in the options.
+**Roomcast**. The flow has three short steps; everything else is in the options.
 **Reconfigure** runs the same steps with the current values and never deletes the stored
 data (after an input or emitter change only the parameters are learnt again).
 
@@ -221,7 +221,7 @@ the model status and the maturity: it never pre-heats):
 ### House scenario
 
 Zones find each other: a zone whose room sensor is one of this zone's neighbouring room
-sensors is a *sibling*. Heatcast then learns a small model of the rest of the house (the
+sensors is a *sibling*. Roomcast then learns a small model of the rest of the house (the
 neighbours warm up when the siblings heat) from the siblings' own heating signal, and
 uses it only where, on this zone's past data, it predicts better than holding the
 neighbours at their current temperature, separately for 3, 6, 12 and 24 hours ahead.
@@ -254,7 +254,7 @@ is one whose zone loses its neighbour coupling. When a sibling loads,
 `auto` follows at once and the zones next to it refit with its signal about 30 s later
 (once, however many zones load together, and only when the signal changed). A heated sibling that stays unloaded for more
 than an hour adds the reason `sibling_unavailable` to `sensor.<zone>_model_status`.
-A neighbouring sensor that belongs to no Heatcast zone counts as a room that does not
+A neighbouring sensor that belongs to no Roomcast zone counts as a room that does not
 heat with this zone (its share of heating is 0); the house model is still used only
 where it beats holding the neighbours at their current temperature.
 
@@ -298,8 +298,8 @@ a newer version), a zone raises:
 
 ## Services
 
-`heatcast.retrain`, `heatcast.backfill_statistics`,
-`heatcast.reset` and `heatcast.export_diagnostics`. Each accepts an
+`roomcast.retrain`, `roomcast.backfill_statistics`,
+`roomcast.reset` and `roomcast.export_diagnostics`. Each accepts an
 optional `entity_id` (any entity of the zone, multiple allowed) and an optional
 `config_entry_id`; a call without a target acts on every zone. Diagnostics download is
 also supported.
@@ -313,7 +313,7 @@ data and rebuilds it from the recorder only (the hourly archive stays). After an
 the history is merged once automatically.
 
 `backfill_statistics` re-imports the hourly long-term statistics into the archive and
-refits; `days` (1–730, default 730) limits it to the last days. Hours Heatcast observed
+refits; `days` (1–730, default 730) limits it to the last days. Hours Roomcast observed
 itself are never overwritten (only their missing outdoor or neighbour values are filled);
 hours imported before are replaced, never duplicated. It runs by itself on the first
 setup and after the upgrade from 0.5; when the statistics cannot be read (database
@@ -429,7 +429,7 @@ per horizon and the scores are in the zone's diagnostics (`coasting`).
 
 ### Known limits of 1.0
 
-Heatcast is checked against a fixed list of simulated rooms before every release (the
+Roomcast is checked against a fixed list of simulated rooms before every release (the
 acceptance suite, `tests/model/test_acceptance_v1.py`). It meets most of the targets.
 These are the ones it does not meet yet; the numbers are from the simulator, not from a
 real house, and the targets were not lowered:
@@ -487,8 +487,8 @@ sensor of a zone can be Homeward's house arrival sensor.
 
 - Check the `reason` attribute of the preheat sensors (see above) to see why there is no
   value, and the `reliable` attribute of the parameter sensors.
-- Download diagnostics from Settings → Devices & services → Heatcast → zone, or call
-  `heatcast.export_diagnostics`. With `anonymize: true` the file has no entity
+- Download diagnostics from Settings → Devices & services → Roomcast → zone, or call
+  `roomcast.export_diagnostics`. With `anonymize: true` the file has no entity
   id, zone or friendly name and no location, and can be shared in an issue; anyone can
   then score v0.5 and v1 on it with
   `python -I scripts/replay/replay_eval.py <file>.json` (from a checkout of this
@@ -499,12 +499,12 @@ sensor of a zone can be Homeward's house arrival sensor.
   parameters. It does not re-import the statistics: older hours keep the outdoor and
   neighbour data of the previous sensors (daytime outdoor values of hours older than the
   recorder history are cleared after an outdoor change) until you call
-  `heatcast.backfill_statistics`, which rebuilds them from the new sensors'
+  `roomcast.backfill_statistics`, which rebuilds them from the new sensors'
   statistics.
-- To relearn from scratch, call `heatcast.retrain` with `replace: true`, or
-  `heatcast.reset`. `reset` also forgets the hourly archive; the long-term
+- To relearn from scratch, call `roomcast.retrain` with `replace: true`, or
+  `roomcast.reset`. `reset` also forgets the hourly archive; the long-term
   statistics back-fill then runs again at the next start (or call
-  `heatcast.backfill_statistics`).
+  `roomcast.backfill_statistics`).
 - A diagnostics dump can be refit and scored offline with
   `python -I scripts/replay/replay_fit.py diag_zone.json`.
 
@@ -523,7 +523,7 @@ backend.
 
 Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and
 the [Code of Conduct](CODE_OF_CONDUCT.md); questions and ideas go to
-[Discussions](https://github.com/giogandola98/ha-heatcast/discussions), and security issues
+[Discussions](https://github.com/giogandola98/ha-roomcast/discussions), and security issues
 are reported privately as described in [SECURITY.md](SECURITY.md). AI-assisted
 contributions are welcome under the [AI policy](AI_POLICY.md).
 

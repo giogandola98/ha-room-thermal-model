@@ -16,10 +16,10 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import json as json_helper
 
-from custom_components.heatcast.rtm_core import synthetic as syn
-from custom_components.heatcast.rtm_core.archive import HourlyArchive
-from custom_components.heatcast.rtm_core.types import HourRow
-from custom_components.heatcast.storage import (
+from custom_components.roomcast.rtm_core import synthetic as syn
+from custom_components.roomcast.rtm_core.archive import HourlyArchive
+from custom_components.roomcast.rtm_core.types import HourRow
+from custom_components.roomcast.storage import (
     RTMStorage,
     StorageNewerVersionError,
     decode_archive_doc,
@@ -27,7 +27,7 @@ from custom_components.heatcast.storage import (
 )
 
 ENTRY = "01TESTARCHIVESTORE000000000"
-KEY = f"heatcast.{ENTRY}"
+KEY = f"roomcast.{ENTRY}"
 
 
 def two_years() -> HourlyArchive:

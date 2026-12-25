@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from custom_components.heatcast.rtm_core import ModelConfig, ZoneModel
+from custom_components.roomcast.rtm_core import ModelConfig, ZoneModel
 
 
 def test_free_step_is_consumed_by_an_early_return() -> None:
@@ -20,7 +20,7 @@ def test_free_step_passes_the_daily_limit_once() -> None:
     lets one refit move past the 20 %/day limit; the next refit is limited again."""
     import pytest
 
-    from custom_components.heatcast.rtm_core import synthetic as syn
+    from custom_components.roomcast.rtm_core import synthetic as syn
 
     run = syn.generate(syn.radiator_room(), 14, windows=False)
     now = run.samples[-1].ts

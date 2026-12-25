@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Ajouter une zone",
-        "description": "Étape 1 sur 3 : la pièce. Heatcast apprend à quelle vitesse cette zone chauffe et vous indique combien de minutes de chauffage il faut pour atteindre la consigne. Un capteur de température ou un thermostat suffit ; le reste est facultatif.",
+        "description": "Étape 1 sur 3 : la pièce. Roomcast apprend à quelle vitesse cette zone chauffe et vous indique combien de minutes de chauffage il faut pour atteindre la consigne. Un capteur de température ou un thermostat suffit ; le reste est facultatif.",
         "data": {
           "zone_name": "Nom de la zone",
           "room_temperature_sensor": "Capteur de température de la pièce",
@@ -35,7 +35,7 @@
       },
       "heating": {
         "title": "Signal de chauffage",
-        "description": "Étape 2 sur 3 : comment Heatcast sait que la zone est chauffée. Détecté sur le thermostat : {detected} (climate_action = son hvac_action ; climate_fallback = pas de hvac_action, chauffe quand la consigne dépasse la pièce ; vtherm_power = pourcentage de puissance de Versatile Thermostat ; none = pas de thermostat, le signal est la source de chaleur).",
+        "description": "Étape 2 sur 3 : comment Roomcast sait que la zone est chauffée. Détecté sur le thermostat : {detected} (climate_action = son hvac_action ; climate_fallback = pas de hvac_action, chauffe quand la consigne dépasse la pièce ; vtherm_power = pourcentage de puissance de Versatile Thermostat ; none = pas de thermostat, le signal est la source de chaleur).",
         "data": {
           "climate_entity": "Thermostat (climate)",
           "heat_source_entity": "Source de chaleur",
@@ -84,7 +84,7 @@
       "already_configured": "Cette zone est déjà configurée.",
       "reconfigure_successful": "Zone mise à jour.",
       "legacy_missing": "L'ancienne zone Room Thermal Model n'existe plus.",
-      "legacy_newer": "L'ancienne zone Room Thermal Model a été enregistrée par une version plus récente : mettez d'abord Heatcast à jour."
+      "legacy_newer": "L'ancienne zone Room Thermal Model a été enregistrée par une version plus récente : mettez d'abord Roomcast à jour."
     }
   },
   "options": {
@@ -116,7 +116,7 @@
           "update_interval_minutes": "Fréquence de recalcul de l'estimation, en minutes.",
           "arrival_hold_minutes": "Avec un capteur d'arrivée : durée pendant laquelle « préchauffer maintenant » reste activé après l'heure d'arrivée prévue s'il était activé et que personne n'est encore arrivé (heure d'arrivée statique déjà passée). 0 = désactivé à l'heure d'arrivée.",
           "preheat_preset": "En mode préréglage : préréglage dont la température (preset_temperatures.PRESET_temp (PRESET = this preset)) est la cible du préchauffage, ex. comfort. À défaut, la cible fixe est utilisée.",
-          "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature. Heatcast apprend à quelle fréquence chaque capteur intérieur et de pièce voisine transmet (ses 50 derniers intervalles) et utilise le plus grand de 3 fois leur 90e centile et 1,5 fois l'intervalle le plus long, au moins 30 minutes ; cette valeur est la limite maximale, et la limite tant que trop peu d'intervalles sont connus.",
+          "max_sensor_age_minutes": "La température intérieure est considérée comme manquante si son capteur n'a rien transmis depuis cette durée (capteur en panne ou pile vide) ; la zone indique alors no_temperature. Roomcast apprend à quelle fréquence chaque capteur intérieur et de pièce voisine transmet (ses 50 derniers intervalles) et utilise le plus grand de 3 fois leur 90e centile et 1,5 fois l'intervalle le plus long, au moins 30 minutes ; cette valeur est la limite maximale, et la limite tant que trop peu d'intervalles sont connus.",
           "lead_quantile": "Prudence du début de préchauffage : utilise la durée de montée respectée aussi souvent par les montées réelles de la zone (0,8 = prêt à temps environ 4 fois sur 5 ; 0,5 = estimation centrale).",
           "target_entity": "En mode consigne par capteur : capteur numérique ou input_number (°C) dont la valeur est la consigne de préchauffage, p. ex. un template donnant la température du planning à l'arrivée prévue. La consigne fixe est utilisée tant qu'il est indisponible.",
           "max_preheat_minutes": "Avance maximale du début de préchauffage / préchauffer maintenant, en minutes. Laissée à la valeur par défaut (360, 720 pour un plancher chauffant), elle suit le type d'émetteur s'il change ; toute autre valeur est conservée. Une zone qui a besoin de plus affiche quand même ses minutes de préchauffage (attribut capped) et démarre avec cette avance sur l'arrivée, avec la raison beyond_horizon.",
@@ -325,16 +325,16 @@
   },
   "exceptions": {
     "not_loaded": {
-      "message": "Heatcast n'a aucune zone chargée."
+      "message": "Roomcast n'a aucune zone chargée."
     },
     "unknown_zone": {
-      "message": "{target} n'appartient à aucune zone Heatcast."
+      "message": "{target} n'appartient à aucune zone Roomcast."
     },
     "update_failed": {
       "message": "La mise à jour de la zone {zone} a échoué : {error}"
     },
     "storage_newer_version": {
-      "message": "Les données enregistrées de la zone {zone} ({file}) proviennent d'une version plus récente de Heatcast : zone non chargée, fichier laissé intact."
+      "message": "Les données enregistrées de la zone {zone} ({file}) proviennent d'une version plus récente de Roomcast : zone non chargée, fichier laissé intact."
     }
   },
   "issues": {
@@ -344,7 +344,7 @@
     },
     "storage_newer_version": {
       "title": "{zone} : données enregistrées par une version plus récente",
-      "description": "Les données enregistrées de la zone {zone} ({file}) ont été écrites par une version plus récente de Heatcast, que cette version ne sait pas lire. La zone n'est pas chargée et le fichier reste intact. Réinstallez la version plus récente, ou supprimez puis ajoutez à nouveau la zone pour recommencer l'apprentissage."
+      "description": "Les données enregistrées de la zone {zone} ({file}) ont été écrites par une version plus récente de Roomcast, que cette version ne sait pas lire. La zone n'est pas chargée et le fichier reste intact. Réinstallez la version plus récente, ou supprimez puis ajoutez à nouveau la zone pour recommencer l'apprentissage."
     },
     "input_missing": {
       "title": "{zone} : l'entrée {entity} est absente",
@@ -352,11 +352,11 @@
     },
     "heat_signal_never_on": {
       "title": "{zone} : le chauffage n'a jamais été vu allumé",
-      "description": "Au cours des 14 derniers jours ({days} jours froids sous 12 °C), le signal de chauffage de la zone {zone} n'a jamais été actif : Heatcast ne peut pas apprendre de façon fiable à quelle vitesse elle chauffe. Vérifiez le signal de chauffage de la zone (thermostat, source de chaleur, capteur de demande) : un thermostat qui ne signale jamais le chauffage, ou une entité de source de chaleur jamais active, en est la cause habituelle. Si la pièce n'a pas de chauffage propre, réglez son type d'émetteur sur non chauffée. Ce message disparaît de lui-même dès que le chauffage est vu allumé. Si vous avez éteint le chauffage volontairement, ignorez ce message : il disparaît dès que le chauffage reprend."
+      "description": "Au cours des 14 derniers jours ({days} jours froids sous 12 °C), le signal de chauffage de la zone {zone} n'a jamais été actif : Roomcast ne peut pas apprendre de façon fiable à quelle vitesse elle chauffe. Vérifiez le signal de chauffage de la zone (thermostat, source de chaleur, capteur de demande) : un thermostat qui ne signale jamais le chauffage, ou une entité de source de chaleur jamais active, en est la cause habituelle. Si la pièce n'a pas de chauffage propre, réglez son type d'émetteur sur non chauffée. Ce message disparaît de lui-même dès que le chauffage est vu allumé. Si vous avez éteint le chauffage volontairement, ignorez ce message : il disparaît dès que le chauffage reprend."
     },
     "outdoor_sun_exposure": {
       "title": "{zone} : la sonde extérieure est chauffée par le soleil",
-      "description": "Par temps ensoleillé, la sonde extérieure de la zone {zone} indique en journée environ {excess} K de trop : elle mesure le soleil qui la frappe, pas l'air, et la pièce paraît mieux isolée qu'elle ne l'est.\n\nAvec la source de température extérieure sur **Automatique**, Heatcast le corrige déjà et rien n'est à faire : avec une entité météo, il utilise la météo calibrée sur les relevés nocturnes de la sonde ; sans elle, il plafonne les relevés diurnes ensoleillés de la sonde.\n\nAvec une autre source, ouvrez les options de la zone (Configurer) et réglez la source de température extérieure sur Automatique, ou placez la sonde à l'ombre en permanence. Ce message disparaît de lui-même dès que l'excès dû au soleil est resté sous 2 K pendant 3 jours d'affilée."
+      "description": "Par temps ensoleillé, la sonde extérieure de la zone {zone} indique en journée environ {excess} K de trop : elle mesure le soleil qui la frappe, pas l'air, et la pièce paraît mieux isolée qu'elle ne l'est.\n\nAvec la source de température extérieure sur **Automatique**, Roomcast le corrige déjà et rien n'est à faire : avec une entité météo, il utilise la météo calibrée sur les relevés nocturnes de la sonde ; sans elle, il plafonne les relevés diurnes ensoleillés de la sonde.\n\nAvec une autre source, ouvrez les options de la zone (Configurer) et réglez la source de température extérieure sur Automatique, ou placez la sonde à l'ombre en permanence. Ce message disparaît de lui-même dès que l'excès dû au soleil est resté sous 2 K pendant 3 jours d'affilée."
     }
   }
 }

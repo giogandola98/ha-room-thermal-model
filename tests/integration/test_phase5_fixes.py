@@ -10,18 +10,18 @@ from unittest.mock import AsyncMock, patch
 from homeassistant.core import HomeAssistant, State
 from homeassistant.util import dt as dt_util
 
-from custom_components.heatcast.adapters import (
+from custom_components.roomcast.adapters import (
     AdapterCache,
     ClimateAction,
     ClimateFallback,
     VThermPower,
 )
-from custom_components.heatcast.const import (
+from custom_components.roomcast.const import (
     CONF_NEIGHBOR_SENSORS,
     DOMAIN,
     HISTORY_MERGE_VERSION,
 )
-from custom_components.heatcast.inputs import GapTracker, ZoneInputs
+from custom_components.roomcast.inputs import GapTracker, ZoneInputs
 
 from .conftest import CLIMATE, ROOM, climate_attrs, make_entry, set_inputs, setup_entry
 from .test_repairs import _history, _issues, _refresh, _setup_with_history
@@ -158,7 +158,7 @@ async def test_upgrade_reads_the_neighbour_offsets_once(
         },
     }
     reader = AsyncMock(return_value={NB1: 0.2, NB2: -0.2})
-    with patch("custom_components.heatcast.coordinator.async_load_neighbor_offsets", reader):
+    with patch("custom_components.roomcast.coordinator.async_load_neighbor_offsets", reader):
         await setup_entry(hass, entry)
     assert entry.runtime_data.history_merged == HISTORY_MERGE_VERSION
     assert reader.await_count == 1

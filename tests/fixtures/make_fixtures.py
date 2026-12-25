@@ -33,7 +33,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-for _p in (ROOT / "custom_components" / "heatcast", ROOT / "tests"):
+for _p in (ROOT / "custom_components" / "roomcast", ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
@@ -44,7 +44,7 @@ from rtm_core import synthetic as syn  # noqa: E402
 DAYS = 16  # > the 14-day v1 ring, so part of the grid is archive only
 STATE_VERSIONS = (1, 2, 3, 4)
 STORE_MINORS = (1, 2, 3)
-DOMAIN = "heatcast"
+DOMAIN = "roomcast"
 
 
 def fixture_path(minor: int, state: int) -> Path:

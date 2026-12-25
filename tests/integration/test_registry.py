@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.heatcast.const import (
+from custom_components.roomcast.const import (
     CONF_ARRIVAL_SENSOR,
     CONF_CLIMATE,
     CONF_NEIGHBOR_SENSORS,
@@ -19,7 +19,7 @@ from custom_components.heatcast.const import (
     CONF_ZONE_NAME,
     DOMAIN,
 )
-from custom_components.heatcast.registry import HouseRegistry
+from custom_components.roomcast.registry import HouseRegistry
 
 from .conftest import climate_attrs, setup_entry
 

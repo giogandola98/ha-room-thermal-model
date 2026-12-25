@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from homeassistant.core import State
 
-from custom_components.heatcast.adapters import (
+from custom_components.roomcast.adapters import (
     ClimateAction,
     ClimateFallback,
     DemandPercent,
@@ -17,7 +17,7 @@ from custom_components.heatcast.adapters import (
     _dig,
     resolve_adapter,
 )
-from custom_components.heatcast.inputs import ZoneInputs
+from custom_components.roomcast.inputs import ZoneInputs
 
 C = "°C"
 F = "°F"

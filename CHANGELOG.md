@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to Heatcast (formerly Room Thermal Model) are listed here. Releases
+All notable changes to Roomcast (formerly Room Thermal Model) are listed here. Releases
 before 0.6.0 are described on the
-[GitHub releases page](https://github.com/giogandola98/ha-heatcast/releases).
+[GitHub releases page](https://github.com/giogandola98/ha-roomcast/releases).
 
 ## 1.0.0
 
@@ -97,11 +97,11 @@ before 0.6.0 are described on the
 
 ### Changed
 
-- **The integration domain is now `heatcast`** (was `room_thermal_model`). At the first
+- **The integration domain is now `roomcast`** (was `room_thermal_model`). At the first
   start every zone of the old integration is imported: same title, inputs, options,
   entity ids, device and learnt data (main store, hourly archive, 0.5 backup); the old
   entries and their store files are removed. An interrupted import resumes at the next
-  start. Services are now `heatcast.*`. See [docs/UPGRADE.md](docs/UPGRADE.md).
+  start. Services are now `roomcast.*`. See [docs/UPGRADE.md](docs/UPGRADE.md).
 - The model description moved from the README to [docs/MODEL.md](docs/MODEL.md); the
   README has a table of supported setups and a FAQ.
 
@@ -211,9 +211,9 @@ what is migrated and how to go back.
   keep counting after the recorder has purged them.
 - **Long-term statistics back-fill**: on the first setup and after the upgrade, the
   recorder's hourly statistics of the room, outdoor, neighbour and effort sensors fill
-  the archive for up to 730 days. An imported hour never replaces one Heatcast observed
+  the archive for up to 730 days. An imported hour never replaces one Roomcast observed
   itself.
-- New service `heatcast.backfill_statistics` (optional `days`, 1–730) to run the
+- New service `roomcast.backfill_statistics` (optional `days`, 1–730) to run the
   import again, e.g. after changing the outdoor or neighbour sensors. `retrain` now also
   runs it.
 - **Emitter lag**: the radiator's warm-up and afterglow (time constant and dead time) are

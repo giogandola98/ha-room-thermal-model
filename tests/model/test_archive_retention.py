@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from test_archive import synthetic_hours
 
-from custom_components.heatcast.rtm_core import ModelConfig, ZoneModel
-from custom_components.heatcast.rtm_core.types import F_BACKFILL
+from custom_components.roomcast.rtm_core import ModelConfig, ZoneModel
+from custom_components.roomcast.rtm_core.types import F_BACKFILL
 
 
 def _backfill(days: int):

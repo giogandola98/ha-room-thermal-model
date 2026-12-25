@@ -1,6 +1,6 @@
 """Import of the zones of the former integration domain ``room_thermal_model`` (< 1.0).
 
-Heatcast 1.0 moved from the domain ``room_thermal_model`` to ``heatcast``. There is no
+Roomcast 1.0 moved from the domain ``room_thermal_model`` to ``roomcast``. There is no
 bridge release: at the first start of 1.0 every zone of the old domain is imported.
 
 1. :func:`async_start_legacy_import` (from ``async_setup``) starts one import flow per old

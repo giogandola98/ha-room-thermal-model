@@ -7,8 +7,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from homeassistant.core import State
 
-from custom_components.heatcast.history import reduce_states
-from custom_components.heatcast.inputs import (
+from custom_components.roomcast.history import reduce_states
+from custom_components.roomcast.inputs import (
     GapTracker,
     ZoneInputs,
     build_sample,
@@ -18,8 +18,8 @@ from custom_components.heatcast.inputs import (
     indoor_temperature,
     outdoor_temperature,
 )
-from custom_components.heatcast.rtm_core import ModelConfig, ZoneModel
-from custom_components.heatcast.rtm_core.grid import ts_of
+from custom_components.roomcast.rtm_core import ModelConfig, ZoneModel
+from custom_components.roomcast.rtm_core.grid import ts_of
 
 from .conftest import CLIMATE, EFFORT, MISSING, OUTDOOR, ROOM, WEATHER, climate_attrs
 
@@ -472,7 +472,7 @@ async def test_history_replay_hands_the_learnt_gaps_to_the_live_tracker(hass) ->
     """After a restart an hourly sensor has no blind period: the replay's gaps are adopted."""
     from unittest.mock import patch
 
-    from custom_components.heatcast import history
+    from custom_components.roomcast import history
 
     room = ZoneInputs(climate=CLIMATE, room_sensor=ROOM)
     rows = {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refit the v1 zone model from Heatcast diagnostics dumps and score it.
+"""Refit the v1 zone model from Roomcast diagnostics dumps and score it.
 
 Standalone (imports only ``rtm_core``). Each argument is a diagnostics JSON downloaded from
 Home Assistant (Settings → Devices → zone → Download diagnostics); the learnt state in
@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "custom_components" / "heatcast"))
+sys.path.insert(0, str(ROOT / "custom_components" / "roomcast"))
 
 from rtm_core import ModelConfig, ZoneModel  # noqa: E402
 from rtm_core.evaluate import heatup_targets, open_loop_errors, summarize  # noqa: E402

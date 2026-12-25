@@ -1,6 +1,6 @@
-# How Heatcast models a room
+# How Roomcast models a room
 
-This page describes the model behind Heatcast 1.0: the equations, how terms are selected
+This page describes the model behind Roomcast 1.0: the equations, how terms are selected
 and scored, and what each status means. The README covers installation and the
 entities.
 
@@ -46,8 +46,8 @@ validated on real data (built in December).
   state;
 - an **hourly archive** of up to 730 days (temperature at the start and end of each hour,
   hourly means, valid minutes, flags), filled from the fine record every hour and, for
-  the time before Heatcast was installed, from the recorder's long-term statistics,
-  which the recorder never purges. An imported hour never replaces one Heatcast observed
+  the time before Roomcast was installed, from the recorder's long-term statistics,
+  which the recorder never purges. An imported hour never replaces one Roomcast observed
   itself; an imported hour without a known heat signal is kept but not learnt from.
 
 Many room sensors only report a change of ~0.1 K (or once an hour): between reports the
